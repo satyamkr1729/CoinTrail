@@ -74,11 +74,22 @@ private class LocalStorage(context: Context) : SQLiteOpenHelper(context, "cointr
         }
     }
 
-    private fun listValues(prefix: String): List<String> = readableDatabase.rawQuery(
-        "SELECT value FROM app_values WHERE instr(key, ?) = 1 OR ? = '' ORDER BY key",
-        arrayOf(prefix, prefix),
-    ).use { cursor ->
-        buildList { while (cursor.moveToNext()) add(cursor.getString(0)) }
+    private fun listValues(prefix: String): List<String> {
+        val database = readableDatabase
+        // A saved email can exceed a CursorWindow's capacity for a single row.
+        return database.compileStatement("SELECT value FROM app_values WHERE key = ?").use { value ->
+            database.rawQuery(
+                "SELECT key FROM app_values WHERE instr(key, ?) = 1 OR ? = '' ORDER BY key",
+                arrayOf(prefix, prefix),
+            ).use { keys ->
+                buildList {
+                    while (keys.moveToNext()) {
+                        value.bindString(1, keys.getString(0))
+                        add(value.simpleQueryForString())
+                    }
+                }
+            }
+        }
     }
 
     private fun writeValue(key: String, value: String): Nothing? {

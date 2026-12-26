@@ -59,6 +59,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   late final MailWorkspace _workspace = MailWorkspace(widget.store);
   List<MailboxAccount> _accounts = [];
   List<MailRule> _rules = [];
+  MailRule? _ruleAwaitingSample;
   List<SavedTransaction> _transactions = [];
   List<MailHeader> _headers = [];
   List<int> _uids = [];
@@ -230,6 +231,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
 
   Future<void> _openMessage(MailHeader header) async {
     if (_opening) return;
+    final rule = _ruleAwaitingSample;
     setState(() => _opening = true);
     final account = _account;
     final expectedValidity = _uidValidity;
@@ -256,6 +258,17 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
       final message = fetched;
       if (message == null) {
         _notice('This email is no longer in the inbox.');
+        return;
+      }
+      if (rule != null) {
+        final marks = rule.recoverMarks(message);
+        if (marks == null) {
+          _notice(
+            'This email does not match the rule. Select its original email.',
+          );
+          return;
+        }
+        await _openRuleEditor(rule, RuleSample(message, marks));
         return;
       }
       await Navigator.of(context).push<void>(
@@ -296,6 +309,37 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
         unawaited(running.then((_) => mounted ? _syncAccounts() : null));
       }
     }
+  }
+
+  Future<void> _editRule(MailRule rule) async {
+    final sample = rule.sample;
+    if (sample != null) {
+      await _openRuleEditor(rule, sample);
+      return;
+    }
+    setState(() {
+      _ruleAwaitingSample = rule;
+      _tab = 0;
+    });
+  }
+
+  Future<void> _openRuleEditor(MailRule rule, RuleSample sample) async {
+    final updated = await Navigator.of(context).push<MailRule>(
+      MaterialPageRoute(
+        builder: (_) => RuleEditorPage(
+          message: sample.message,
+          initialMarks: sample.marks,
+          previous: rule,
+          onSave: _saveRule,
+        ),
+      ),
+    );
+    if (updated == null || !mounted) return;
+    setState(() {
+      _ruleAwaitingSample = null;
+      _tab = 1;
+    });
+    _notice('Rule updated.');
   }
 
   Future<void> _removeRule(MailRule rule) async {
@@ -435,7 +479,12 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
       ),
       bottomNavigationBar: NavigationBar(
         selectedIndex: _tab,
-        onDestinationSelected: (index) => setState(() => _tab = index),
+        onDestinationSelected: _opening
+            ? null
+            : (index) => setState(() {
+                _tab = index;
+                if (index != 0) _ruleAwaitingSample = null;
+              }),
         destinations: const [
           NavigationDestination(
             icon: Icon(Icons.inbox_outlined),
@@ -459,6 +508,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
 
   Widget _inboxView() {
     final textTheme = Theme.of(context).textTheme;
+    final editing = _ruleAwaitingSample;
     return ListView(
       padding: const EdgeInsets.fromLTRB(20, 10, 20, 20),
       children: [
@@ -523,7 +573,23 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
         if (_inboxError case final error?) _status(error, error: true),
         if (_syncError case final error?)
           _status('Import delayed for $error', error: true),
-        if (_isDemo)
+        if (editing != null) ...[
+          _status(
+            'Select the original email from ${editing.sender} to edit this rule.',
+          ),
+          Align(
+            alignment: Alignment.centerRight,
+            child: TextButton(
+              onPressed: _opening
+                  ? null
+                  : () => setState(() {
+                      _ruleAwaitingSample = null;
+                      _tab = 1;
+                    }),
+              child: const Text('Cancel email selection'),
+            ),
+          ),
+        ] else if (_isDemo)
           _status(
             'Open a card payment to create a rule, then test it on another sample.',
           ),
@@ -569,7 +635,10 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
                   Icons.chevron_right,
                   color: Theme.of(context).colorScheme.primary,
                 ),
-                enabled: !_opening && !_loading,
+                enabled:
+                    !_opening &&
+                    !_loading &&
+                    (editing == null || editing.sender == header.sender),
                 onTap: () => _openMessage(header),
               ),
           ]),
@@ -612,10 +681,21 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
           leading: const Icon(Icons.rule),
           title: Text(rule.name),
           subtitle: Text(rule.sender),
-          trailing: IconButton(
-            tooltip: 'Delete ${rule.name}',
-            onPressed: () => _removeRule(rule),
-            icon: const Icon(Icons.delete_outline),
+          onTap: _opening ? null : () => _editRule(rule),
+          trailing: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              IconButton(
+                tooltip: 'Edit ${rule.name}',
+                onPressed: _opening ? null : () => _editRule(rule),
+                icon: const Icon(Icons.edit_outlined),
+              ),
+              IconButton(
+                tooltip: 'Delete ${rule.name}',
+                onPressed: _opening ? null : () => _removeRule(rule),
+                icon: const Icon(Icons.delete_outline),
+              ),
+            ],
           ),
         ),
     ],

@@ -9,6 +9,8 @@ Standalone Flutter test app for turning bank and wallet emails into structured t
 3. Save the rule. Open **Card payment at Metro Market**, choose **Test rules**, and confirm the extracted values. **Save transaction** writes the match to SQLite. Repeating this step on the same message leaves one record in **Matches**.
 4. Try **Your statement is ready** to check that another email from the same sender does not match the card payment rule.
 
+Use **Rules → Edit** to reopen the original email and change its labels or ignored text. Rules created before the app saved email samples ask you to select the original message in the inbox once. Saving changes keeps the existing rule and stores the sample on the device.
+
 ## Connect a mailbox
 
 Choose **Add mailbox** and enter its IMAP hostname, TLS port (usually 993), username, and password or provider-issued app password. The prototype supports read-only INBOX access over implicit TLS. Providers or accounts that require OAuth-only IMAP sign-in need a separate sign-in integration. Credentials are stored in Android Keystore-backed storage or iOS Keychain. Rules and saved transactions stay in the app's local SQLite database.

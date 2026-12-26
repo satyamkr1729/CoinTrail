@@ -28,6 +28,14 @@ void main() {
     final restored = MailRule.fromJson(
       jsonDecode(jsonEncode(rule)) as Map<String, dynamic>,
     );
+    expect(restored.sample?.message.hash, sample.hash);
+    expect(restored.sample?.message.body, sample.body);
+    expect(restored.sample?.marks.map((mark) => mark.field), [
+      RuleField.amount,
+      RuleField.merchant,
+      RuleField.instrument,
+      RuleField.ignore,
+    ]);
     final match = restored.match(demoMessages[1]);
     expect(match?.amount, 'INR 1,250.50');
     expect(match?.merchant, 'Metro Market');
@@ -45,6 +53,53 @@ void main() {
     );
     expect(restored.match(otherSender), isNull);
   });
+
+  test(
+    'An older rule recovers labels from the original and keeps its ID on edit',
+    () {
+      final northstar = demoMessages.first;
+      final metro = demoMessages[1];
+      final original = MailRule.fromSample(
+        name: 'Card payments',
+        sample: northstar,
+        marks: [
+          mark(northstar.body, 'INR 280.00', RuleField.amount),
+          mark(northstar.body, 'Northstar Coffee', RuleField.merchant),
+          mark(northstar.body, '•• 4821', RuleField.instrument),
+        ],
+      );
+      final legacy = MailRule.fromJson(original.toJson()..remove('sample'));
+      expect(legacy.sample, isNull);
+      expect(legacy.recoverMarks(metro), isNull);
+
+      final recovered = legacy.recoverMarks(northstar)!;
+      expect(
+        recovered.map((mark) => northstar.body.substring(mark.start, mark.end)),
+        ['INR 280.00', 'Northstar Coffee', '•• 4821'],
+      );
+      final updated = MailRule.fromSample(
+        name: 'Card payments',
+        sample: northstar,
+        marks: [
+          ...recovered,
+          mark(northstar.body, 'HB-10494', RuleField.ignore),
+        ],
+        previous: legacy,
+      );
+      expect(updated.id, legacy.id);
+      expect(updated.match(metro)?.merchant, 'Metro Market');
+      expect(updated.sample?.message.hash, northstar.hash);
+      expect(
+        () => MailRule.fromSample(
+          name: updated.name,
+          sample: metro,
+          marks: recovered,
+          previous: updated,
+        ),
+        throwsFormatException,
+      );
+    },
+  );
 
   test('Payment instrument can be omitted and fixed text must match', () {
     const sample = MailMessage(

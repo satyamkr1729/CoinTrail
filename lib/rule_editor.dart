@@ -29,7 +29,7 @@ class _MessagePageState extends State<MessagePage> {
     final rule = await Navigator.of(context).push<MailRule>(
       MaterialPageRoute(
         builder: (context) =>
-            _RuleEditorPage(message: widget.message, onSave: widget.onSaveRule),
+            RuleEditorPage(message: widget.message, onSave: widget.onSaveRule),
       ),
     );
     if (!mounted || rule == null) return;
@@ -129,19 +129,29 @@ class _MessagePageState extends State<MessagePage> {
   }
 }
 
-class _RuleEditorPage extends StatefulWidget {
-  const _RuleEditorPage({required this.message, required this.onSave});
+class RuleEditorPage extends StatefulWidget {
+  const RuleEditorPage({
+    required this.message,
+    required this.onSave,
+    this.previous,
+    this.initialMarks = const [],
+    super.key,
+  });
 
   final MailMessage message;
   final Future<void> Function(MailRule rule) onSave;
+  final MailRule? previous;
+  final List<TextMark> initialMarks;
 
   @override
-  State<_RuleEditorPage> createState() => _RuleEditorPageState();
+  State<RuleEditorPage> createState() => _RuleEditorPageState();
 }
 
-class _RuleEditorPageState extends State<_RuleEditorPage> {
-  final _marks = <TextMark>[];
-  late final _name = TextEditingController(text: widget.message.header.subject);
+class _RuleEditorPageState extends State<RuleEditorPage> {
+  late final _marks = [...widget.initialMarks];
+  late final _name = TextEditingController(
+    text: widget.previous?.name ?? widget.message.header.subject,
+  );
   bool _saving = false;
   String? _error;
 
@@ -184,7 +194,7 @@ class _RuleEditorPageState extends State<_RuleEditorPage> {
         ),
       ),
     );
-    if (!mounted || field == null) return;
+    if (!mounted || field == null || _saving) return;
 
     final selected = widget.message.body.substring(
       selection.start,
@@ -228,6 +238,7 @@ class _RuleEditorPageState extends State<_RuleEditorPage> {
         name: _name.text.trim(),
         sample: widget.message,
         marks: _marks,
+        previous: widget.previous,
       );
     } on FormatException catch (error) {
       setState(() => _error = error.message.toString());
@@ -263,24 +274,7 @@ class _RuleEditorPageState extends State<_RuleEditorPage> {
       children.add(
         TextSpan(
           text: body.substring(mark.start, mark.end),
-          style: switch (mark.field) {
-            RuleField.amount => TextStyle(
-              color: colors.onPrimaryContainer,
-              backgroundColor: colors.primaryContainer,
-            ),
-            RuleField.merchant => TextStyle(
-              color: colors.onSecondaryContainer,
-              backgroundColor: colors.secondaryContainer,
-            ),
-            RuleField.instrument => TextStyle(
-              color: colors.onTertiaryContainer,
-              backgroundColor: colors.tertiaryContainer,
-            ),
-            RuleField.ignore => TextStyle(
-              color: colors.onSurfaceVariant,
-              decoration: TextDecoration.lineThrough,
-            ),
-          },
+          style: _fieldStyle(mark.field, colors),
         ),
       );
       offset = mark.end;
@@ -289,18 +283,44 @@ class _RuleEditorPageState extends State<_RuleEditorPage> {
     return TextSpan(children: children);
   }
 
+  Widget _labelChip(TextMark mark, ColorScheme colors) {
+    final field = mark.field;
+    final style = _fieldStyle(field, colors);
+    return InputChip(
+      backgroundColor: style.backgroundColor,
+      labelStyle: TextStyle(color: style.color),
+      avatar: Icon(_fieldIcon(field), color: style.color, size: 17),
+      label: Text(field.label),
+      deleteIconColor: style.color,
+      deleteButtonTooltipMessage: 'Remove ${field.label} label',
+      onDeleted: _saving
+          ? null
+          : () => setState(() {
+              _marks.remove(mark);
+              _error = null;
+            }),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final editing = widget.previous != null;
     return Scaffold(
-      appBar: AppBar(title: const Text('Create rule')),
+      appBar: AppBar(title: Text(editing ? 'Edit rule' : 'Create rule')),
       bottomNavigationBar: _ActionBar(
         message: _error,
         children: [
           Expanded(
             child: FilledButton(
               onPressed: _saving ? null : _save,
-              child: Text(_saving ? 'Saving…' : 'Save rule'),
+              child: Text(
+                _saving
+                    ? 'Saving…'
+                    : editing
+                    ? 'Save changes'
+                    : 'Save rule',
+              ),
             ),
           ),
         ],
@@ -324,6 +344,7 @@ class _RuleEditorPageState extends State<_RuleEditorPage> {
             ),
             const SizedBox(height: 18),
             Text('Email sample', style: theme.textTheme.titleLarge),
+            if (editing) Text(widget.message.header.subject),
             const SizedBox(height: 4),
             Text(
               'Select the amount and merchant in the email, then choose '
@@ -338,20 +359,7 @@ class _RuleEditorPageState extends State<_RuleEditorPage> {
                 runSpacing: 4,
                 children: [
                   for (final mark in _marks)
-                    InputChip(
-                      avatar: Icon(_fieldIcon(mark.field), size: 17),
-                      label: Text(mark.field.label),
-                      deleteButtonTooltipMessage:
-                          'Remove ${mark.field.label} label',
-                      onDeleted: _saving
-                          ? null
-                          : () {
-                              setState(() {
-                                _marks.remove(mark);
-                                _error = null;
-                              });
-                            },
-                    ),
+                    _labelChip(mark, theme.colorScheme),
                 ],
               ),
             ],
@@ -545,6 +553,25 @@ const _emailStyle = TextStyle(
   fontSize: 13,
   height: 1.55,
 );
+
+TextStyle _fieldStyle(RuleField field, ColorScheme colors) => switch (field) {
+  RuleField.amount => TextStyle(
+    color: colors.onPrimaryContainer,
+    backgroundColor: colors.primaryContainer,
+  ),
+  RuleField.merchant => TextStyle(
+    color: colors.onSecondaryContainer,
+    backgroundColor: colors.secondaryContainer,
+  ),
+  RuleField.instrument => TextStyle(
+    color: colors.onTertiaryContainer,
+    backgroundColor: colors.tertiaryContainer,
+  ),
+  RuleField.ignore => TextStyle(
+    color: colors.onSurfaceVariant,
+    decoration: TextDecoration.lineThrough,
+  ),
+};
 
 IconData _fieldIcon(RuleField field) => switch (field) {
   RuleField.amount => Icons.payments_outlined,
