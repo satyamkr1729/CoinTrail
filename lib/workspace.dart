@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import 'package:flutter/services.dart';
+import 'package:material_ui/material_ui.dart' show ThemeMode;
 
 import 'imap.dart';
 import 'mail_content.dart';
@@ -63,6 +64,7 @@ class CointrailStore {
   const CointrailStore();
 
   static const channel = MethodChannel('cointrail/storage');
+  static const _themeKey = 'settings/theme';
 
   Future<List<Map<String, dynamic>>> _values(String prefix) async {
     final rows = await channel.invokeListMethod<String>('listValues', {
@@ -79,6 +81,15 @@ class CointrailStore {
 
   Future<void> _delete(String key) =>
       channel.invokeMethod<void>('deleteValue', {'key': key});
+
+  Future<ThemeMode> themeMode() async {
+    final name = (await _values(_themeKey)).singleOrNull?['mode'];
+    return ThemeMode.values.where((mode) => mode.name == name).firstOrNull ??
+        ThemeMode.system;
+  }
+
+  Future<void> setThemeMode(ThemeMode mode) =>
+      _write(_themeKey, {'mode': mode.name});
 
   Future<List<MailboxAccount>> accounts() async => [
     for (final value in await _values('account/'))
@@ -150,8 +161,10 @@ class CointrailStore {
 }
 
 class MailWorkspace {
-  const MailWorkspace(this.store);
+  const MailWorkspace(this.store, {this.openSession});
+
   final CointrailStore store;
+  final ImapConnector? openSession;
 
   Future<ImapSession> connect(MailboxAccount account) async {
     final password = await store.password(account.id);
@@ -160,18 +173,60 @@ class MailWorkspace {
         'Mailbox credentials are missing. Reconnect this mailbox.',
       );
     }
-    return ImapSession.connect(account, password);
+    return _signIn(account, password);
   }
 
-  Future<void> addAccount(MailboxAccount account, String password) async {
-    final session = await ImapSession.connect(account, password);
+  Future<ImapSession> _signIn(
+    MailboxAccount account,
+    String password, {
+    ImapProgress? onProgress,
+  }) async {
     try {
-      final uids = await session.search();
-      await store.addAccount(
-        account,
-        password,
-        InboxCursor(session.uidValidity, uids.isEmpty ? 0 : uids.last),
-      );
+      final connect = openSession ?? ImapSession.connect;
+      return await connect(account, password, onProgress: onProgress);
+    } on ImapAuthenticationFailed {
+      if (account.isGmail) {
+        throw const ImapException(
+          'Gmail rejected sign-in. Use your full Gmail address and a Google app password.',
+        );
+      }
+      rethrow;
+    }
+  }
+
+  Future<void> addAccount(
+    MailboxAccount account,
+    String password, {
+    ImapProgress? onProgress,
+  }) async {
+    final compactPassword = password.replaceAll(RegExp(r'\s'), '');
+    final secret = account.isGmail && compactPassword.length == 16
+        ? compactPassword
+        : password;
+    final session = await _signIn(account, secret, onProgress: onProgress);
+    try {
+      // Start sync at the point the mailbox was connected. Older messages
+      // remain available to browse without scanning them during sign-in.
+      final uidNext = session.uidNext;
+      final int lastUid;
+      if (uidNext == null) {
+        onProgress?.call('Checking the inbox…');
+        lastUid = (await session.search()).lastOrNull ?? 0;
+      } else {
+        lastUid = uidNext - 1;
+      }
+      onProgress?.call('Saving mailbox…');
+      try {
+        await store.addAccount(
+          account,
+          secret,
+          InboxCursor(session.uidValidity, lastUid),
+        );
+      } on Exception {
+        throw const FormatException(
+          'Sign-in succeeded, but Cointrail could not save the mailbox on this device.',
+        );
+      }
     } finally {
       session.close();
     }

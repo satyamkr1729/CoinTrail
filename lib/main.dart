@@ -13,50 +13,122 @@ import 'workspace.dart';
 
 void main() => runApp(const MyApp());
 
-class MyApp extends StatelessWidget {
-  const MyApp({super.key, this.store = const CointrailStore()});
+class MyApp extends StatefulWidget {
+  const MyApp({
+    super.key,
+    this.store = const CointrailStore(),
+    this.openImapSession,
+  });
 
   final CointrailStore store;
+  final ImapConnector? openImapSession;
 
   @override
-  Widget build(BuildContext context) {
+  State<MyApp> createState() => _MyAppState();
+}
+
+class _MyAppState extends State<MyApp> {
+  static final _lightTheme = _theme(Brightness.light);
+  static final _darkTheme = _theme(Brightness.dark);
+
+  ThemeMode _themeMode = ThemeMode.system;
+  bool _loadingTheme = true;
+  bool _savingTheme = false;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_loadTheme());
+  }
+
+  Future<void> _loadTheme() async {
+    var mode = ThemeMode.system;
+    try {
+      mode = await widget.store.themeMode();
+    } catch (_) {
+      // Follow the device appearance when the preference cannot be read.
+    }
+    if (!mounted) return;
+    setState(() {
+      _themeMode = mode;
+      _loadingTheme = false;
+    });
+  }
+
+  Future<void> _setThemeMode(ThemeMode mode) async {
+    if (_savingTheme || mode == _themeMode) return;
+    setState(() => _savingTheme = true);
+    try {
+      await widget.store.setThemeMode(mode);
+      if (mounted) setState(() => _themeMode = mode);
+    } finally {
+      if (mounted) setState(() => _savingTheme = false);
+    }
+  }
+
+  static ThemeData _theme(Brightness brightness) {
+    const seed = Color(0xff12655c);
+    final isLight = brightness == Brightness.light;
     final colors = ColorScheme.fromSeed(
-      seedColor: const Color(0xff12655c),
-      primary: const Color(0xff12655c),
-      surface: const Color(0xfff7f8f5),
+      seedColor: seed,
+      brightness: brightness,
+      primary: isLight ? seed : null,
+      surface: isLight ? const Color(0xfff7f8f5) : null,
+      surfaceContainerLow: isLight ? Colors.white : null,
     );
-    return MaterialApp(
-      title: 'Cointrail',
-      debugShowCheckedModeBanner: false,
-      theme: ThemeData(
-        colorScheme: colors,
-        scaffoldBackgroundColor: colors.surface,
-        useMaterial3: true,
-        inputDecorationTheme: const InputDecorationTheme(
-          border: OutlineInputBorder(),
-        ),
-        navigationBarTheme: const NavigationBarThemeData(
-          backgroundColor: Colors.white,
-          elevation: 0,
-          height: 68,
-        ),
+    return ThemeData(
+      colorScheme: colors,
+      scaffoldBackgroundColor: colors.surface,
+      useMaterial3: true,
+      inputDecorationTheme: const InputDecorationTheme(
+        border: OutlineInputBorder(),
       ),
-      home: _Home(store: store),
+      navigationBarTheme: NavigationBarThemeData(
+        backgroundColor: colors.surfaceContainerLow,
+        elevation: 0,
+        height: 68,
+      ),
     );
   }
+
+  @override
+  Widget build(BuildContext context) => MaterialApp(
+    title: 'Cointrail',
+    debugShowCheckedModeBanner: false,
+    theme: _lightTheme,
+    darkTheme: _darkTheme,
+    themeMode: _themeMode,
+    home: _Home(
+      store: widget.store,
+      openImapSession: widget.openImapSession,
+      themeMode: _themeMode,
+      onThemeModeChanged: _loadingTheme || _savingTheme ? null : _setThemeMode,
+    ),
+  );
 }
 
 class _Home extends StatefulWidget {
-  const _Home({required this.store});
+  const _Home({
+    required this.store,
+    this.openImapSession,
+    required this.themeMode,
+    required this.onThemeModeChanged,
+  });
 
   final CointrailStore store;
+  final ImapConnector? openImapSession;
+  final ThemeMode themeMode;
+  final Future<void> Function(ThemeMode mode)? onThemeModeChanged;
 
   @override
   State<_Home> createState() => _HomeState();
 }
 
 class _HomeState extends State<_Home> with WidgetsBindingObserver {
-  late final MailWorkspace _workspace = MailWorkspace(widget.store);
+  late final MailWorkspace _workspace = MailWorkspace(
+    widget.store,
+    openSession: widget.openImapSession,
+  );
   List<MailboxAccount> _accounts = [];
   List<MailRule> _rules = [];
   MailRule? _ruleAwaitingSample;
@@ -386,6 +458,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     );
     if (account == null || !mounted) return;
     setState(() => _accounts = [..._accounts, account]);
+    _notice('Mailbox connected.');
     await _switchMailbox(account);
   }
 
@@ -457,14 +530,41 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
         ),
         actions: [
           if (_tab == 0)
-            Padding(
-              padding: const EdgeInsets.only(right: 12),
-              child: IconButton(
-                onPressed: _loading || _opening ? null : _refresh,
-                icon: const Icon(Icons.refresh),
-                tooltip: 'Refresh inbox',
-              ),
+            IconButton(
+              onPressed: _loading || _opening ? null : _refresh,
+              icon: const Icon(Icons.refresh),
+              tooltip: 'Refresh inbox',
             ),
+          Padding(
+            padding: const EdgeInsets.only(right: 12),
+            child: PopupMenuButton<ThemeMode>(
+              icon: const Icon(Icons.brightness_6_outlined),
+              tooltip: 'Appearance',
+              position: PopupMenuPosition.under,
+              enabled: widget.onThemeModeChanged != null,
+              onSelected: (mode) async {
+                try {
+                  await widget.onThemeModeChanged?.call(mode);
+                } catch (_) {
+                  if (mounted) {
+                    _notice('Could not save the appearance setting.');
+                  }
+                }
+              },
+              itemBuilder: (_) => [
+                for (final mode in ThemeMode.values)
+                  CheckedPopupMenuItem(
+                    value: mode,
+                    checked: mode == widget.themeMode,
+                    child: Text(switch (mode) {
+                      ThemeMode.system => 'System default',
+                      ThemeMode.light => 'Light',
+                      ThemeMode.dark => 'Dark',
+                    }),
+                  ),
+              ],
+            ),
+          ),
         ],
       ),
       body: Center(
@@ -593,6 +693,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
           _status(
             'Open a card payment to create a rule, then test it on another sample.',
           ),
+        if (_loading && !_isDemo) _status('Loading inbox…'),
         if (_loading || _opening) const LinearProgressIndicator(),
         if (!_loading && _headers.isEmpty && _inboxError == null)
           const _Empty(
@@ -761,9 +862,20 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
           padding: const EdgeInsets.all(12),
           child: Row(
             children: [
-              Icon(error ? Icons.error_outline : Icons.info_outline, size: 19),
+              Icon(
+                error ? Icons.error_outline : Icons.info_outline,
+                size: 19,
+                color: error ? colors.onErrorContainer : null,
+              ),
               const SizedBox(width: 10),
-              Expanded(child: Text(text)),
+              Expanded(
+                child: Text(
+                  text,
+                  style: error
+                      ? TextStyle(color: colors.onErrorContainer)
+                      : null,
+                ),
+              ),
             ],
           ),
         ),
@@ -772,7 +884,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   }
 
   Widget _panel(List<Widget> items) => Card(
-    color: Colors.white,
+    color: Theme.of(context).colorScheme.surfaceContainerLow,
     margin: EdgeInsets.zero,
     clipBehavior: Clip.antiAlias,
     elevation: 0,
@@ -819,7 +931,11 @@ class _AddMailboxDialog extends StatefulWidget {
   const _AddMailboxDialog({required this.existing, required this.onConnect});
 
   final Set<String> existing;
-  final Future<void> Function(MailboxAccount account, String password)
+  final Future<void> Function(
+    MailboxAccount account,
+    String password, {
+    ImapProgress? onProgress,
+  })
   onConnect;
 
   @override
@@ -832,8 +948,11 @@ class _AddMailboxDialogState extends State<_AddMailboxDialog> {
   final _port = TextEditingController(text: '993');
   final _username = TextEditingController();
   final _password = TextEditingController();
-  bool _connecting = false;
+  String? _progress;
   String? _error;
+  bool _showFieldErrors = false;
+
+  bool get _connecting => _progress != null;
 
   @override
   void dispose() {
@@ -845,7 +964,15 @@ class _AddMailboxDialogState extends State<_AddMailboxDialog> {
   }
 
   Future<void> _submit() async {
-    if (!_form.currentState!.validate() || _connecting) return;
+    if (_connecting) return;
+    FocusScope.of(context).unfocus();
+    if (!_form.currentState!.validate()) {
+      setState(() {
+        _showFieldErrors = true;
+        _error = 'Check the highlighted fields and try again.';
+      });
+      return;
+    }
     final host = _host.text.trim().toLowerCase();
     final port = int.parse(_port.text.trim());
     final username = _username.text.trim();
@@ -857,7 +984,7 @@ class _AddMailboxDialogState extends State<_AddMailboxDialog> {
       return;
     }
     setState(() {
-      _connecting = true;
+      _progress = 'Connecting to the mail server…';
       _error = null;
     });
     try {
@@ -867,101 +994,155 @@ class _AddMailboxDialogState extends State<_AddMailboxDialog> {
         port: port,
         username: username,
       );
-      await widget.onConnect(account, _password.text);
+      await widget.onConnect(
+        account,
+        _password.text,
+        onProgress: (status) {
+          if (mounted) setState(() => _progress = status);
+        },
+      );
       if (mounted) Navigator.pop(context, account);
     } catch (error) {
       if (!mounted) return;
       setState(() {
         _error = _errorMessage(error);
-        _connecting = false;
+        _progress = null;
       });
     }
+  }
+
+  void _onFormChanged() {
+    if (!_connecting && _error != null) setState(() => _error = null);
+  }
+
+  double _errorHeight(BuildContext context) {
+    final media = MediaQuery.of(context);
+    final visibleHeight = media.size.height - media.viewInsets.vertical;
+    return (visibleHeight * 0.30).clamp(0, 160);
   }
 
   @override
   Widget build(BuildContext context) => PopScope(
     canPop: !_connecting,
     child: AlertDialog(
-      title: const Text('Add IMAP mailbox'),
-      scrollable: true,
-      content: Form(
-        key: _form,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            const Text(
-              'Use an IMAP server with TLS and an app password if your provider requires one.',
-            ),
-            const SizedBox(height: 16),
-            TextFormField(
-              controller: _host,
-              enabled: !_connecting,
-              decoration: const InputDecoration(
-                labelText: 'IMAP server',
-                hintText: 'imap.example.com',
+      insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+      constraints: const BoxConstraints(minWidth: 280, maxWidth: 480),
+      titlePadding: const EdgeInsets.fromLTRB(24, 16, 24, 0),
+      contentPadding: const EdgeInsets.fromLTRB(24, 12, 24, 8),
+      actionsPadding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+      title: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          const Text('Add IMAP mailbox'),
+          if (_progress case final status?) ...[
+            const SizedBox(height: 12),
+            const LinearProgressIndicator(),
+            const SizedBox(height: 8),
+            Semantics(
+              liveRegion: true,
+              child: Text(
+                status,
+                style: Theme.of(context).textTheme.bodyMedium,
               ),
-              keyboardType: TextInputType.url,
-              textInputAction: TextInputAction.next,
-              autocorrect: false,
-              validator: (value) =>
-                  value == null ||
-                      !RegExp(r'^[a-zA-Z0-9][a-zA-Z0-9.-]*$')
-                          .hasMatch(value.trim())
-                  ? 'Enter a server hostname.'
-                  : null,
             ),
-            const SizedBox(height: 10),
-            TextFormField(
-              controller: _port,
-              enabled: !_connecting,
-              decoration: const InputDecoration(labelText: 'TLS port'),
-              keyboardType: TextInputType.number,
-              textInputAction: TextInputAction.next,
-              validator: (value) {
-                final port = int.tryParse(value?.trim() ?? '');
-                return port == null || port < 1 || port > 65535
-                    ? 'Enter a valid port.'
-                    : null;
-              },
-            ),
-            const SizedBox(height: 10),
-            TextFormField(
-              controller: _username,
-              enabled: !_connecting,
-              decoration: const InputDecoration(
-                labelText: 'Username or email address',
+          ],
+          if (_error case final error?) ...[
+            const SizedBox(height: 8),
+            ConstrainedBox(
+              constraints: BoxConstraints(maxHeight: _errorHeight(context)),
+              child: SingleChildScrollView(
+                primary: false,
+                child: Semantics(
+                  liveRegion: true,
+                  child: Text(
+                    error,
+                    style: Theme.of(context).textTheme.bodyMedium
+                        ?.copyWith(color: Theme.of(context).colorScheme.error),
+                  ),
+                ),
               ),
-              keyboardType: TextInputType.emailAddress,
-              textInputAction: TextInputAction.next,
-              autocorrect: false,
-              validator: (value) => value == null || value.trim().isEmpty
-                  ? 'Enter a username.'
-                  : null,
             ),
-            const SizedBox(height: 10),
-            TextFormField(
-              controller: _password,
-              enabled: !_connecting,
-              decoration: const InputDecoration(
-                labelText: 'Password or app password',
+          ],
+        ],
+      ),
+      content: SingleChildScrollView(
+        child: Form(
+          key: _form,
+          autovalidateMode: _showFieldErrors
+              ? AutovalidateMode.onUserInteraction
+              : AutovalidateMode.disabled,
+          onChanged: _onFormChanged,
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const Text(
+                'For Gmail, use imap.gmail.com, port 993, and a Google app password.',
               ),
-              obscureText: true,
-              enableSuggestions: false,
-              autocorrect: false,
-              onFieldSubmitted: (_) => _submit(),
-              validator: (value) => value == null || value.isEmpty
-                  ? 'Enter an IMAP password.'
-                  : null,
-            ),
-            if (_error case final error?) ...[
-              const SizedBox(height: 12),
-              Text(
-                error,
-                style: TextStyle(color: Theme.of(context).colorScheme.error),
+              const SizedBox(height: 16),
+              TextFormField(
+                controller: _host,
+                enabled: !_connecting,
+                decoration: const InputDecoration(
+                  labelText: 'IMAP server',
+                  hintText: 'imap.example.com',
+                ),
+                keyboardType: TextInputType.url,
+                textInputAction: TextInputAction.next,
+                autocorrect: false,
+                validator: (value) =>
+                    value == null ||
+                        !RegExp(r'^[a-zA-Z0-9][a-zA-Z0-9.-]*$')
+                            .hasMatch(value.trim())
+                    ? 'Enter a server hostname.'
+                    : null,
+              ),
+              const SizedBox(height: 10),
+              TextFormField(
+                controller: _port,
+                enabled: !_connecting,
+                decoration: const InputDecoration(labelText: 'TLS port'),
+                keyboardType: TextInputType.number,
+                textInputAction: TextInputAction.next,
+                validator: (value) {
+                  final port = int.tryParse(value?.trim() ?? '');
+                  return port == null || port < 1 || port > 65535
+                      ? 'Enter a valid port.'
+                      : null;
+                },
+              ),
+              const SizedBox(height: 10),
+              TextFormField(
+                controller: _username,
+                enabled: !_connecting,
+                decoration: const InputDecoration(
+                  labelText: 'Username or email address',
+                ),
+                keyboardType: TextInputType.emailAddress,
+                textInputAction: TextInputAction.next,
+                autocorrect: false,
+                validator: (value) => value == null || value.trim().isEmpty
+                    ? 'Enter a username.'
+                    : null,
+              ),
+              const SizedBox(height: 10),
+              TextFormField(
+                controller: _password,
+                enabled: !_connecting,
+                decoration: const InputDecoration(
+                  labelText: 'Password or app password',
+                ),
+                obscureText: true,
+                enableSuggestions: false,
+                autocorrect: false,
+                onFieldSubmitted: (_) => _submit(),
+                validator: (value) => value == null || value.isEmpty
+                    ? 'Enter an IMAP password.'
+                    : null,
               ),
             ],
-          ],
+          ),
         ),
       ),
       actions: [

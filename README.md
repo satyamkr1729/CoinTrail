@@ -15,6 +15,8 @@ Use **Rules → Edit** to reopen the original email and change its labels or ign
 
 Choose **Add mailbox** and enter its IMAP hostname, TLS port (usually 993), username, and password or provider-issued app password. The prototype supports read-only INBOX access over implicit TLS. Providers or accounts that require OAuth-only IMAP sign-in need a separate sign-in integration. Credentials are stored in Android Keystore-backed storage or iOS Keychain. Rules and saved transactions stay in the app's local SQLite database.
 
+For Gmail, use `imap.gmail.com` on port `993`, your full email address, and a [Google app password](https://support.google.com/accounts/answer/185833). App passwords require 2-Step Verification and may be unavailable on some accounts.
+
 Existing messages can be paged and tested manually. For live mailboxes, Cointrail checks for new messages at launch, on resume, on refresh, and about every five minutes while the app is active. It compares each new message with rules for that sender and saves the first matching rule with the most fixed text. If two rules have equal amounts of fixed text, a stable rule ID breaks the tie. The raw message's SHA-256 hash is the transaction's primary key. The prototype limits individual messages to 10 MiB. Scheduled sync while the app is closed is outside this test workflow.
 
 ## Development setup

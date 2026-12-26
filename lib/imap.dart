@@ -27,6 +27,8 @@ class MailboxAccount {
   final int port;
   final String username;
 
+  bool get isGmail => host.toLowerCase() == 'imap.gmail.com';
+
   Map<String, Object> toJson() => {
     'id': id,
     'host': host,
@@ -48,35 +50,73 @@ class ImapMessageTooLarge extends ImapException {
     : super('This email exceeds the 10 MB limit for the rule tester.');
 }
 
+class ImapAuthenticationFailed extends ImapException {
+  const ImapAuthenticationFailed()
+    : super(
+        'The IMAP server rejected sign-in. Check the username and password or app password.',
+      );
+}
+
+typedef ImapProgress = void Function(String status);
+typedef ImapConnector = Future<ImapSession> Function(
+  MailboxAccount account,
+  String password, {
+  ImapProgress? onProgress,
+});
+
 typedef _ImapResponse = ({String line, List<Uint8List?> literals});
 
 class ImapSession {
   ImapSession._(this._reader, this._write, this._disconnect);
 
   static const _commandTimeout = Duration(seconds: 30);
+  static const _connectionTimeout = Duration(seconds: 12);
+  static const _signInTimeout = Duration(seconds: 25);
   static const _maxMessageBytes = 10 * 1024 * 1024;
+  static const _maxReplyBytes = 32 * 1024 * 1024;
   static const _maxUid = 4294967295;
   static final _fetch = RegExp(r'^\* \d+ FETCH\b', caseSensitive: false);
   static final _uid = RegExp(r'\bUID (\d+)\b', caseSensitive: false);
+  static final _untaggedStatus = RegExp(
+    r'^\* (?:OK|NO|BAD|PREAUTH)\b',
+    caseSensitive: false,
+  );
+  static final _literalMarker = RegExp(r'\{(\d+)\+?\}$');
 
   final _ImapReader _reader;
   final void Function(List<int>) _write;
   final void Function() _disconnect;
   late final int uidValidity;
+  late final int? uidNext;
   int _tag = 0;
   bool _closed = false;
   bool _commandRunning = false;
 
   static Future<ImapSession> connect(
     MailboxAccount account,
-    String password,
-  ) async {
+    String password, {
+    ImapProgress? onProgress,
+  }) async {
     final SecureSocket socket;
     try {
-      socket = await SecureSocket.connect(
+      final pending = SecureSocket.connect(
         account.host,
         account.port,
-        timeout: const Duration(seconds: 12),
+        timeout: _connectionTimeout,
+      );
+      socket = await pending.timeout(
+        _connectionTimeout,
+        onTimeout: () {
+          // The socket's timeout covers TCP. Also bound the wait for TLS and
+          // close the connection if its handshake finishes after this deadline.
+          unawaited(
+            pending.then<void>(
+              (lateSocket) => lateSocket.destroy(),
+              onError: (Object _) {},
+            ),
+          );
+          throw TimeoutException('Connecting to the IMAP server timed out.');
+        },
       );
     } on TlsException {
       throw const ImapException(
@@ -84,7 +124,7 @@ class ImapSession {
       );
     } on SocketException {
       throw const ImapException(
-        'Could not reach the IMAP server. Check the address and TLS port.',
+        'Could not reach the IMAP server. Check your connection, server address, and TLS port.',
       );
     } on TimeoutException {
       throw const ImapException('The IMAP connection timed out.');
@@ -95,6 +135,7 @@ class ImapSession {
       disconnect: socket.destroy,
       username: account.username,
       password: password,
+      onProgress: onProgress,
     );
   }
 
@@ -105,44 +146,19 @@ class ImapSession {
     required void Function() disconnect,
     required String username,
     required String password,
+    ImapProgress? onProgress,
   }) async {
     final session = ImapSession._(_ImapReader(input), write, disconnect);
     try {
-      final user = _quote(username);
-      final secret = _quote(password);
-      final greeting = await session._reader.line().timeout(_commandTimeout);
-      if (RegExp(r'^\* OK\b', caseSensitive: false).hasMatch(greeting)) {
-        await session._command(
-          'LOGIN $user $secret',
-          failure: 'The IMAP server rejected sign-in. Check the username and app password.',
-        );
-      } else if (!RegExp(
-        r'^\* PREAUTH\b',
-        caseSensitive: false,
-      ).hasMatch(greeting)) {
-        throw const ImapException(
-          'The server did not accept an IMAP connection.',
-        );
-      }
-      final selected = await session._command(
-        'EXAMINE INBOX',
-        failure: 'The server could not open the inbox.',
-      );
-      final validity = RegExp(
-        r'\[UIDVALIDITY (\d+)\]',
-        caseSensitive: false,
-      ).firstMatch(selected.map((reply) => reply.line).join('\n'));
-      final id = int.tryParse(validity?[1] ?? '');
-      if (id == null || id < 1 || id > _maxUid) {
-        throw const ImapException(
-          'The server did not provide a valid inbox identifier.',
-        );
-      }
-      session.uidValidity = id;
+      await session
+          ._openInbox(username, password, onProgress)
+          .timeout(_signInTimeout);
       return session;
     } on TimeoutException {
       session.close();
-      throw const ImapException('The IMAP server stopped responding.');
+      throw const ImapException(
+        'The IMAP server did not finish signing in and opening the inbox in time.',
+      );
     } on SocketException {
       session.close();
       throw const ImapException('The IMAP connection was interrupted.');
@@ -150,6 +166,54 @@ class ImapSession {
       session.close();
       rethrow;
     }
+  }
+
+  Future<void> _openInbox(
+    String username,
+    String password,
+    ImapProgress? onProgress,
+  ) async {
+    final user = _quote(username);
+    final secret = _quote(password);
+    final greeting = await _reader.line();
+    if (RegExp(r'^\* OK\b', caseSensitive: false).hasMatch(greeting)) {
+      onProgress?.call('Signing in…');
+      await _command(
+        'LOGIN $user $secret',
+        failure: const ImapAuthenticationFailed(),
+      );
+    } else if (!RegExp(
+      r'^\* PREAUTH\b',
+      caseSensitive: false,
+    ).hasMatch(greeting)) {
+      throw const ImapException(
+        'The server did not accept an IMAP connection.',
+      );
+    }
+    onProgress?.call('Opening INBOX…');
+    final selected = await _command(
+      'EXAMINE INBOX',
+      failure: const ImapException('The server could not open INBOX.'),
+    );
+    final lines = selected.map((reply) => reply.line).join('\n');
+    final validity = _responseUid(lines, 'UIDVALIDITY');
+    if (validity == null) {
+      throw const ImapException(
+        'The server did not provide a valid inbox identifier.',
+      );
+    }
+    uidValidity = validity;
+    uidNext = _responseUid(lines, 'UIDNEXT');
+  }
+
+  static int? _responseUid(String lines, String code) {
+    final match = RegExp(
+      '^(?:\\*|A\\d+) OK \\[$code (\\d+)\\]',
+      caseSensitive: false,
+      multiLine: true,
+    ).firstMatch(lines);
+    final value = int.tryParse(match?[1] ?? '');
+    return value != null && value >= 1 && value <= _maxUid ? value : null;
   }
 
   Future<List<int>> search({int? afterUid}) async {
@@ -267,7 +331,9 @@ class ImapSession {
 
   Future<List<_ImapResponse>> _command(
     String command, {
-    String failure = 'The server could not complete the IMAP request.',
+    ImapException failure = const ImapException(
+      'The server could not complete the IMAP request.',
+    ),
     int literalLimit = 0,
   }) async {
     if (_closed) {
@@ -296,22 +362,39 @@ class ImapSession {
 
   Future<List<_ImapResponse>> _readCommand(
     String command,
-    String failure,
+    ImapException failure,
     int literalLimit,
   ) async {
     final tag = 'A${++_tag}';
     _write(utf8.encode('$tag $command\r\n'));
-    final literalMarker = RegExp(r'\{(\d+)\+?\}$');
     final responses = <_ImapResponse>[];
     var incomingBytes = 0;
     while (true) {
       var line = await _reader.line();
       incomingBytes += line.length;
+      if (incomingBytes > _maxReplyBytes || responses.length > 10000) {
+        close();
+        throw const ImapException('The IMAP reply exceeds the size limit.');
+      }
+      if (line.startsWith('$tag ')) {
+        final status = line.substring(tag.length + 1).split(' ').first;
+        if (status.toUpperCase() != 'OK') throw failure;
+        responses.add((line: line, literals: const []));
+        return responses;
+      }
+      if (line.toUpperCase().startsWith('* BYE')) {
+        close();
+        throw const ImapException('The server closed the IMAP connection.');
+      }
+
       final literals = <Uint8List?>[];
-      var marker = literalMarker.firstMatch(line);
+      // Status and continuation replies can end with braces as ordinary text.
+      var marker = _untaggedStatus.hasMatch(line) || line.startsWith('+')
+          ? null
+          : _literalMarker.firstMatch(line);
       while (marker != null) {
         final size = int.tryParse(marker[1]!);
-        if (size == null || size > 32 * 1024 * 1024 - incomingBytes) {
+        if (size == null || size > _maxReplyBytes - incomingBytes) {
           close();
           throw const ImapException('The IMAP reply exceeds the size limit.');
         }
@@ -320,23 +403,13 @@ class ImapSession {
         final continuation = await _reader.line();
         line += continuation;
         incomingBytes += continuation.length;
-        marker = literalMarker.firstMatch(continuation);
+        marker = _literalMarker.firstMatch(continuation);
       }
-      if (incomingBytes > 32 * 1024 * 1024 || responses.length > 10000) {
+      if (incomingBytes > _maxReplyBytes) {
         close();
         throw const ImapException('The IMAP reply exceeds the size limit.');
       }
       responses.add((line: line, literals: literals));
-
-      if (line.startsWith('$tag ')) {
-        final status = line.substring(tag.length + 1).split(' ').first;
-        if (status.toUpperCase() != 'OK') throw ImapException(failure);
-        return responses;
-      }
-      if (line.toUpperCase().startsWith('* BYE')) {
-        close();
-        throw const ImapException('The server closed the IMAP connection.');
-      }
     }
   }
 }
