@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'mail_content.dart';
 import 'rules.dart';
+import 'transaction_timestamp.dart';
 
 class MessagePage extends StatefulWidget {
   const MessagePage({
@@ -149,6 +150,9 @@ class RuleEditorPage extends StatefulWidget {
 
 class _RuleEditorPageState extends State<RuleEditorPage> {
   late final _marks = [...widget.initialMarks];
+  late var _direction =
+      widget.previous?.direction ?? TransactionDirection.debit;
+  late final _sentAt = widget.message.header.date ?? DateTime.now();
   late final _name = TextEditingController(
     text: widget.previous?.name ?? widget.message.header.subject,
   );
@@ -188,7 +192,7 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
                     RuleField.ignore => const Text(
                       'Exclude this text from the rule',
                     ),
-                    RuleField.amount => null,
+                    RuleField.amount => const Text('Select only the number'),
                   },
                   onTap: () => Navigator.of(context).pop(field),
                 ),
@@ -209,6 +213,10 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
     }
 
     final value = field == RuleField.ignore ? selected : selected.trim();
+    if (field == RuleField.amount && parseAmountMinor(value) == null) {
+      setState(() => _error = amountSelectionError);
+      return;
+    }
     final start = selection.start + selected.indexOf(value);
     final end = start + value.length;
     if (_marks.any(
@@ -241,6 +249,7 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
         name: _name.text.trim(),
         sample: widget.message,
         marks: _marks,
+        direction: _direction,
         previous: widget.previous,
       );
     } on FormatException catch (error) {
@@ -289,10 +298,27 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
   Widget _labelChip(TextMark mark, ColorScheme colors) {
     final field = mark.field;
     final style = _fieldStyle(field, colors);
-    return InputChip(
+    final value = widget.message.body.substring(mark.start, mark.end);
+    final warning = switch (field) {
+      RuleField.transactionDate
+          when !isValidTransactionDate(
+            value,
+            sentAt: _sentAt,
+            sentOffsetMinutes: widget.message.header.sentOffsetMinutes,
+          ) =>
+        'Invalid date format',
+      RuleField.transactionTime when !isValidTransactionTime(value) =>
+        'Invalid time format',
+      _ => null,
+    };
+    final chip = InputChip(
       backgroundColor: style.backgroundColor,
       labelStyle: TextStyle(color: style.color),
-      avatar: Icon(_fieldIcon(field), color: style.color, size: 17),
+      avatar: Icon(
+        warning == null ? _fieldIcon(field) : Icons.warning_amber_rounded,
+        color: style.color,
+        size: 17,
+      ),
       label: Text(field.label),
       deleteIconColor: style.color,
       deleteButtonTooltipMessage: 'Remove ${field.label} label',
@@ -302,6 +328,22 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
               _marks.remove(mark);
               _error = null;
             }),
+    );
+    if (warning == null) return chip;
+    return Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        chip,
+        Padding(
+          padding: const EdgeInsets.only(left: 8),
+          child: Text(
+            warning,
+            style: Theme.of(context).textTheme.bodySmall
+                ?.copyWith(color: colors.error),
+          ),
+        ),
+      ],
     );
   }
 
@@ -344,6 +386,26 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
               onChanged: (_) {
                 if (_error != null) setState(() => _error = null);
               },
+            ),
+            const SizedBox(height: 18),
+            Row(
+              children: [
+                const Expanded(child: Text('Transaction direction')),
+                SegmentedButton<TransactionDirection>(
+                  segments: [
+                    for (final direction in TransactionDirection.values)
+                      ButtonSegment(
+                        value: direction,
+                        label: Text(direction.label),
+                      ),
+                  ],
+                  selected: {_direction},
+                  onSelectionChanged: _saving
+                      ? null
+                      : (selection) =>
+                            setState(() => _direction = selection.single),
+                ),
+              ],
             ),
             const SizedBox(height: 18),
             Text('Email sample', style: theme.textTheme.titleLarge),

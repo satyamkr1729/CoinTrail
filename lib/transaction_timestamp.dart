@@ -7,7 +7,7 @@ DateTime resolveTransactionTimestamp({
   String? time,
 }) {
   final offset = sentOffsetMinutes ?? sentAt.timeZoneOffset.inMinutes;
-  final sentWallTime = sentAt.toUtc().add(Duration(minutes: offset));
+  final sentWallTime = _emailWallTime(sentAt, offset);
   final selectedDate = _parseDate(date, sentWallTime.year);
   final selectedTime = _parseTime(time);
   if (selectedDate == null && selectedTime == null) return sentAt;
@@ -23,6 +23,20 @@ DateTime resolveTransactionTimestamp({
     selectedTime?.microsecond ?? sentWallTime.microsecond,
   ).subtract(Duration(minutes: selectedTime?.offset ?? offset));
 }
+
+bool isValidTransactionDate(
+  String input, {
+  required DateTime sentAt,
+  int? sentOffsetMinutes,
+}) {
+  final offset = sentOffsetMinutes ?? sentAt.timeZoneOffset.inMinutes;
+  return _parseDate(input, _emailWallTime(sentAt, offset).year) != null;
+}
+
+bool isValidTransactionTime(String input) => _parseTime(input) != null;
+
+DateTime _emailWallTime(DateTime sentAt, int offsetMinutes) =>
+    sentAt.toUtc().add(Duration(minutes: offsetMinutes));
 
 final _yearFirstDate = RegExp(r'^(\d{4})([-/.])(\d{1,2})\2(\d{1,2})$');
 final _numericDate = RegExp(r'^(\d{1,2})([-/.])(\d{1,2})\2(\d{4}|\d{2})$');

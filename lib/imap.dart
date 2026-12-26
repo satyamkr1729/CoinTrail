@@ -75,6 +75,20 @@ class ImapSession {
   static const _maxMessageBytes = 10 * 1024 * 1024;
   static const _maxReplyBytes = 32 * 1024 * 1024;
   static const _maxUid = 4294967295;
+  static const _searchMonths = [
+    'Jan',
+    'Feb',
+    'Mar',
+    'Apr',
+    'May',
+    'Jun',
+    'Jul',
+    'Aug',
+    'Sep',
+    'Oct',
+    'Nov',
+    'Dec',
+  ];
   static final _fetch = RegExp(r'^\* \d+ FETCH\b', caseSensitive: false);
   static final _uid = RegExp(r'\bUID (\d+)\b', caseSensitive: false);
   static final _untaggedStatus = RegExp(
@@ -219,6 +233,30 @@ class ImapSession {
   Future<List<int>> search({int? afterUid}) async {
     if ((afterUid ?? 0) >= _maxUid) return [];
     final query = afterUid == null ? 'ALL' : 'UID ${afterUid + 1}:$_maxUid';
+    final uids = await _search(query);
+    return afterUid == null
+        ? uids
+        : uids.where((uid) => uid > afterUid).toList();
+  }
+
+  Future<List<int>> searchSentDateRange(DateTime start, DateTime end) {
+    final first = DateTime.utc(start.year, start.month, start.day);
+    final last = DateTime.utc(end.year, end.month, end.day);
+    final exclusiveEnd = DateTime.utc(end.year, end.month, end.day + 1);
+    if (last.isBefore(first) || first.year < 1 || exclusiveEnd.year > 9999) {
+      throw const FormatException('Select a valid email date range.');
+    }
+    return _search(
+      'SENTSINCE ${_searchDate(first)} SENTBEFORE ${_searchDate(exclusiveEnd)}',
+    );
+  }
+
+  static String _searchDate(DateTime date) {
+    final year = date.year.toString().padLeft(4, '0');
+    return '${date.day}-${_searchMonths[date.month - 1]}-$year';
+  }
+
+  Future<List<int>> _search(String query) async {
     final found = <int>{};
     for (final reply in await _command('UID SEARCH $query')) {
       final matches = RegExp(
@@ -262,7 +300,7 @@ class ImapSession {
         }
       }
     }
-    return found.where((uid) => uid > (afterUid ?? 0)).toList()..sort();
+    return found.toList()..sort();
   }
 
   Future<List<MailHeader>> headers(List<int> uids) async {

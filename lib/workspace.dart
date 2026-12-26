@@ -28,7 +28,7 @@ class SavedTransaction {
     required this.ruleName,
     required this.values,
     required this.date,
-    required this.demo,
+    this.direction = TransactionDirection.debit,
   });
 
   factory SavedTransaction.fromJson(Map<String, dynamic> json) =>
@@ -39,7 +39,7 @@ class SavedTransaction {
         ruleName: json['ruleName'] as String,
         values: RuleValues.fromJson(json['values'] as Map<String, dynamic>),
         date: DateTime.parse(json['date'] as String),
-        demo: json['demo'] as bool,
+        direction: TransactionDirection.fromJson(json['direction'] as String?),
       );
 
   final String hash;
@@ -48,7 +48,7 @@ class SavedTransaction {
   final String ruleName;
   final RuleValues values;
   final DateTime date;
-  final bool demo;
+  final TransactionDirection direction;
 
   Map<String, dynamic> toJson() => {
     'hash': hash,
@@ -57,9 +57,29 @@ class SavedTransaction {
     'ruleName': ruleName,
     'values': values.toJson(),
     'date': date.toIso8601String(),
-    'demo': demo,
+    'direction': direction.name,
   };
 }
+
+class CaptureProgress {
+  const CaptureProgress({
+    required this.stage,
+    this.total,
+    this.processed = 0,
+    this.saved = 0,
+    this.duplicates = 0,
+    this.skipped = 0,
+  });
+
+  final String stage;
+  final int? total;
+  final int processed;
+  final int saved;
+  final int duplicates;
+  final int skipped;
+}
+
+enum _CaptureOutcome { saved, duplicate, skipped }
 
 class CointrailStore {
   const CointrailStore();
@@ -145,8 +165,8 @@ class CointrailStore {
   Future<List<SavedTransaction>> transactions() async {
     final rows = await channel.invokeListMethod<String>('listTransactions');
     return [
-      for (final row in rows ?? <String>[])
-        SavedTransaction.fromJson(_json(row)),
+      for (final row in (rows ?? <String>[]).map(_json))
+        if (row['demo'] != true) SavedTransaction.fromJson(row),
     ];
   }
 
@@ -167,14 +187,17 @@ class MailWorkspace {
   final CointrailStore store;
   final ImapConnector? openSession;
 
-  Future<ImapSession> connect(MailboxAccount account) async {
+  Future<ImapSession> connect(
+    MailboxAccount account, {
+    ImapProgress? onProgress,
+  }) async {
     final password = await store.password(account.id);
     if (password == null) {
       throw const FormatException(
         'Mailbox credentials are missing. Reconnect this mailbox.',
       );
     }
-    return _signIn(account, password);
+    return _signIn(account, password, onProgress: onProgress);
   }
 
   Future<ImapSession> _signIn(
@@ -236,9 +259,8 @@ class MailWorkspace {
   Future<bool> saveMatch(
     MailMessage message,
     MailRule rule,
-    RuleValues values, {
-    required bool demo,
-  }) => store.saveTransaction(
+    RuleValues values,
+  ) => store.saveTransaction(
     SavedTransaction(
       hash: message.hash,
       subject: message.header.subject,
@@ -251,23 +273,65 @@ class MailWorkspace {
         date: values.transactionDate,
         time: values.transactionTime,
       ),
-      demo: demo,
+      direction: rule.direction,
     ),
   );
 
+  Future<void> captureAccount(
+    MailboxAccount account,
+    List<MailRule> rules, {
+    required DateTime start,
+    required DateTime end,
+    required void Function(CaptureProgress) onProgress,
+  }) async {
+    if (rules.isEmpty) return;
+    void showStage(String stage) => onProgress(CaptureProgress(stage: stage));
+    final bySender = _rulesBySender(rules);
+    showStage('Connecting to mailbox…');
+    final session = await connect(account, onProgress: showStage);
+    try {
+      showStage('Searching for emails…');
+      final uids = await session.searchSentDateRange(start, end);
+      var processed = 0;
+      var saved = 0;
+      var duplicates = 0;
+      var skipped = 0;
+      void showCounts() => onProgress(
+        CaptureProgress(
+          stage: 'Processing emails…',
+          total: uids.length,
+          processed: processed,
+          saved: saved,
+          duplicates: duplicates,
+          skipped: skipped,
+        ),
+      );
+      showCounts();
+      await _scan(
+        session,
+        uids,
+        bySender,
+        onOutcome: (outcome) {
+          processed++;
+          switch (outcome) {
+            case _CaptureOutcome.saved:
+              saved++;
+            case _CaptureOutcome.duplicate:
+              duplicates++;
+            case _CaptureOutcome.skipped:
+              skipped++;
+          }
+          showCounts();
+        },
+      );
+    } finally {
+      session.close();
+    }
+  }
+
   Future<void> syncAccount(MailboxAccount account, List<MailRule> rules) async {
     if (rules.isEmpty) return;
-    final bySender = <String, List<MailRule>>{};
-    for (final rule in rules) {
-      bySender.putIfAbsent(rule.sender, () => []).add(rule);
-    }
-    for (final alternatives in bySender.values) {
-      alternatives.sort((a, b) {
-        final specificity = b.fixedTextLength.compareTo(a.fixedTextLength);
-        return specificity == 0 ? a.id.compareTo(b.id) : specificity;
-      });
-    }
-
+    final bySender = _rulesBySender(rules);
     final session = await connect(account);
     try {
       final cursor = await store.cursor(account.id);
@@ -279,37 +343,75 @@ class MailWorkspace {
       if (!sameInbox) {
         await store.saveCursor(account.id, InboxCursor(session.uidValidity, 0));
       }
-      for (var index = 0; index < uids.length; index += 20) {
-        final batch = uids.skip(index).take(20).toList();
-        final headers = <int, MailHeader>{
-          for (final header in await session.headers(batch)) header.uid: header,
-        };
-        for (final uid in batch) {
-          final candidates = bySender[headers[uid]?.sender];
-          if (candidates != null) {
-            try {
-              final message = await session.message(uid);
-              if (message != null) {
-                for (final rule in candidates) {
-                  final values = rule.match(message);
-                  if (values == null) continue;
-                  await saveMatch(message, rule, values, demo: false);
-                  break;
-                }
-              }
-            } on ImapMessageTooLarge {
-              // Keep later messages moving. Oversized messages remain visible
-              // in the inbox and opening one explains the detail limit.
-            }
-          }
-        }
-        await store.saveCursor(
+      await _scan(
+        session,
+        uids,
+        bySender,
+        onBatch: (lastUid) => store.saveCursor(
           account.id,
-          InboxCursor(session.uidValidity, batch.last),
-        );
-      }
+          InboxCursor(session.uidValidity, lastUid),
+        ),
+      );
     } finally {
       session.close();
     }
+  }
+
+  Map<String, List<MailRule>> _rulesBySender(List<MailRule> rules) {
+    final bySender = <String, List<MailRule>>{};
+    for (final rule in rules) {
+      bySender.putIfAbsent(rule.sender, () => []).add(rule);
+    }
+    for (final alternatives in bySender.values) {
+      alternatives.sort((a, b) {
+        final specificity = b.fixedTextLength.compareTo(a.fixedTextLength);
+        return specificity == 0 ? a.id.compareTo(b.id) : specificity;
+      });
+    }
+    return bySender;
+  }
+
+  Future<void> _scan(
+    ImapSession session,
+    List<int> uids,
+    Map<String, List<MailRule>> bySender, {
+    void Function(_CaptureOutcome)? onOutcome,
+    Future<void> Function(int)? onBatch,
+  }) async {
+    for (var index = 0; index < uids.length; index += 20) {
+      final batch = uids.skip(index).take(20).toList();
+      final headers = <int, MailHeader>{
+        for (final header in await session.headers(batch)) header.uid: header,
+      };
+      for (final uid in batch) {
+        final candidates = bySender[headers[uid]?.sender];
+        final outcome = candidates == null
+            ? _CaptureOutcome.skipped
+            : await _captureMessage(session, uid, candidates);
+        onOutcome?.call(outcome);
+      }
+      if (onBatch != null) await onBatch(batch.last);
+    }
+  }
+
+  Future<_CaptureOutcome> _captureMessage(
+    ImapSession session,
+    int uid,
+    List<MailRule> rules,
+  ) async {
+    final MailMessage? message;
+    try {
+      message = await session.message(uid);
+    } on ImapMessageTooLarge {
+      return _CaptureOutcome.skipped;
+    }
+    if (message == null) return _CaptureOutcome.skipped;
+    for (final rule in rules) {
+      final values = rule.match(message);
+      if (values == null) continue;
+      final inserted = await saveMatch(message, rule, values);
+      return inserted ? _CaptureOutcome.saved : _CaptureOutcome.duplicate;
+    }
+    return _CaptureOutcome.skipped;
   }
 }

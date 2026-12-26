@@ -4,14 +4,19 @@ Standalone Flutter test app for turning bank and wallet emails into structured t
 
 ## Try the rule workflow
 
-1. Open **Demo inbox** and select **Card payment at Northstar Coffee**. This sample shows an HTML email converted to a plain-text table.
-2. Select **Create rule**. Long-press to select each value, then label the amount, merchant, and optional payment instrument. Mark the changing reference number as **Ignore text**. The surrounding field names and separators become part of the template.
-3. Save the rule. Open **Card payment at Metro Market**, choose **Test rules**, and confirm the extracted values. **Save transaction** writes the match to SQLite. Repeating this step on the same message leaves one record in **Matches**.
-4. Try **Your statement is ready** to check that another email from the same sender does not match the card payment rule.
+1. Connect a mailbox and open a bank or wallet receipt from your inbox.
+2. Select **Create rule** and choose **Debit** or **Credit**. Long-press to label the amount and merchant, and optionally the payment instrument. Select just the amount, such as `1,250.50` from `INR 1,250.50`. Mark changing text such as a reference number as **Ignore text**.
+3. Save the rule. Open another receipt and choose **Test rules** to check what it extracts. **Save transaction** writes one record to SQLite per matching email.
 
 Use **Rules → Edit** to reopen the original email and change its labels or ignored text. Rules created before the app saved email samples ask you to select the original message in the inbox once. Saving changes keeps the existing rule and stores the sample on the device.
 
-**Transaction date** and **Transaction time** are optional labels. Each valid capture overrides the corresponding part of the email's sent timestamp. Cointrail reads ambiguous numeric dates as day-first and uses the email's original time zone unless the selected time includes an offset.
+**Transaction date** and **Transaction time** are optional labels. An invalid selection shows a warning on its label and uses the corresponding part of the email's sent timestamp when saving a transaction. Cointrail reads ambiguous numeric dates as day-first and uses the email's original time zone unless the selected time includes an offset.
+
+## Capture and view transactions
+
+In **Inbox**, select a connected mailbox and choose **Capture transactions**. Pick an inclusive range of email sent dates. Cointrail searches the mailbox for that period and shows its progress while applying your rules. Rules can assign a different transaction date from the email body. Repeating a capture preserves existing entries and saves any missing matches.
+
+In **Transactions**, select a month and year to see entries grouped by device-local date. The total beside each date sums its debits. Credits remain visible in the list. Amounts are stored as exact hundredths and displayed to two decimal places.
 
 ## Connect a mailbox
 
@@ -32,6 +37,8 @@ flutter pub get
 flutter analyze
 flutter test
 ```
+
+If an older development database contains string amounts, clear the debug app's storage on Android or delete the development app on iOS and install it again. This resets saved rules, transaction records, and mailbox connections for the development app.
 
 ## Android development
 

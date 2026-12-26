@@ -4,11 +4,11 @@ import 'dart:convert';
 import 'package:crypto/crypto.dart';
 import 'package:material_ui/material_ui.dart';
 
-import 'demo_mail.dart';
 import 'imap.dart';
 import 'mail_content.dart';
 import 'rule_editor.dart';
 import 'rules.dart';
+import 'transactions_view.dart';
 import 'workspace.dart';
 
 void main() => runApp(const MyApp());
@@ -98,6 +98,12 @@ class _MyAppState extends State<MyApp> {
     theme: _lightTheme,
     darkTheme: _darkTheme,
     themeMode: _themeMode,
+    localizationsDelegates: GlobalMaterialLocalizations.delegates,
+    supportedLocales: [
+      const Locale('en'),
+      for (final language in kMaterialSupportedLanguages)
+        if (language != 'en') Locale(language),
+    ],
     home: _Home(
       store: widget.store,
       openImapSession: widget.openImapSession,
@@ -133,6 +139,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   List<MailRule> _rules = [];
   MailRule? _ruleAwaitingSample;
   List<SavedTransaction> _transactions = [];
+  DateTime? _selectedTransactionMonth;
   List<MailHeader> _headers = [];
   List<int> _uids = [];
   MailboxAccount? _account;
@@ -146,12 +153,15 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   String? _inboxError;
   String? _storageError;
   String? _syncError;
+  String? _captureSummary;
+  String? _captureError;
+  CaptureProgress? _captureProgress;
+  bool _syncPending = false;
   Future<void>? _sync;
   Timer? _timer;
 
-  bool get _isDemo => _account == null;
-  int get _pageSize => _isDemo ? 3 : 20;
-  int get _total => _isDemo ? demoMessages.length : _uids.length;
+  static const _pageSize = 20;
+  int get _total => _uids.length;
   int get _pages => _total == 0 ? 1 : (_total + _pageSize - 1) ~/ _pageSize;
 
   @override
@@ -169,7 +179,11 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     _active = state == AppLifecycleState.resumed;
     if (_active) {
       unawaited(_syncAccounts());
-      if (_tab == 0 && _page == 0 && !_loading && !_isDemo) {
+      if (_tab == 0 &&
+          _page == 0 &&
+          !_loading &&
+          _captureProgress == null &&
+          _account != null) {
         unawaited(_loadPage(0, reload: true));
       }
     }
@@ -195,6 +209,10 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
         _rules = rules;
         _transactions = transactions;
         _account = accounts.firstOrNull;
+        _headers = [];
+        _uids = [];
+        _uidValidity = null;
+        _page = 0;
         _storageError = null;
       });
     } catch (_) {
@@ -209,33 +227,27 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     final request = ++_request;
     final account = _account;
     setState(() {
-      _loading = true;
+      _loading = account != null;
       _inboxError = null;
     });
+    if (account == null) return;
     try {
       List<MailHeader> headers;
       var uids = _uids;
       var validity = _uidValidity;
-      if (account == null) {
-        headers = [
-          for (final message in demoMessages.skip(page * 3).take(3))
-            message.header,
-        ];
-      } else {
-        final session = await _workspace.connect(account);
-        try {
-          if (reload || session.uidValidity != validity) {
-            uids = (await session.search()).reversed.toList();
-            validity = session.uidValidity;
-            if (!reload) page = 0;
-          }
-          headers = await session.headers(
-            uids.skip(page * 20).take(20).toList(),
-          );
-          headers.sort((a, b) => b.uid.compareTo(a.uid));
-        } finally {
-          session.close();
+      final session = await _workspace.connect(account);
+      try {
+        if (reload || session.uidValidity != validity) {
+          uids = (await session.search()).reversed.toList();
+          validity = session.uidValidity;
+          if (!reload) page = 0;
         }
+        headers = await session.headers(
+          uids.skip(page * _pageSize).take(_pageSize).toList(),
+        );
+        headers.sort((a, b) => b.uid.compareTo(a.uid));
+      } finally {
+        session.close();
       }
       if (!mounted || request != _request) return;
       setState(() {
@@ -259,6 +271,8 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
       _uids = [];
       _uidValidity = null;
       _page = 0;
+      _captureSummary = null;
+      _captureError = null;
     });
     await _loadPage(0, reload: true);
   }
@@ -268,6 +282,11 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   }
 
   Future<void> _syncAccounts() {
+    if (_captureProgress != null) {
+      _syncPending = true;
+      return Future.value();
+    }
+    _syncPending = false;
     final running = _sync;
     if (running != null) return running;
     if (_accounts.isEmpty || _rules.isEmpty) return Future.value();
@@ -294,7 +313,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
       }
       if (mounted) await _reloadTransactions();
     } catch (_) {
-      failure ??= 'Saved matches could not be loaded.';
+      failure ??= 'Saved transactions could not be loaded.';
     } finally {
       _sync = null;
       if (mounted) setState(() => _syncError = failure);
@@ -302,29 +321,23 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   }
 
   Future<void> _openMessage(MailHeader header) async {
-    if (_opening) return;
+    final account = _account;
+    if (_opening || account == null) return;
     final rule = _ruleAwaitingSample;
     setState(() => _opening = true);
-    final account = _account;
     final expectedValidity = _uidValidity;
     try {
       final MailMessage? fetched;
-      if (account == null) {
-        fetched = demoMessages.firstWhere(
-          (item) => item.header.uid == header.uid,
-        );
-      } else {
-        final session = await _workspace.connect(account);
-        try {
-          if (expectedValidity != session.uidValidity) {
-            throw const FormatException(
-              'The inbox changed. Refresh it and open the email again.',
-            );
-          }
-          fetched = await session.message(header.uid);
-        } finally {
-          session.close();
+      final session = await _workspace.connect(account);
+      try {
+        if (expectedValidity != session.uidValidity) {
+          throw const FormatException(
+            'The inbox changed. Refresh it and open the email again.',
+          );
         }
+        fetched = await session.message(header.uid);
+      } finally {
+        session.close();
       }
       if (!mounted) return;
       final message = fetched;
@@ -354,7 +367,6 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
                 message,
                 rule,
                 values,
-                demo: account == null,
               );
               await _reloadTransactions();
               return inserted;
@@ -447,6 +459,65 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     if (mounted) setState(() => _transactions = transactions);
   }
 
+  Future<void> _captureTransactions() async {
+    final account = _account;
+    if (account == null || _rules.isEmpty || _captureProgress != null) return;
+    final today = DateUtils.dateOnly(DateTime.now());
+    final range = await showDateRangePicker(
+      context: context,
+      firstDate: DateTime(1),
+      lastDate: today,
+      initialDateRange: DateTimeRange(
+        start: DateTime(today.year, today.month),
+        end: today,
+      ),
+      helpText: 'Email sent date range',
+      saveText: 'Capture',
+    );
+    if (range == null || !mounted || _account != account) return;
+
+    final rules = List.of(_rules);
+    var progress = const CaptureProgress(stage: 'Waiting for mailbox sync…');
+    setState(() {
+      _captureProgress = progress;
+      _captureSummary = null;
+      _captureError = null;
+    });
+    String? failure;
+    try {
+      await _sync;
+      if (!mounted) return;
+      await _workspace.captureAccount(
+        account,
+        rules,
+        start: range.start,
+        end: range.end,
+        onProgress: (update) {
+          progress = update;
+          if (mounted) setState(() => _captureProgress = update);
+        },
+      );
+    } catch (error) {
+      failure = _errorMessage(error);
+    }
+    if (!mounted) return;
+    try {
+      await _reloadTransactions();
+    } catch (_) {
+      failure ??= 'Saved transactions could not be loaded.';
+    }
+    if (!mounted) return;
+    setState(() {
+      _captureProgress = null;
+      _captureError = failure;
+      _captureSummary = failure == null && progress.total == 0
+          ? 'No emails were sent in this date range.'
+          : 'Saved ${progress.saved} · Already saved ${progress.duplicates}'
+                ' · Skipped ${progress.skipped}';
+    });
+    if (_active && _syncPending) unawaited(_syncAccounts());
+  }
+
   Future<void> _addMailbox() async {
     final account = await showDialog<MailboxAccount>(
       context: context,
@@ -485,19 +556,20 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     if (confirmed != true || !mounted) return;
     try {
       // Remove it from future sync runs before waiting for the current run.
-      setState(
-        () => _accounts = _accounts
-            .where((item) => item.id != account.id)
-            .toList(),
-      );
+      setState(() {
+        _opening = true;
+        _accounts = _accounts.where((item) => item.id != account.id).toList();
+      });
       await _sync;
       await widget.store.removeAccount(account);
-      if (mounted) await _switchMailbox(null);
+      if (mounted) await _switchMailbox(_accounts.firstOrNull);
     } catch (error) {
       if (mounted) {
         _notice(_errorMessage(error));
         await _start();
       }
+    } finally {
+      if (mounted) setState(() => _opening = false);
     }
   }
 
@@ -506,6 +578,9 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
+    if (_captureProgress case final progress?) {
+      return _captureScreen(progress);
+    }
     final scheme = Theme.of(context).colorScheme;
     return Scaffold(
       appBar: AppBar(
@@ -531,7 +606,9 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
         actions: [
           if (_tab == 0)
             IconButton(
-              onPressed: _loading || _opening ? null : _refresh,
+              onPressed: _account == null || _loading || _opening
+                  ? null
+                  : _refresh,
               icon: const Icon(Icons.refresh),
               tooltip: 'Refresh inbox',
             ),
@@ -572,7 +649,13 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
           constraints: const BoxConstraints(maxWidth: 760),
           child: switch (_tab) {
             1 => _rulesView(),
-            2 => _transactionsView(),
+            2 => TransactionsView(
+              transactions: _transactions,
+              selectedMonth: _selectedTransactionMonth,
+              onMonthSelected: (month) =>
+                  setState(() => _selectedTransactionMonth = month),
+              storageError: _storageError,
+            ),
             _ => _inboxView(),
           },
         ),
@@ -599,9 +682,57 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
           NavigationDestination(
             icon: Icon(Icons.receipt_long_outlined),
             selectedIcon: Icon(Icons.receipt_long),
-            label: 'Matches',
+            label: 'Transactions',
           ),
         ],
+      ),
+    );
+  }
+
+  Widget _captureScreen(CaptureProgress progress) {
+    final total = progress.total;
+    return PopScope(
+      canPop: false,
+      child: Scaffold(
+        appBar: AppBar(title: const Text('Capture transactions')),
+        body: SafeArea(
+          child: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 420),
+              child: Padding(
+                padding: const EdgeInsets.all(24),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    LinearProgressIndicator(
+                      value: total == null
+                          ? null
+                          : total == 0
+                          ? 1
+                          : progress.processed / total,
+                    ),
+                    const SizedBox(height: 16),
+                    Semantics(
+                      liveRegion: true,
+                      child: Text(
+                        total == null
+                            ? progress.stage
+                            : 'Processed ${progress.processed} of $total emails',
+                        textAlign: TextAlign.center,
+                      ),
+                    ),
+                    if (total != null)
+                      Text(
+                        'Saved ${progress.saved}',
+                        textAlign: TextAlign.center,
+                      ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
       ),
     );
   }
@@ -609,6 +740,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   Widget _inboxView() {
     final textTheme = Theme.of(context).textTheme;
     final editing = _ruleAwaitingSample;
+    final hasMailbox = _account != null;
     return ListView(
       padding: const EdgeInsets.fromLTRB(20, 10, 20, 20),
       children: [
@@ -629,50 +761,65 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
             ),
           ],
         ),
-        const SizedBox(height: 16),
-        Row(
-          children: [
-            Expanded(
-              child: DropdownMenu<String>(
-                key: ValueKey(_account?.id),
-                leadingIcon: Icon(
-                  _isDemo ? Icons.science_outlined : Icons.mail_outline,
+        if (hasMailbox) ...[
+          const SizedBox(height: 16),
+          Row(
+            children: [
+              Expanded(
+                child: DropdownMenu<String>(
+                  key: ValueKey(_account?.id),
+                  leadingIcon: const Icon(Icons.mail_outline),
+                  initialSelection: _account?.id,
+                  expandedInsets: EdgeInsets.zero,
+                  label: const Text('Mailbox'),
+                  enabled: !_opening,
+                  onSelected: (id) {
+                    final mailbox = _accounts
+                        .where((item) => item.id == id)
+                        .firstOrNull;
+                    if (mailbox != null) unawaited(_switchMailbox(mailbox));
+                  },
+                  dropdownMenuEntries: [
+                    for (final account in _accounts)
+                      DropdownMenuEntry(
+                        value: account.id,
+                        label: '${account.username} · ${account.host}',
+                      ),
+                  ],
                 ),
-                initialSelection: _account?.id ?? 'demo',
-                expandedInsets: EdgeInsets.zero,
-                label: const Text('Mailbox'),
-                onSelected: _opening
-                    ? null
-                    : (id) {
-                        if (id == null) return;
-                        final mailbox = _accounts
-                            .where((item) => item.id == id)
-                            .firstOrNull;
-                        unawaited(_switchMailbox(mailbox));
-                      },
-                dropdownMenuEntries: [
-                  const DropdownMenuEntry(value: 'demo', label: 'Demo inbox'),
-                  for (final account in _accounts)
-                    DropdownMenuEntry(
-                      value: account.id,
-                      label: '${account.username} · ${account.host}',
-                    ),
-                ],
               ),
-            ),
-            if (!_isDemo)
               IconButton(
                 tooltip: 'Disconnect mailbox',
                 onPressed: _opening ? null : _disconnectMailbox,
                 icon: const Icon(Icons.link_off),
               ),
+            ],
+          ),
+          if (editing == null) ...[
+            const SizedBox(height: 12),
+            Align(
+              alignment: Alignment.centerLeft,
+              child: FilledButton.tonalIcon(
+                onPressed: _loading || _opening || _rules.isEmpty
+                    ? null
+                    : _captureTransactions,
+                icon: const Icon(Icons.receipt_long_outlined),
+                label: const Text('Capture transactions'),
+              ),
+            ),
+            if (_rules.isEmpty)
+              const Text(
+                'Open an email and select Create rule to start capturing transactions.',
+              ),
           ],
-        ),
+        ],
         const SizedBox(height: 18),
         if (_storageError case final error?) _status(error, error: true),
         if (_inboxError case final error?) _status(error, error: true),
         if (_syncError case final error?)
           _status('Import delayed for $error', error: true),
+        if (_captureError case final error?) _status(error, error: true),
+        if (_captureSummary case final summary?) _status(summary),
         if (editing != null) ...[
           _status(
             'Select the original email from ${editing.sender} to edit this rule.',
@@ -689,13 +836,16 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
               child: const Text('Cancel email selection'),
             ),
           ),
-        ] else if (_isDemo)
-          _status(
-            'Open a card payment to create a rule, then test it on another sample.',
-          ),
-        if (_loading && !_isDemo) _status('Loading inbox…'),
+        ],
+        if (_loading && hasMailbox) _status('Loading inbox…'),
         if (_loading || _opening) const LinearProgressIndicator(),
-        if (!_loading && _headers.isEmpty && _inboxError == null)
+        if (!_loading && !hasMailbox)
+          const _Empty(
+            icon: Icons.mail_outline,
+            title: 'Connect a mailbox',
+            description: 'Use Add mailbox to connect an IMAP inbox.',
+          ),
+        if (!_loading && hasMailbox && _headers.isEmpty && _inboxError == null)
           const _Empty(
             icon: Icons.inbox_outlined,
             title: 'This inbox is empty',
@@ -801,46 +951,6 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
         ),
     ],
   );
-
-  Widget _transactionsView() => _collectionView(
-    title: 'Matches',
-    empty: const _Empty(
-      icon: Icons.receipt_long_outlined,
-      title: 'No saved matches',
-      description:
-          'Open an email, test your rules, and save a matching result.',
-    ),
-    items: [
-      for (final transaction in _transactions)
-        ListTile(
-          leading: const Icon(Icons.receipt_long_outlined),
-          title: Text(transaction.values.merchant),
-          isThreeLine: true,
-          subtitle: Text(
-            [
-              '${transaction.demo ? 'Demo · ' : ''}${transaction.ruleName}',
-              transaction.values.instrument ?? transaction.sender,
-              _formatTransactionTimestamp(transaction.date),
-            ].join('\n'),
-          ),
-          trailing: Text(
-            transaction.values.amount,
-            style: const TextStyle(fontWeight: FontWeight.w700),
-          ),
-        ),
-    ],
-  );
-
-  String _formatTransactionTimestamp(DateTime date) {
-    final localDate = date.toLocal();
-    final localizations = MaterialLocalizations.of(context);
-    final day = localizations.formatShortDate(localDate);
-    final time = localizations.formatTimeOfDay(
-      TimeOfDay.fromDateTime(localDate),
-      alwaysUse24HourFormat: MediaQuery.alwaysUse24HourFormatOf(context),
-    );
-    return '$day · $time';
-  }
 
   Widget _collectionView({
     required String title,

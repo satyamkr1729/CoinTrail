@@ -16,6 +16,42 @@ enum RuleField {
   bool get _isTimestamp => this == transactionDate || this == transactionTime;
 }
 
+enum TransactionDirection {
+  debit('Debit'),
+  credit('Credit');
+
+  const TransactionDirection(this.label);
+  final String label;
+
+  static TransactionDirection fromJson(String? value) =>
+      value == null ? debit : values.byName(value);
+}
+
+const amountSelectionError = 'Select just the amount, for example 1,250.50.';
+
+final _amountPattern = RegExp(
+  r'^(?:[0-9]+|[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,2}(?:,[0-9]{2})*,[0-9]{3})'
+  r'(?:\.[0-9]{1,2})?$',
+);
+final _digitGroupBoundary = RegExp(r'\B(?=(?:[0-9]{3})+$)');
+
+int? parseAmountMinor(String input) {
+  final value = input.trim();
+  if (!_amountPattern.hasMatch(value)) return null;
+  final parts = value.replaceAll(',', '').split('.');
+  final fraction = parts.length == 1 ? '00' : parts.last.padRight(2, '0');
+  return int.tryParse('${parts.first}$fraction');
+}
+
+String formatAmountMinor(BigInt amount) {
+  final digits = amount.toString().padLeft(3, '0');
+  final separator = digits.length - 2;
+  final whole = digits
+      .substring(0, separator)
+      .replaceAll(_digitGroupBoundary, ',');
+  return '$whole.${digits.substring(separator)}';
+}
+
 class TextMark {
   const TextMark(this.start, this.end, this.field);
 
@@ -77,7 +113,7 @@ class RuleSample {
 
 class RuleValues {
   const RuleValues({
-    required this.amount,
+    required this.amountMinor,
     required this.merchant,
     this.instrument,
     this.transactionDate,
@@ -85,21 +121,23 @@ class RuleValues {
   });
 
   factory RuleValues.fromJson(Map<String, dynamic> json) => RuleValues(
-    amount: json['amount'] as String,
+    amountMinor: json['amountMinor'] as int,
     merchant: json['merchant'] as String,
     instrument: json['instrument'] as String?,
     transactionDate: json['transactionDate'] as String?,
     transactionTime: json['transactionTime'] as String?,
   );
 
-  final String amount;
+  final int amountMinor;
   final String merchant;
   final String? instrument;
   final String? transactionDate;
   final String? transactionTime;
 
+  String get amount => formatAmountMinor(BigInt.from(amountMinor));
+
   Map<String, dynamic> toJson() => {
-    'amount': amount,
+    'amountMinor': amountMinor,
     'merchant': merchant,
     'instrument': instrument,
     if (transactionDate != null) 'transactionDate': transactionDate,
@@ -232,6 +270,7 @@ class MailRule {
     required this.id,
     required this.name,
     required this.sender,
+    required this.direction,
     required this.sample,
     required List<List<_RulePart>> parts,
   }) : _blocks = parts.map(_RuleBlock.new).toList();
@@ -243,6 +282,7 @@ class MailRule {
       id: json['id'] as String,
       name: json['name'] as String,
       sender: sender,
+      direction: TransactionDirection.fromJson(json['direction'] as String?),
       sample: sample == null ? null : RuleSample.fromJson(sample, sender),
       parts: (json['blocks'] as List).map((block) {
         return (block as List).map((part) {
@@ -256,6 +296,7 @@ class MailRule {
     required String name,
     required MailMessage sample,
     required List<TextMark> marks,
+    TransactionDirection? direction,
     MailRule? previous,
   }) {
     final sender = sample.header.sender;
@@ -325,6 +366,9 @@ class MailRule {
         !selections.containsKey(RuleField.merchant)) {
       throw const FormatException('Label the amount and the merchant.');
     }
+    if (parseAmountMinor(selections[RuleField.amount]!) == null) {
+      throw const FormatException(amountSelectionError);
+    }
     // Keep a fixed anchor alongside each captured block so a same-sender
     // message with a different layout cannot match on arbitrary text alone.
     for (final block in blocks) {
@@ -342,16 +386,13 @@ class MailRule {
       id: previous?.id ?? const Uuid().v4(),
       name: name,
       sender: sender,
+      direction: direction ?? previous?.direction ?? TransactionDirection.debit,
       sample: RuleSample(sample, ordered),
       parts: blocks,
     );
-    final example = rule.match(sample);
+    final example = rule._captureValues(body, rule._blocks);
     if (example == null ||
-        example.amount != selections[RuleField.amount] ||
-        example.merchant != selections[RuleField.merchant] ||
-        example.instrument != selections[RuleField.instrument] ||
-        example.transactionDate != selections[RuleField.transactionDate] ||
-        example.transactionTime != selections[RuleField.transactionTime]) {
+        selections.entries.any((entry) => example[entry.key] != entry.value)) {
       throw const FormatException(
         'Keep the words or punctuation around each value so the rule can find its exact boundaries.',
       );
@@ -362,6 +403,7 @@ class MailRule {
   final String id;
   final String name;
   final String sender;
+  final TransactionDirection direction;
   final RuleSample? sample;
   final List<_RuleBlock> _blocks;
   late final _timestampFallbacks = _buildTimestampFallbacks();
@@ -404,6 +446,7 @@ class MailRule {
     'id': id,
     'name': name,
     'sender': sender,
+    'direction': direction.name,
     if (sample case final source?) 'sample': source.toJson(),
     'blocks': [
       for (final block in _blocks)
@@ -425,6 +468,23 @@ class MailRule {
   }
 
   RuleValues? _matchValues(String body, List<_RuleBlock> blocks) {
+    final values = _captureValues(body, blocks);
+    if (values == null) return null;
+    final amount = values[RuleField.amount];
+    final merchant = values[RuleField.merchant];
+    if (amount == null || merchant == null) return null;
+    final amountMinor = parseAmountMinor(amount);
+    if (amountMinor == null) return null;
+    return RuleValues(
+      amountMinor: amountMinor,
+      merchant: merchant,
+      instrument: values[RuleField.instrument],
+      transactionDate: values[RuleField.transactionDate],
+      transactionTime: values[RuleField.transactionTime],
+    );
+  }
+
+  Map<RuleField, String>? _captureValues(String body, List<_RuleBlock> blocks) {
     final matches = _matchBlocks(body, blocks);
     if (matches == null) return null;
 
@@ -439,16 +499,7 @@ class MailRule {
         if (value.isNotEmpty) values[field] = value;
       }
     }
-    final amount = values[RuleField.amount];
-    final merchant = values[RuleField.merchant];
-    if (amount == null || merchant == null) return null;
-    return RuleValues(
-      amount: amount,
-      merchant: merchant,
-      instrument: values[RuleField.instrument],
-      transactionDate: values[RuleField.transactionDate],
-      transactionTime: values[RuleField.transactionTime],
-    );
+    return values;
   }
 
   List<TextMark>? recoverMarks(MailMessage message) {

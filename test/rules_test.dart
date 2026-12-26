@@ -1,11 +1,12 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
-import 'package:cointrail/demo_mail.dart';
 import 'package:cointrail/mail_content.dart';
 import 'package:cointrail/rules.dart';
 import 'package:cointrail/workspace.dart';
 import 'package:flutter_test/flutter_test.dart';
+
+import 'fixtures/sample_mail.dart';
 
 TextMark mark(String body, String selection, RuleField field) {
   final start = body.indexOf(selection);
@@ -88,7 +89,7 @@ void main() {
       expect(values, isNotNull, reason: candidate);
       expect(values!.transactionDate, date);
       expect(values.transactionTime, time);
-      await workspace.saveMatch(message, restored, values, demo: false);
+      await workspace.saveMatch(message, restored, values);
       final saved = SavedTransaction.fromJson(
         jsonDecode(jsonEncode(store.saved!.toJson())) as Map<String, dynamic>,
       );
@@ -110,7 +111,7 @@ void main() {
       name: 'Harbor card payment',
       sample: sample,
       marks: [
-        mark(sample.body, 'INR 280.00', RuleField.amount),
+        mark(sample.body, '280.00', RuleField.amount),
         mark(sample.body, 'Northstar Coffee', RuleField.merchant),
         mark(sample.body, '•• 4821', RuleField.instrument),
         mark(sample.body, 'HB-10494', RuleField.ignore),
@@ -129,7 +130,8 @@ void main() {
       RuleField.ignore,
     ]);
     final match = restored.match(demoMessages[1]);
-    expect(match?.amount, 'INR 1,250.50');
+    expect(match?.amount, '1,250.50');
+    expect(match?.amountMinor, 125050);
     expect(match?.merchant, 'Metro Market');
     expect(match?.instrument, '•• 7384');
     expect(restored.match(demoMessages[3]), isNull);
@@ -155,7 +157,7 @@ void main() {
         name: 'Card payments',
         sample: northstar,
         marks: [
-          mark(northstar.body, 'INR 280.00', RuleField.amount),
+          mark(northstar.body, '280.00', RuleField.amount),
           mark(northstar.body, 'Northstar Coffee', RuleField.merchant),
           mark(northstar.body, '•• 4821', RuleField.instrument),
         ],
@@ -167,7 +169,7 @@ void main() {
       final recovered = legacy.recoverMarks(northstar)!;
       expect(
         recovered.map((mark) => northstar.body.substring(mark.start, mark.end)),
-        ['INR 280.00', 'Northstar Coffee', '•• 4821'],
+        ['280.00', 'Northstar Coffee', '•• 4821'],
       );
       final updated = MailRule.fromSample(
         name: 'Card payments',
@@ -206,8 +208,9 @@ void main() {
     final rule = MailRule.fromSample(
       name: 'Wallet credit',
       sample: sample,
+      direction: TransactionDirection.credit,
       marks: [
-        mark(sample.body, 'INR 700.00', RuleField.amount),
+        mark(sample.body, '700.00', RuleField.amount),
         mark(sample.body, 'Priya Rao', RuleField.merchant),
       ],
     );
@@ -220,7 +223,11 @@ void main() {
       body: 'Wallet credit received\n\nAmount: INR 86.50\nFrom: Alex Patel',
       hash: 'next',
     );
-    expect(rule.match(next)?.amount, 'INR 86.50');
+    expect(rule.match(next)?.amount, '86.50');
+    expect(
+      MailRule.fromJson(rule.toJson()).direction,
+      TransactionDirection.credit,
+    );
     expect(rule.match(next)?.merchant, 'Alex Patel');
     expect(rule.match(next)?.instrument, isNull);
     final changedFixedText = MailMessage(
@@ -232,6 +239,54 @@ void main() {
       hash: 'reversal',
     );
     expect(rule.match(changedFixedText), isNull);
+  });
+
+  test('Validates captured amounts and stores exact hundredths', () {
+    MailMessage email(String amount) => MailMessage(
+      header: const MailHeader(
+        uid: 1,
+        sender: 'bank@example.com',
+        subject: 'Payment',
+      ),
+      body: 'Amount: $amount\nPaid to: Acme',
+      hash: amount,
+    );
+
+    MailRule ruleFor(String amount) {
+      final sample = email(amount);
+      return MailRule.fromSample(
+        name: 'Payment',
+        sample: sample,
+        marks: [
+          mark(sample.body, amount, RuleField.amount),
+          mark(sample.body, 'Acme', RuleField.merchant),
+        ],
+      );
+    }
+
+    final rule = ruleFor('15');
+    expect(rule.direction, TransactionDirection.debit);
+    expect(
+      MailRule.fromJson(rule.toJson()..remove('direction')).direction,
+      TransactionDirection.debit,
+    );
+    for (final (input, amountMinor) in [
+      ('0.05', 5),
+      ('45.5', 4550),
+      ('1,234,567.89', 123456789),
+      ('12,34,567.89', 123456789),
+    ]) {
+      final values = rule.match(email(input))!;
+      expect(values.amountMinor, amountMinor);
+      final json = values.toJson();
+      expect(json['amountMinor'], amountMinor);
+      expect(json, isNot(contains('amount')));
+      expect(RuleValues.fromJson(json).amountMinor, amountMinor);
+    }
+    for (final input in ['INR 50', '50 paid', '1,25', '2.555', '-12', '1e3']) {
+      expect(() => ruleFor(input), throwsFormatException);
+      expect(rule.match(email(input)), isNull, reason: input);
+    }
   });
 }
 

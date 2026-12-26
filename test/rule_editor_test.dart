@@ -27,6 +27,13 @@ Future<void> _labelWord(
   bool exactRange = false,
 }) async {
   final body = find.byType(SelectableText);
+  if (body.evaluate().isEmpty) {
+    await tester.scrollUntilVisible(
+      body,
+      100,
+      scrollable: find.byType(Scrollable).first,
+    );
+  }
   await tester.ensureVisible(body);
   await tester.pumpAndSettle();
   final selectable = find.descendant(
@@ -173,13 +180,16 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('Label the amount and the merchant.'), findsOneWidget);
 
+      await _labelWord(tester, 'Acme', RuleField.amount);
+      expect(find.text(amountSelectionError), findsOneWidget);
+      expect(find.byTooltip('Remove Amount label'), findsNothing);
       await _labelWord(tester, '50', RuleField.amount);
       await _labelWord(tester, 'Acme', RuleField.merchant);
       await _labelWord(tester, 'abc', RuleField.ignore);
       await tester.tap(find.text('Save rule'));
       await tester.pumpAndSettle();
       expect(saved, isNotNull);
-      expect(saved?.match(_secondMessage)?.amount, '120');
+      expect(saved?.match(_secondMessage)?.amount, '120.00');
       expect(saved?.match(_secondMessage)?.merchant, 'Cafe');
 
       await tester.tap(find.text('Test rules'));
@@ -247,6 +257,75 @@ void main() {
     expect(find.text('17:40'), findsOneWidget);
   });
 
+  testWidgets('Warns about invalid date and time without blocking rule save', (
+    tester,
+  ) async {
+    const message = MailMessage(
+      header: MailHeader(uid: 1, sender: 'bank@example.com', subject: 'Alert'),
+      body:
+          'Amount: 50\nPaid to: Acme\nDate: invalid 2026-12-11\nTime: unknown',
+      hash: 'invalid-timestamps',
+    );
+    MailRule? saved;
+
+    await tester.pumpWidget(
+      MaterialApp(
+        home: MessagePage(
+          message: message,
+          rules: const [],
+          onSaveRule: (rule) async => saved = rule,
+          onSaveTransaction: (_, _) async => false,
+        ),
+      ),
+    );
+    await tester.tap(find.text('Create rule'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Credit'));
+    await tester.pumpAndSettle();
+    await _labelWord(tester, '50', RuleField.amount);
+    await _labelWord(tester, 'Acme', RuleField.merchant);
+    await _labelWord(tester, 'invalid', RuleField.transactionDate);
+    await _labelWord(tester, 'unknown', RuleField.transactionTime);
+    expect(find.text('Invalid date format'), findsOneWidget);
+    expect(find.text('Invalid time format'), findsOneWidget);
+    await tester.tap(find.text('Save rule'));
+    await tester.pumpAndSettle();
+    expect(saved?.direction, TransactionDirection.credit);
+
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pumpWidget(
+      MaterialApp(
+        home: RuleEditorPage(
+          message: message,
+          previous: saved,
+          initialMarks: saved!.sample!.marks,
+          onSave: (_) async {},
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Invalid date format'), findsOneWidget);
+    expect(find.text('Invalid time format'), findsOneWidget);
+    expect(
+      tester
+          .widget<SegmentedButton<TransactionDirection>>(
+            find.byType(SegmentedButton<TransactionDirection>),
+          )
+          .selected,
+      {TransactionDirection.credit},
+    );
+    await _labelWord(
+      tester,
+      '2026-12-11',
+      RuleField.transactionDate,
+      exactRange: true,
+    );
+    expect(find.text('Invalid date format'), findsNothing);
+    await tester.tap(find.byTooltip('Remove Transaction time label'));
+    await tester.pumpAndSettle();
+    expect(find.text('Invalid time format'), findsNothing);
+  });
+
   testWidgets(
     'previews an existing match and writes only after explicit save',
     (tester) async {
@@ -276,7 +355,7 @@ void main() {
       await tester.tap(find.text('Test rules'));
       await tester.pumpAndSettle();
       expect(transaction, isNull);
-      expect(find.text('120'), findsOneWidget);
+      expect(find.text('120.00'), findsOneWidget);
       expect(find.text('Cafe'), findsOneWidget);
       await tester.tap(find.text('Save transaction'));
       await tester.pumpAndSettle();

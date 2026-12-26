@@ -1,7 +1,7 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
-import 'mail_content.dart';
+import 'package:cointrail/mail_content.dart';
 
 const _bank = 'alerts@harborbank.example';
 
