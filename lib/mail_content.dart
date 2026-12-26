@@ -11,6 +11,7 @@ class MailHeader {
     required this.sender,
     required this.subject,
     this.date,
+    this.sentOffsetMinutes,
   });
 
   factory MailHeader.parse(int uid, List<int> bytes) {
@@ -21,11 +22,13 @@ class MailHeader {
       r"[\w.!#$%&'*+/=?^_{}|~\x60-]+@[\w.-]+",
       unicode: true,
     ).firstMatch(angleAddress ?? from);
+    final sent = _parseDate(headers['date'] ?? '');
     return MailHeader(
       uid: uid,
       sender: address?.group(0)?.toLowerCase() ?? '',
       subject: _decodeHeader(headers['subject'] ?? '(No subject)'),
-      date: _parseDate(headers['date'] ?? ''),
+      date: sent?.date,
+      sentOffsetMinutes: sent?.offsetMinutes,
     );
   }
 
@@ -33,6 +36,7 @@ class MailHeader {
   final String sender;
   final String subject;
   final DateTime? date;
+  final int? sentOffsetMinutes;
 }
 
 class MailMessage {
@@ -80,9 +84,9 @@ Map<String, String> _headers(String raw) {
   return result;
 }
 
-DateTime? _parseDate(String date) {
+({DateTime date, int? offsetMinutes})? _parseDate(String date) {
   final match = RegExp(
-    r'(\d{1,2})\s+([a-z]{3})\s+(\d{4})\s+(\d\d):(\d\d)(?::(\d\d))?\s+([+-]\d{4}|GMT|UTC|UT)',
+    r'(\d{1,2})\s+([a-z]{3})\s+(\d{2,4})\s+(\d\d):(\d\d)(?::(\d\d))?\s+([+-]\d{4}|[a-z]{2,3})(?![a-z0-9])',
     caseSensitive: false,
   ).firstMatch(date);
   if (match == null) return null;
@@ -102,19 +106,55 @@ DateTime? _parseDate(String date) {
   ];
   final month = months.indexOf(match[2]!.toLowerCase()) + 1;
   if (month == 0) return null;
-  final zone = match[7]!;
-  final offset = zone.length == 5
-      ? (int.parse(zone.substring(1, 3)) * 60 + int.parse(zone.substring(3))) *
-            (zone.startsWith('-') ? -1 : 1)
-      : 0;
-  return DateTime.utc(
-    int.parse(match[3]!),
-    month,
-    int.parse(match[1]!),
-    int.parse(match[4]!),
-    int.parse(match[5]!),
-    int.tryParse(match[6] ?? '') ?? 0,
-  ).subtract(Duration(minutes: offset));
+
+  final zone = match[7]!.toUpperCase();
+  final int offset;
+  if (zone.length == 5) {
+    final offsetHours = int.parse(zone.substring(1, 3));
+    final offsetMinutes = int.parse(zone.substring(3));
+    if (offsetHours > 23 || offsetMinutes > 59) return null;
+    offset = (offsetHours * 60 + offsetMinutes) * (zone[0] == '-' ? -1 : 1);
+  } else {
+    const zoneOffsets = {
+      'UT': 0,
+      'UTC': 0,
+      'GMT': 0,
+      'EDT': -240,
+      'EST': -300,
+      'CDT': -300,
+      'CST': -360,
+      'MDT': -360,
+      'MST': -420,
+      'PDT': -420,
+      'PST': -480,
+    };
+    final namedOffset = zoneOffsets[zone];
+    if (namedOffset == null) return null;
+    offset = namedOffset;
+  }
+
+  final yearDigits = match[3]!;
+  final number = int.parse(yearDigits);
+  final year = switch (yearDigits.length) {
+    2 when number < 50 => number + 2000,
+    2 || 3 => number + 1900,
+    _ => number,
+  };
+  final day = int.parse(match[1]!);
+  final hour = int.parse(match[4]!);
+  final minute = int.parse(match[5]!);
+  final second = int.parse(match[6] ?? '0');
+  if (day == 0 || day > 31 || hour > 23 || minute > 59 || second > 60) {
+    return null;
+  }
+  final wallClock = DateTime.utc(year, month, day, hour, minute);
+  if (wallClock.day != day) return null;
+  return (
+    date: wallClock.add(Duration(seconds: second, minutes: -offset)),
+    // The Date header represents a UTC instant but says nothing about the
+    // sender's local time zone when its offset is explicitly unknown.
+    offsetMinutes: zone == '-0000' ? null : offset,
+  );
 }
 
 String _decodeHeader(String value) {

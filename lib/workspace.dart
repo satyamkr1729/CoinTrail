@@ -6,6 +6,7 @@ import 'package:material_ui/material_ui.dart' show ThemeMode;
 import 'imap.dart';
 import 'mail_content.dart';
 import 'rules.dart';
+import 'transaction_timestamp.dart';
 
 class InboxCursor {
   const InboxCursor(this.uidValidity, this.lastUid);
@@ -244,7 +245,12 @@ class MailWorkspace {
       sender: message.header.sender,
       ruleName: rule.name,
       values: values,
-      date: message.header.date ?? DateTime.now(),
+      date: resolveTransactionTimestamp(
+        sentAt: message.header.date ?? DateTime.now(),
+        sentOffsetMinutes: message.header.sentOffsetMinutes,
+        date: values.transactionDate,
+        time: values.transactionTime,
+      ),
       demo: demo,
     ),
   );

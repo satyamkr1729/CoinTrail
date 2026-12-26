@@ -6,10 +6,14 @@ enum RuleField {
   amount('Amount'),
   merchant('Merchant / counterparty'),
   instrument('Payment instrument'),
+  transactionDate('Transaction date'),
+  transactionTime('Transaction time'),
   ignore('Ignore text');
 
   const RuleField(this.label);
   final String label;
+
+  bool get _isTimestamp => this == transactionDate || this == transactionTime;
 }
 
 class TextMark {
@@ -45,6 +49,7 @@ class RuleSample {
           sender: sender,
           subject: json['subject'] as String,
           date: date == null ? null : DateTime.parse(date),
+          sentOffsetMinutes: json['sentOffsetMinutes'] as int?,
         ),
         body: json['body'] as String,
         hash: json['hash'] as String,
@@ -63,6 +68,7 @@ class RuleSample {
     'uid': message.header.uid,
     'subject': message.header.subject,
     'date': message.header.date?.toIso8601String(),
+    'sentOffsetMinutes': ?message.header.sentOffsetMinutes,
     'body': message.body,
     'hash': message.hash,
     'marks': [for (final mark in marks) mark.toJson()],
@@ -74,22 +80,30 @@ class RuleValues {
     required this.amount,
     required this.merchant,
     this.instrument,
+    this.transactionDate,
+    this.transactionTime,
   });
 
   factory RuleValues.fromJson(Map<String, dynamic> json) => RuleValues(
     amount: json['amount'] as String,
     merchant: json['merchant'] as String,
     instrument: json['instrument'] as String?,
+    transactionDate: json['transactionDate'] as String?,
+    transactionTime: json['transactionTime'] as String?,
   );
 
   final String amount;
   final String merchant;
   final String? instrument;
+  final String? transactionDate;
+  final String? transactionTime;
 
   Map<String, dynamic> toJson() => {
     'amount': amount,
     'merchant': merchant,
     'instrument': instrument,
+    if (transactionDate != null) 'transactionDate': transactionDate,
+    if (transactionTime != null) 'transactionTime': transactionTime,
   };
 }
 
@@ -126,10 +140,10 @@ class _RuleBlock {
     );
     for (var index = 0; index < parts.length; index++) {
       final part = parts[index];
-      if (part.field != null) {
-        pattern.write(
-          index == parts.length - 1 ? r'([^\r\n]+)$' : r'([^\r\n]+?)',
-        );
+      if (part.field case final field?) {
+        final count = field._isTimestamp ? '*' : '+';
+        final end = index == parts.length - 1 ? r')$' : '?)';
+        pattern.write('([^\\r\\n]$count$end');
         continue;
       }
       pattern.write('(');
@@ -141,7 +155,14 @@ class _RuleBlock {
         if (text.contains('\n')) {
           pattern.write(r'[ \t]*\n(?:[ \t]*\n)*[ \t]*');
         } else if (text.trim().isEmpty) {
-          pattern.write(r'[^\S\r\n]+');
+          final bordersTimestamp =
+              (match.start == 0 &&
+                  index > 0 &&
+                  parts[index - 1].field?._isTimestamp == true) ||
+              (match.end == part.text.length &&
+                  index + 1 < parts.length &&
+                  parts[index + 1].field?._isTimestamp == true);
+          pattern.write(bordersTimestamp ? r'[^\S\r\n]*' : r'[^\S\r\n]+');
         } else {
           pattern.write(RegExp.escape(text));
         }
@@ -149,6 +170,60 @@ class _RuleBlock {
       pattern.write(')');
     }
     return pattern.toString();
+  }
+
+  List<_RulePart>? omitTimestampRows(Set<RuleField> omitted) {
+    if (!parts.any((part) => omitted.contains(part.field))) return null;
+    final rows = <List<_RulePart>>[[]];
+    for (final part in parts) {
+      if (part.field != null) {
+        rows.last.add(part);
+      } else {
+        final lines = part.text.split('\n');
+        for (var index = 0; index < lines.length; index++) {
+          if (index > 0) rows.add([]);
+          if (lines[index].isNotEmpty) {
+            rows.last.add(_RulePart.literal(lines[index]));
+          }
+        }
+      }
+    }
+    final retained = rows.where((row) {
+      final fields = row.map((part) => part.field).whereType<RuleField>();
+      return fields.isEmpty || !fields.every(omitted.contains);
+    }).toList();
+    if (retained.length == rows.length) return null;
+
+    final result = <_RulePart>[];
+    var literal = StringBuffer();
+    for (var index = 0; index < retained.length; index++) {
+      if (index > 0) literal.writeln();
+      for (final part in retained[index]) {
+        if (part.field == null) {
+          literal.write(part.text);
+        } else {
+          if (literal.isNotEmpty) {
+            result.add(_RulePart.literal(literal.toString()));
+          }
+          result.add(part);
+          literal = StringBuffer();
+        }
+      }
+    }
+    if (literal.isNotEmpty) result.add(_RulePart.literal(literal.toString()));
+    _trimBlockEdges(result);
+    return result;
+  }
+}
+
+void _trimBlockEdges(List<_RulePart> parts) {
+  if (parts.isNotEmpty && parts.first.field == null) {
+    final text = parts.removeAt(0).text.trimLeft();
+    if (text.isNotEmpty) parts.insert(0, _RulePart.literal(text));
+  }
+  if (parts.isNotEmpty && parts.last.field == null) {
+    final text = parts.removeLast().text.trimRight();
+    if (text.isNotEmpty) parts.add(_RulePart.literal(text));
   }
 }
 
@@ -203,16 +278,7 @@ class MailRule {
     var offset = 0;
 
     void addBlock() {
-      if (block.isEmpty) return;
-      if (block.first.field == null) {
-        final text = block.first.text.trimLeft();
-        block.removeAt(0);
-        if (text.isNotEmpty) block.insert(0, _RulePart.literal(text));
-      }
-      if (block.isNotEmpty && block.last.field == null) {
-        final text = block.removeLast().text.trimRight();
-        if (text.isNotEmpty) block.add(_RulePart.literal(text));
-      }
+      _trimBlockEdges(block);
       if (block.isNotEmpty) blocks.add(block);
       block = [];
     }
@@ -283,7 +349,9 @@ class MailRule {
     if (example == null ||
         example.amount != selections[RuleField.amount] ||
         example.merchant != selections[RuleField.merchant] ||
-        example.instrument != selections[RuleField.instrument]) {
+        example.instrument != selections[RuleField.instrument] ||
+        example.transactionDate != selections[RuleField.transactionDate] ||
+        example.transactionTime != selections[RuleField.transactionTime]) {
       throw const FormatException(
         'Keep the words or punctuation around each value so the rule can find its exact boundaries.',
       );
@@ -296,6 +364,34 @@ class MailRule {
   final String sender;
   final RuleSample? sample;
   final List<_RuleBlock> _blocks;
+  late final _timestampFallbacks = _buildTimestampFallbacks();
+
+  List<List<_RuleBlock>> _buildTimestampFallbacks() {
+    final fields = {
+      for (final block in _blocks)
+        for (final part in block.parts)
+          if (part.field case final field? when field._isTimestamp) field,
+    };
+    final alternatives = <List<_RuleBlock>>[];
+    for (final omitted in [
+      for (final field in fields) {field},
+      if (fields.length > 1) fields,
+    ]) {
+      var changed = false;
+      final blocks = <_RuleBlock>[];
+      for (final block in _blocks) {
+        final reduced = block.omitTimestampRows(omitted);
+        if (reduced == null) {
+          blocks.add(block);
+        } else {
+          changed = true;
+          if (reduced.isNotEmpty) blocks.add(_RuleBlock(reduced));
+        }
+      }
+      if (changed) alternatives.add(blocks);
+    }
+    return alternatives;
+  }
 
   int get fixedTextLength => _blocks.fold(
     0,
@@ -316,18 +412,31 @@ class MailRule {
   };
 
   RuleValues? match(MailMessage message) {
-    final matches = _matchBlocks(message);
+    if (message.header.sender != sender) return null;
+    final primary = _matchValues(message.body, _blocks);
+    if (primary != null) return primary;
+    // Timestamp-only rows can be absent. Keep the other rows and their
+    // required captures in the same order and try the complete template first.
+    for (final blocks in _timestampFallbacks) {
+      final values = _matchValues(message.body, blocks);
+      if (values != null) return values;
+    }
+    return null;
+  }
+
+  RuleValues? _matchValues(String body, List<_RuleBlock> blocks) {
+    final matches = _matchBlocks(body, blocks);
     if (matches == null) return null;
 
     final values = <RuleField, String>{};
-    for (var block = 0; block < _blocks.length; block++) {
-      final parts = _blocks[block].parts;
+    for (var block = 0; block < blocks.length; block++) {
+      final parts = blocks[block].parts;
       for (var index = 0; index < parts.length; index++) {
         final field = parts[index].field;
         if (field == null) continue;
         final value = matches[block].group(index + 2)!.trim();
-        if (value.isEmpty) return null;
-        values[field] = value;
+        if (value.isEmpty && !field._isTimestamp) return null;
+        if (value.isNotEmpty) values[field] = value;
       }
     }
     final amount = values[RuleField.amount];
@@ -337,11 +446,14 @@ class MailRule {
       amount: amount,
       merchant: merchant,
       instrument: values[RuleField.instrument],
+      transactionDate: values[RuleField.transactionDate],
+      transactionTime: values[RuleField.transactionTime],
     );
   }
 
   List<TextMark>? recoverMarks(MailMessage message) {
-    final matches = _matchBlocks(message);
+    if (message.header.sender != sender) return null;
+    final matches = _matchBlocks(message.body, _blocks);
     if (matches == null) return null;
     final marks = <TextMark>[];
     var previousEnd = 0;
@@ -356,9 +468,11 @@ class MailRule {
         final text = match.group(index + 2)!;
         if (parts[index].field case final field?) {
           final value = text.trim();
-          if (value.isEmpty) return null;
-          final start = offset + text.indexOf(value);
-          marks.add(TextMark(start, start + value.length, field));
+          if (value.isEmpty && !field._isTimestamp) return null;
+          if (value.isNotEmpty) {
+            final start = offset + text.indexOf(value);
+            marks.add(TextMark(start, start + value.length, field));
+          }
         }
         offset += text.length;
       }
@@ -370,14 +484,11 @@ class MailRule {
     return marks;
   }
 
-  List<RegExpMatch>? _matchBlocks(MailMessage message) {
-    if (message.header.sender != sender) return null;
+  List<RegExpMatch>? _matchBlocks(String body, List<_RuleBlock> blocks) {
     final matches = <RegExpMatch>[];
     var offset = 0;
-    for (final block in _blocks) {
-      final candidates = block.pattern
-          .allMatches(message.body, offset)
-          .iterator;
+    for (final block in blocks) {
+      final candidates = block.pattern.allMatches(body, offset).iterator;
       if (!candidates.moveNext()) return null;
       final match = candidates.current;
       matches.add(match);

@@ -820,6 +820,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
             [
               '${transaction.demo ? 'Demo · ' : ''}${transaction.ruleName}',
               transaction.values.instrument ?? transaction.sender,
+              _formatTransactionTimestamp(transaction.date),
             ].join('\n'),
           ),
           trailing: Text(
@@ -829,6 +830,17 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
         ),
     ],
   );
+
+  String _formatTransactionTimestamp(DateTime date) {
+    final localDate = date.toLocal();
+    final localizations = MaterialLocalizations.of(context);
+    final day = localizations.formatShortDate(localDate);
+    final time = localizations.formatTimeOfDay(
+      TimeOfDay.fromDateTime(localDate),
+      alwaysUse24HourFormat: MediaQuery.alwaysUse24HourFormatOf(context),
+    );
+    return '$day · $time';
+  }
 
   Widget _collectionView({
     required String title,

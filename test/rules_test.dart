@@ -1,8 +1,10 @@
 import 'dart:convert';
+import 'dart:typed_data';
 
 import 'package:cointrail/demo_mail.dart';
 import 'package:cointrail/mail_content.dart';
 import 'package:cointrail/rules.dart';
+import 'package:cointrail/workspace.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 TextMark mark(String body, String selection, RuleField field) {
@@ -12,6 +14,96 @@ TextMark mark(String body, String selection, RuleField field) {
 }
 
 void main() {
+  test('Saves captured timestamps and independently falls back to sent time', () async {
+    const body =
+        'Card payment\nAmount: 280\nMerchant: Northstar Coffee\n'
+        'Transaction date: 25/12/2026\nTransaction time: 6:40 PM\nReceipt ends.';
+    MailMessage email(String text) => MailMessage.parse(
+      1,
+      Uint8List.fromList(
+        utf8.encode(
+          'From: bank@example.test\r\nSubject: Receipt\r\n'
+          'Date: Sat, 26 Dec 2026 00:15:23 +0530\r\n\r\n$text',
+        ),
+      ),
+    );
+
+    final sample = email(body);
+    final original = MailRule.fromSample(
+      name: 'Card payment',
+      sample: sample,
+      marks: [
+        mark(body, '280', RuleField.amount),
+        mark(body, 'Northstar Coffee', RuleField.merchant),
+        mark(body, '25/12/2026', RuleField.transactionDate),
+        mark(body, '6:40 PM', RuleField.transactionTime),
+      ],
+    );
+    final restored = MailRule.fromJson(
+      jsonDecode(jsonEncode(original)) as Map<String, dynamic>,
+    );
+    expect(restored.sample?.message.header.sentOffsetMinutes, 330);
+
+    final store = _RecordingStore();
+    final workspace = MailWorkspace(store);
+    final cases = [
+      (body, '25/12/2026', '6:40 PM', DateTime.utc(2026, 12, 25, 13, 10)),
+      (
+        body.replaceFirst('Transaction date: 25/12/2026\n', ''),
+        null,
+        '6:40 PM',
+        DateTime.utc(2026, 12, 26, 13, 10),
+      ),
+      (
+        body.replaceFirst('Transaction time: 6:40 PM\n', ''),
+        '25/12/2026',
+        null,
+        DateTime.utc(2026, 12, 24, 18, 45, 23),
+      ),
+      (
+        body.replaceFirst(
+          'Transaction date: 25/12/2026\nTransaction time: 6:40 PM\n',
+          '',
+        ),
+        null,
+        null,
+        DateTime.utc(2026, 12, 25, 18, 45, 23),
+      ),
+      (
+        body.replaceFirst('Transaction date: 25/12/2026', 'Transaction date:'),
+        null,
+        '6:40 PM',
+        DateTime.utc(2026, 12, 26, 13, 10),
+      ),
+      (
+        body.replaceFirst('25/12/2026', 'unavailable'),
+        'unavailable',
+        '6:40 PM',
+        DateTime.utc(2026, 12, 26, 13, 10),
+      ),
+    ];
+    for (final (candidate, date, time, expected) in cases) {
+      final message = email(candidate);
+      final values = restored.match(message);
+      expect(values, isNotNull, reason: candidate);
+      expect(values!.transactionDate, date);
+      expect(values.transactionTime, time);
+      await workspace.saveMatch(message, restored, values, demo: false);
+      final saved = SavedTransaction.fromJson(
+        jsonDecode(jsonEncode(store.saved!.toJson())) as Map<String, dynamic>,
+      );
+      expect(saved.date, expected);
+      expect(saved.values.transactionDate, date);
+      expect(saved.values.transactionTime, time);
+    }
+    expect(
+      restored.match(
+        email(body.replaceFirst('Merchant: Northstar Coffee\n', '')),
+      ),
+      isNull,
+    );
+  });
+
   test('A serialized rule captures changed values and skips ignored text', () {
     final sample = demoMessages.first;
     final rule = MailRule.fromSample(
@@ -141,4 +233,14 @@ void main() {
     );
     expect(rule.match(changedFixedText), isNull);
   });
+}
+
+class _RecordingStore extends CointrailStore {
+  SavedTransaction? saved;
+
+  @override
+  Future<bool> saveTransaction(SavedTransaction transaction) async {
+    saved = transaction;
+    return true;
+  }
 }

@@ -5,6 +5,28 @@ import 'package:cointrail/mail_content.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('keeps the sent time in UTC and preserves its original offset', () {
+    final dates = [
+      ('Thu, 25 Dec 2025 01:15 +0530', DateTime.utc(2025, 12, 24, 19, 45), 330),
+      (
+        '26 Dec 2025 23:40:20 -0430',
+        DateTime.utc(2025, 12, 27, 4, 10, 20),
+        -270,
+      ),
+      ('26 Dec 2025 09:15:00 UTC', DateTime.utc(2025, 12, 26, 9, 15), 0),
+      ('26 Dec 2025 09:15:00 -0000', DateTime.utc(2025, 12, 26, 9, 15), null),
+      ('31 Dec 99 23:00 EST', DateTime.utc(2000, 1, 1, 4), -300),
+      ('12 Jun 26 01:00 PDT', DateTime.utc(2026, 6, 12, 8), -420),
+    ];
+
+    for (final (date, expectedTime, expectedOffset) in dates) {
+      final header = MailHeader.parse(12, ascii.encode('Date: $date\r\n\r\n'));
+      expect(header.date, expectedTime, reason: date);
+      expect(header.date!.isUtc, isTrue, reason: date);
+      expect(header.sentOffsetMinutes, expectedOffset, reason: date);
+    }
+  });
+
   test('prefers the text MIME alternative and decodes quoted-printable', () {
     const source =
         'From: Example Bank <alerts@example.test>\r\n'

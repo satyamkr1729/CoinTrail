@@ -11,6 +11,8 @@ Standalone Flutter test app for turning bank and wallet emails into structured t
 
 Use **Rules → Edit** to reopen the original email and change its labels or ignored text. Rules created before the app saved email samples ask you to select the original message in the inbox once. Saving changes keeps the existing rule and stores the sample on the device.
 
+**Transaction date** and **Transaction time** are optional labels. Each valid capture overrides the corresponding part of the email's sent timestamp. Cointrail reads ambiguous numeric dates as day-first and uses the email's original time zone unless the selected time includes an offset.
+
 ## Connect a mailbox
 
 Choose **Add mailbox** and enter its IMAP hostname, TLS port (usually 993), username, and password or provider-issued app password. The prototype supports read-only INBOX access over implicit TLS. Providers or accounts that require OAuth-only IMAP sign-in need a separate sign-in integration. Credentials are stored in Android Keystore-backed storage or iOS Keychain. Rules and saved transactions stay in the app's local SQLite database.

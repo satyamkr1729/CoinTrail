@@ -164,11 +164,12 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
   Future<void> _labelSelection(TextSelection selection) async {
     final field = await showModalBottomSheet<RuleField>(
       context: context,
+      isScrollControlled: true,
       showDragHandle: true,
       useSafeArea: true,
       builder: (context) => SafeArea(
         top: false,
-        child: Padding(
+        child: SingleChildScrollView(
           padding: const EdgeInsets.only(bottom: 12),
           child: Column(
             mainAxisSize: MainAxisSize.min,
@@ -181,7 +182,9 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
                     RuleField.merchant => const Text(
                       'Who sent or received the payment',
                     ),
-                    RuleField.instrument => const Text('Optional'),
+                    RuleField.instrument ||
+                    RuleField.transactionDate ||
+                    RuleField.transactionTime => const Text('Optional'),
                     RuleField.ignore => const Text(
                       'Exclude this text from the rule',
                     ),
@@ -348,8 +351,9 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
             const SizedBox(height: 4),
             Text(
               'Select the amount and merchant in the email, then choose '
-              'Label selection. You can also label a payment instrument '
-              'or ignore text that changes between emails.',
+              'Label selection. Payment instrument, transaction date, and '
+              'transaction time are optional. Ignore text you want to skip '
+              'when matching.',
               style: theme.textTheme.bodyMedium,
             ),
             if (_marks.isNotEmpty) ...[
@@ -501,6 +505,16 @@ class _RulePreviewPageState extends State<_RulePreviewPage> {
                             field: RuleField.instrument,
                             value: instrument,
                           ),
+                        if (values.transactionDate case final date?)
+                          _ExtractedValue(
+                            field: RuleField.transactionDate,
+                            value: date,
+                          ),
+                        if (values.transactionTime case final time?)
+                          _ExtractedValue(
+                            field: RuleField.transactionTime,
+                            value: time,
+                          ),
                         const SizedBox(height: 12),
                         FilledButton.tonal(
                           onPressed: _alreadySaved || _savingRule != null
@@ -559,14 +573,40 @@ TextStyle _fieldStyle(RuleField field, ColorScheme colors) => switch (field) {
     color: colors.onPrimaryContainer,
     backgroundColor: colors.primaryContainer,
   ),
-  RuleField.merchant => TextStyle(
-    color: colors.onSecondaryContainer,
-    backgroundColor: colors.secondaryContainer,
-  ),
+  RuleField.merchant =>
+    colors.brightness == Brightness.dark
+        ? const TextStyle(
+            color: Color(0xffffdfc8),
+            backgroundColor: Color(0xff79300c),
+          )
+        : const TextStyle(
+            color: Color(0xff442000),
+            backgroundColor: Color(0xffffbd94),
+          ),
   RuleField.instrument => TextStyle(
     color: colors.onTertiaryContainer,
     backgroundColor: colors.tertiaryContainer,
   ),
+  RuleField.transactionDate =>
+    colors.brightness == Brightness.dark
+        ? const TextStyle(
+            color: Color(0xffffe3a7),
+            backgroundColor: Color(0xff553d03),
+          )
+        : const TextStyle(
+            color: Color(0xff392800),
+            backgroundColor: Color(0xffffe3a7),
+          ),
+  RuleField.transactionTime =>
+    colors.brightness == Brightness.dark
+        ? const TextStyle(
+            color: Color(0xffefdbff),
+            backgroundColor: Color(0xff4f2c74),
+          )
+        : const TextStyle(
+            color: Color(0xff321456),
+            backgroundColor: Color(0xffefdbff),
+          ),
   RuleField.ignore => TextStyle(
     color: colors.onSurfaceVariant,
     decoration: TextDecoration.lineThrough,
@@ -577,6 +617,8 @@ IconData _fieldIcon(RuleField field) => switch (field) {
   RuleField.amount => Icons.payments_outlined,
   RuleField.merchant => Icons.swap_horiz_rounded,
   RuleField.instrument => Icons.credit_card_outlined,
+  RuleField.transactionDate => Icons.calendar_today_outlined,
+  RuleField.transactionTime => Icons.schedule_outlined,
   RuleField.ignore => Icons.strikethrough_s_rounded,
 };
 
