@@ -1,0 +1,412 @@
+import 'dart:convert';
+import 'dart:typed_data';
+
+import 'package:crypto/crypto.dart';
+import 'package:html/dom.dart' as dom;
+import 'package:html/parser.dart' as html;
+
+class MailHeader {
+  const MailHeader({
+    required this.uid,
+    required this.sender,
+    required this.subject,
+    this.date,
+  });
+
+  factory MailHeader.parse(int uid, List<int> bytes) {
+    final headers = _headers(_rawText(bytes));
+    final from = headers['from'] ?? '';
+    final angleAddress = RegExp(r'<([^<>]+)>').firstMatch(from)?.group(1);
+    final address = RegExp(
+      r"[\w.!#$%&'*+/=?^_{}|~\x60-]+@[\w.-]+",
+      unicode: true,
+    ).firstMatch(angleAddress ?? from);
+    return MailHeader(
+      uid: uid,
+      sender: address?.group(0)?.toLowerCase() ?? '',
+      subject: _decodeHeader(headers['subject'] ?? '(No subject)'),
+      date: _parseDate(headers['date'] ?? ''),
+    );
+  }
+
+  final int uid;
+  final String sender;
+  final String subject;
+  final DateTime? date;
+}
+
+class MailMessage {
+  const MailMessage({
+    required this.header,
+    required this.body,
+    required this.hash,
+  });
+
+  factory MailMessage.parse(int uid, Uint8List bytes) {
+    final parts = _bodyParts(_rawText(bytes));
+    final plain = parts.plain?.trim();
+    return MailMessage(
+      header: MailHeader.parse(uid, bytes),
+      body: plain != null && plain.isNotEmpty
+          ? plain
+          : htmlToPlainText(parts.html ?? ''),
+      hash: sha256.convert(bytes).toString(),
+    );
+  }
+
+  final MailHeader header;
+  final String body;
+  final String hash;
+}
+
+String _rawText(List<int> bytes) =>
+    latin1.decode(bytes).replaceAll('\r\n', '\n').replaceAll('\r', '\n');
+
+Map<String, String> _headers(String raw) {
+  final end = raw.indexOf('\n\n');
+  final lines = (end == -1 ? raw : raw.substring(0, end))
+      .replaceAll(RegExp(r'\n[ \t]+'), ' ')
+      .split('\n');
+  final result = <String, String>{};
+  for (final line in lines) {
+    final separator = line.indexOf(':');
+    if (separator > 0) {
+      result.putIfAbsent(
+        line.substring(0, separator).toLowerCase(),
+        () => line.substring(separator + 1).trim(),
+      );
+    }
+  }
+  return result;
+}
+
+DateTime? _parseDate(String date) {
+  final match = RegExp(
+    r'(\d{1,2})\s+([a-z]{3})\s+(\d{4})\s+(\d\d):(\d\d)(?::(\d\d))?\s+([+-]\d{4}|GMT|UTC|UT)',
+    caseSensitive: false,
+  ).firstMatch(date);
+  if (match == null) return null;
+  const months = [
+    'jan',
+    'feb',
+    'mar',
+    'apr',
+    'may',
+    'jun',
+    'jul',
+    'aug',
+    'sep',
+    'oct',
+    'nov',
+    'dec',
+  ];
+  final month = months.indexOf(match[2]!.toLowerCase()) + 1;
+  if (month == 0) return null;
+  final zone = match[7]!;
+  final offset = zone.length == 5
+      ? (int.parse(zone.substring(1, 3)) * 60 + int.parse(zone.substring(3))) *
+            (zone.startsWith('-') ? -1 : 1)
+      : 0;
+  return DateTime.utc(
+    int.parse(match[3]!),
+    month,
+    int.parse(match[1]!),
+    int.parse(match[4]!),
+    int.parse(match[5]!),
+    int.tryParse(match[6] ?? '') ?? 0,
+  ).subtract(Duration(minutes: offset));
+}
+
+String _decodeHeader(String value) {
+  final encoded = RegExp(
+    r'=\?([^? ]+)\?([bq])\?([^?]*)\?=',
+    caseSensitive: false,
+  );
+  final joined = value.replaceAllMapped(
+    RegExp(r'(\?=)\s+(?==\?)'),
+    (match) => match[1]!,
+  );
+  return joined.replaceAllMapped(encoded, (match) {
+    try {
+      final bytes = match[2]!.toLowerCase() == 'b'
+          ? base64.decode(base64.normalize(match[3]!))
+          : _quotedPrintable(match[3]!.replaceAll('_', ' '));
+      return _decodeCharset(bytes, match[1]);
+    } on FormatException {
+      return match[0]!;
+    }
+  });
+}
+
+({String? plain, String? html}) _bodyParts(String raw, [int depth = 0]) {
+  if (depth >= 20) return (plain: null, html: null);
+  final split = raw.indexOf('\n\n');
+  if (split == -1) return (plain: null, html: null);
+  final headers = _headers(raw);
+  final contentType = headers['content-type'] ?? 'text/plain';
+  final type = contentType.split(';').first.trim().toLowerCase();
+  final disposition = headers['content-disposition'] ?? '';
+  if (disposition.toLowerCase().startsWith('attachment') ||
+      _parameter(disposition, 'filename') != null ||
+      _parameter(contentType, 'name') != null) {
+    return (plain: null, html: null);
+  }
+
+  final body = raw.substring(split + 2);
+  if (type.startsWith('multipart/')) {
+    final boundary = _parameter(contentType, 'boundary');
+    if (boundary == null) return (plain: null, html: null);
+    final marker = RegExp(
+      '^--${RegExp.escape(boundary)}(--)?[ \\t]*\$',
+      multiLine: true,
+    );
+    String? plain;
+    String? formatted;
+    int? start;
+    for (final delimiter in marker.allMatches(body)) {
+      if (start != null) {
+        final part = _bodyParts(
+          body.substring(start, delimiter.start),
+          depth + 1,
+        );
+        if (part.plain?.trim().isNotEmpty ?? false) plain ??= part.plain;
+        if (part.html?.trim().isNotEmpty ?? false) formatted ??= part.html;
+      }
+      if (delimiter[1] != null) break;
+      start = delimiter.end + 1;
+    }
+    return (plain: plain, html: formatted);
+  }
+  if (type != 'text/plain' && type != 'text/html') {
+    return (plain: null, html: null);
+  }
+  final List<int> bytes;
+  try {
+    bytes = switch (headers['content-transfer-encoding']
+        ?.trim()
+        .toLowerCase()) {
+      'base64' => base64.decode(
+        base64.normalize(body.replaceAll(RegExp(r'\s'), '')),
+      ),
+      'quoted-printable' => _quotedPrintable(body),
+      _ => latin1.encode(body),
+    };
+  } on FormatException {
+    return (plain: null, html: null);
+  }
+  final value = _decodeCharset(
+    bytes,
+    _parameter(contentType, 'charset'),
+  ).replaceAll('\r\n', '\n').replaceAll('\r', '\n');
+  return type == 'text/plain'
+      ? (plain: value, html: null)
+      : (plain: null, html: value);
+}
+
+String? _parameter(String header, String key) {
+  final match = RegExp(
+    '(?:^|;)\\s*$key\\s*=\\s*(?:"([^"]*)"|([^;\\s]+))',
+    caseSensitive: false,
+  ).firstMatch(header);
+  return match == null ? null : match[1] ?? match[2];
+}
+
+List<int> _quotedPrintable(String value) {
+  final bytes = <int>[];
+  final text = value.replaceAll('=\n', '');
+  for (var index = 0; index < text.length; index++) {
+    if (text[index] == '=' && index + 2 < text.length) {
+      final byte = int.tryParse(
+        text.substring(index + 1, index + 3),
+        radix: 16,
+      );
+      if (byte != null) {
+        bytes.add(byte);
+        index += 2;
+        continue;
+      }
+    }
+    bytes.add(text.codeUnitAt(index));
+  }
+  return bytes;
+}
+
+String _decodeCharset(List<int> bytes, String? charset) {
+  final name = charset?.toLowerCase().trim();
+  if (name == 'windows-1252' || name == 'cp1252') {
+    const patches = [
+      0x20ac,
+      0x81,
+      0x201a,
+      0x192,
+      0x201e,
+      0x2026,
+      0x2020,
+      0x2021,
+      0x2c6,
+      0x2030,
+      0x160,
+      0x2039,
+      0x152,
+      0x8d,
+      0x17d,
+      0x8f,
+      0x90,
+      0x2018,
+      0x2019,
+      0x201c,
+      0x201d,
+      0x2022,
+      0x2013,
+      0x2014,
+      0x2dc,
+      0x2122,
+      0x161,
+      0x203a,
+      0x153,
+      0x9d,
+      0x17e,
+      0x178,
+    ];
+    return String.fromCharCodes(
+      bytes.map(
+        (byte) => byte >= 0x80 && byte <= 0x9f ? patches[byte - 0x80] : byte,
+      ),
+    );
+  }
+  if (name == 'iso-8859-1' || name == 'latin1' || name == 'latin-1') {
+    return latin1.decode(bytes);
+  }
+  try {
+    return utf8.decode(bytes);
+  } on FormatException {
+    return latin1.decode(bytes);
+  }
+}
+
+String htmlToPlainText(String source) {
+  final body = html.parse(source).body;
+  if (body == null) return '';
+  for (final element in body.querySelectorAll(
+    'script, style, noscript, template, svg, [hidden], [aria-hidden="true"]',
+  )) {
+    element.remove();
+  }
+  for (final element in body.querySelectorAll('[style]')) {
+    if (RegExp(
+      r'(?:^|;)\s*(?:display\s*:\s*none|visibility\s*:\s*hidden)\b',
+      caseSensitive: false,
+    ).hasMatch(element.attributes['style']!)) {
+      element.remove();
+    }
+  }
+
+  void visit(dom.Node node, StringBuffer output, int listDepth) {
+    if (node is dom.Text) {
+      output.write(node.data.replaceAll(RegExp(r'\s+'), ' '));
+      return;
+    }
+    if (node is! dom.Element) return;
+    final tag = node.localName;
+    if (tag == 'br' || tag == 'hr') {
+      output.writeln();
+      return;
+    }
+    if (tag == 'table') {
+      output.writeln();
+      for (final row in node.querySelectorAll('tr').where((row) {
+        dom.Element? parent = row.parent;
+        while (parent != null && parent.localName != 'table') {
+          parent = parent.parent;
+        }
+        return identical(parent, node);
+      })) {
+        final cells = row.children.where((child) {
+          return child.localName == 'td' || child.localName == 'th';
+        }).toList();
+        if (cells.length < 2) {
+          for (final cell in cells) {
+            visit(cell, output, listDepth);
+          }
+          output.writeln();
+          continue;
+        }
+        final columns = <List<String>>[];
+        var height = 0;
+        for (final cell in cells) {
+          final content = StringBuffer();
+          visit(cell, content, listDepth);
+          final lines = content
+              .toString()
+              .trim()
+              .split('\n')
+              .map((line) => line.trimRight())
+              .where((line) => line.trim().isNotEmpty)
+              .toList();
+          columns.add(lines);
+          if (lines.length > height) height = lines.length;
+        }
+        for (var line = 0; line < height; line++) {
+          output.writeln(
+            columns
+                .map((column) {
+                  return line < column.length ? column[line] : '';
+                })
+                .join(' | '),
+          );
+        }
+      }
+      return;
+    }
+    if (tag == 'ol' || tag == 'ul') {
+      output.writeln();
+      var index = int.tryParse(node.attributes['start'] ?? '') ?? 1;
+      for (final child in node.children.where(
+        (child) => child.localName == 'li',
+      )) {
+        final bullet = tag == 'ol' ? '${index++}.' : '•';
+        output.write('${'  ' * listDepth}$bullet ');
+        for (final item in child.nodes) {
+          visit(item, output, listDepth + 1);
+        }
+        output.writeln();
+      }
+      return;
+    }
+    if (tag == 'pre') {
+      output
+        ..writeln()
+        ..writeln(node.text);
+      return;
+    }
+    const blocks = {
+      'article',
+      'blockquote',
+      'div',
+      'footer',
+      'header',
+      'h1',
+      'h2',
+      'h3',
+      'h4',
+      'h5',
+      'h6',
+      'main',
+      'p',
+      'section',
+    };
+    if (blocks.contains(tag)) output.writeln();
+    for (final child in node.nodes) {
+      visit(child, output, listDepth);
+    }
+    if (blocks.contains(tag)) output.writeln();
+  }
+
+  final output = StringBuffer();
+  visit(body, output, 0);
+  return output
+      .toString()
+      .replaceAll(RegExp(r'[ \t]+\n'), '\n')
+      .replaceAll(RegExp(r'\n[ \t]*\n(?:[ \t]*\n)+'), '\n\n')
+      .trim();
+}

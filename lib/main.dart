@@ -1,122 +1,905 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:crypto/crypto.dart';
 import 'package:material_ui/material_ui.dart';
 
-void main() {
-  runApp(const MyApp());
-}
+import 'demo_mail.dart';
+import 'imap.dart';
+import 'mail_content.dart';
+import 'rule_editor.dart';
+import 'rules.dart';
+import 'workspace.dart';
+
+void main() => runApp(const MyApp());
 
 class MyApp extends StatelessWidget {
-  const MyApp({super.key});
+  const MyApp({super.key, this.store = const CointrailStore()});
 
-  // This widget is the root of your application.
+  final CointrailStore store;
+
   @override
   Widget build(BuildContext context) {
+    final colors = ColorScheme.fromSeed(
+      seedColor: const Color(0xff12655c),
+      primary: const Color(0xff12655c),
+      surface: const Color(0xfff7f8f5),
+    );
     return MaterialApp(
       title: 'Cointrail',
+      debugShowCheckedModeBanner: false,
       theme: ThemeData(
-        // This is the theme of your application.
-        //
-        // TRY THIS: Try running your application with "flutter run". You'll see
-        // the application has a purple toolbar. Then, without quitting the app,
-        // try changing the seedColor in the colorScheme below to Colors.green
-        // and then invoke "hot reload" (save your changes or press the "hot
-        // reload" button in a Flutter-supported IDE, or press "r" if you used
-        // the command line to start the app).
-        //
-        // Notice that the counter didn't reset back to zero; the application
-        // state is not lost during the reload. To reset the state, use hot
-        // restart instead.
-        //
-        // This works for code too, not just values: Most code changes can be
-        // tested with just a hot reload.
-        colorScheme: .fromSeed(seedColor: Colors.deepPurple),
+        colorScheme: colors,
+        scaffoldBackgroundColor: colors.surface,
+        useMaterial3: true,
+        inputDecorationTheme: const InputDecorationTheme(
+          border: OutlineInputBorder(),
+        ),
+        navigationBarTheme: const NavigationBarThemeData(
+          backgroundColor: Colors.white,
+          elevation: 0,
+          height: 68,
+        ),
       ),
-      home: const MyHomePage(title: 'Cointrail'),
+      home: _Home(store: store),
     );
   }
 }
 
-class MyHomePage extends StatefulWidget {
-  const MyHomePage({super.key, required this.title});
+class _Home extends StatefulWidget {
+  const _Home({required this.store});
 
-  // This widget is the home page of your application. It is stateful, meaning
-  // that it has a State object (defined below) that contains fields that affect
-  // how it looks.
-
-  // This class is the configuration for the state. It holds the values (in this
-  // case the title) provided by the parent (in this case the App widget) and
-  // used by the build method of the State. Fields in a Widget subclass are
-  // always marked "final".
-
-  final String title;
+  final CointrailStore store;
 
   @override
-  State<MyHomePage> createState() => _MyHomePageState();
+  State<_Home> createState() => _HomeState();
 }
 
-class _MyHomePageState extends State<MyHomePage> {
-  int _counter = 0;
+class _HomeState extends State<_Home> with WidgetsBindingObserver {
+  late final MailWorkspace _workspace = MailWorkspace(widget.store);
+  List<MailboxAccount> _accounts = [];
+  List<MailRule> _rules = [];
+  List<SavedTransaction> _transactions = [];
+  List<MailHeader> _headers = [];
+  List<int> _uids = [];
+  MailboxAccount? _account;
+  int? _uidValidity;
+  int _tab = 0;
+  int _page = 0;
+  int _request = 0;
+  bool _loading = true;
+  bool _opening = false;
+  bool _active = true;
+  String? _inboxError;
+  String? _storageError;
+  String? _syncError;
+  Future<void>? _sync;
+  Timer? _timer;
 
-  void _incrementCounter() {
-    setState(() {
-      // This call to setState tells the Flutter framework that something has
-      // changed in this State, which causes it to rerun the build method below
-      // so that the display can reflect the updated values. If we changed
-      // _counter without calling setState(), then the build method would not be
-      // called again, and so nothing would appear to happen.
-      _counter++;
+  bool get _isDemo => _account == null;
+  int get _pageSize => _isDemo ? 3 : 20;
+  int get _total => _isDemo ? demoMessages.length : _uids.length;
+  int get _pages => _total == 0 ? 1 : (_total + _pageSize - 1) ~/ _pageSize;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    unawaited(_start());
+    _timer = Timer.periodic(const Duration(minutes: 5), (_) {
+      if (_active) unawaited(_syncAccounts());
     });
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    _active = state == AppLifecycleState.resumed;
+    if (_active) {
+      unawaited(_syncAccounts());
+      if (_tab == 0 && _page == 0 && !_loading && !_isDemo) {
+        unawaited(_loadPage(0, reload: true));
+      }
+    }
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  Future<void> _start() async {
+    try {
+      final (accounts, rules, transactions) = await (
+        widget.store.accounts(),
+        widget.store.rules(),
+        widget.store.transactions(),
+      ).wait;
+      if (!mounted) return;
+      setState(() {
+        _accounts = accounts;
+        _rules = rules;
+        _transactions = transactions;
+        _account = accounts.firstOrNull;
+        _storageError = null;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _storageError = 'Local storage could not be opened.');
+    }
+    await _loadPage(0, reload: true);
+    if (mounted) unawaited(_syncAccounts());
+  }
+
+  Future<void> _loadPage(int page, {bool reload = false}) async {
+    final request = ++_request;
+    final account = _account;
+    setState(() {
+      _loading = true;
+      _inboxError = null;
+    });
+    try {
+      List<MailHeader> headers;
+      var uids = _uids;
+      var validity = _uidValidity;
+      if (account == null) {
+        headers = [
+          for (final message in demoMessages.skip(page * 3).take(3))
+            message.header,
+        ];
+      } else {
+        final session = await _workspace.connect(account);
+        try {
+          if (reload || session.uidValidity != validity) {
+            uids = (await session.search()).reversed.toList();
+            validity = session.uidValidity;
+            if (!reload) page = 0;
+          }
+          headers = await session.headers(
+            uids.skip(page * 20).take(20).toList(),
+          );
+          headers.sort((a, b) => b.uid.compareTo(a.uid));
+        } finally {
+          session.close();
+        }
+      }
+      if (!mounted || request != _request) return;
+      setState(() {
+        _headers = headers;
+        _uids = uids;
+        _uidValidity = validity;
+        _page = page;
+      });
+    } catch (error) {
+      if (!mounted || request != _request) return;
+      setState(() => _inboxError = _errorMessage(error));
+    } finally {
+      if (mounted && request == _request) setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _switchMailbox(MailboxAccount? account) async {
+    setState(() {
+      _account = account;
+      _headers = [];
+      _uids = [];
+      _uidValidity = null;
+      _page = 0;
+    });
+    await _loadPage(0, reload: true);
+  }
+
+  Future<void> _refresh() async {
+    await Future.wait([_loadPage(0, reload: true), _syncAccounts()]);
+  }
+
+  Future<void> _syncAccounts() {
+    final running = _sync;
+    if (running != null) return running;
+    if (_accounts.isEmpty || _rules.isEmpty) return Future.value();
+    final accounts = List.of(_accounts);
+    final rules = List.of(_rules);
+    final future = _runSync(accounts, rules);
+    _sync = future;
+    return future;
+  }
+
+  Future<void> _runSync(
+    List<MailboxAccount> accounts,
+    List<MailRule> rules,
+  ) async {
+    String? failure;
+    try {
+      for (final account in accounts) {
+        if (!mounted) return;
+        try {
+          await _workspace.syncAccount(account, rules);
+        } catch (error) {
+          failure ??= '${account.username}: ${_errorMessage(error)}';
+        }
+      }
+      if (mounted) await _reloadTransactions();
+    } catch (_) {
+      failure ??= 'Saved matches could not be loaded.';
+    } finally {
+      _sync = null;
+      if (mounted) setState(() => _syncError = failure);
+    }
+  }
+
+  Future<void> _openMessage(MailHeader header) async {
+    if (_opening) return;
+    setState(() => _opening = true);
+    final account = _account;
+    final expectedValidity = _uidValidity;
+    try {
+      final MailMessage? fetched;
+      if (account == null) {
+        fetched = demoMessages.firstWhere(
+          (item) => item.header.uid == header.uid,
+        );
+      } else {
+        final session = await _workspace.connect(account);
+        try {
+          if (expectedValidity != session.uidValidity) {
+            throw const FormatException(
+              'The inbox changed. Refresh it and open the email again.',
+            );
+          }
+          fetched = await session.message(header.uid);
+        } finally {
+          session.close();
+        }
+      }
+      if (!mounted) return;
+      final message = fetched;
+      if (message == null) {
+        _notice('This email is no longer in the inbox.');
+        return;
+      }
+      await Navigator.of(context).push<void>(
+        MaterialPageRoute(
+          builder: (_) => MessagePage(
+            message: message,
+            rules: List.of(_rules),
+            onSaveRule: _saveRule,
+            onSaveTransaction: (rule, values) async {
+              final inserted = await _workspace.saveMatch(
+                message,
+                rule,
+                values,
+                demo: account == null,
+              );
+              await _reloadTransactions();
+              return inserted;
+            },
+          ),
+        ),
+      );
+    } catch (error) {
+      if (mounted) _notice(_errorMessage(error));
+    } finally {
+      if (mounted) setState(() => _opening = false);
+    }
+  }
+
+  Future<void> _saveRule(MailRule rule) async {
+    await widget.store.saveRule(rule);
+    final rules = await widget.store.rules();
+    if (mounted) {
+      setState(() => _rules = rules);
+      final running = _sync;
+      if (running == null) {
+        unawaited(_syncAccounts());
+      } else {
+        unawaited(running.then((_) => mounted ? _syncAccounts() : null));
+      }
+    }
+  }
+
+  Future<void> _removeRule(MailRule rule) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Delete rule?'),
+        content: Text('“${rule.name}” will stop matching new mail.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Delete'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    try {
+      await widget.store.deleteRule(rule);
+      final rules = await widget.store.rules();
+      if (mounted) setState(() => _rules = rules);
+    } catch (error) {
+      if (mounted) _notice(_errorMessage(error));
+    }
+  }
+
+  Future<void> _reloadTransactions() async {
+    final transactions = await widget.store.transactions();
+    if (mounted) setState(() => _transactions = transactions);
+  }
+
+  Future<void> _addMailbox() async {
+    final account = await showDialog<MailboxAccount>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => _AddMailboxDialog(
+        existing: _accounts.map((account) => account.id).toSet(),
+        onConnect: _workspace.addAccount,
+      ),
+    );
+    if (account == null || !mounted) return;
+    setState(() => _accounts = [..._accounts, account]);
+    await _switchMailbox(account);
+  }
+
+  Future<void> _disconnectMailbox() async {
+    final account = _account;
+    if (account == null) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Disconnect mailbox?'),
+        content: Text('Remove the saved sign-in for ${account.username}.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Disconnect'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    try {
+      // Remove it from future sync runs before waiting for the current run.
+      setState(
+        () => _accounts = _accounts
+            .where((item) => item.id != account.id)
+            .toList(),
+      );
+      await _sync;
+      await widget.store.removeAccount(account);
+      if (mounted) await _switchMailbox(null);
+    } catch (error) {
+      if (mounted) {
+        _notice(_errorMessage(error));
+        await _start();
+      }
+    }
+  }
+
+  void _notice(String text) =>
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
+
+  @override
   Widget build(BuildContext context) {
-    // This method is rerun every time setState is called, for instance as done
-    // by the _incrementCounter method above.
-    //
-    // The Flutter framework has been optimized to make rerunning build methods
-    // fast, so that you can just rebuild anything that needs updating rather
-    // than having to individually change instances of widgets.
+    final scheme = Theme.of(context).colorScheme;
     return Scaffold(
       appBar: AppBar(
-        // TRY THIS: Try changing the color here to a specific color (to
-        // Colors.amber, perhaps?) and trigger a hot reload to see the AppBar
-        // change color while the other colors stay the same.
-        backgroundColor: Theme.of(context).colorScheme.inversePrimary,
-        // Here we take the value from the MyHomePage object that was created by
-        // the App.build method, and use it to set our appbar title.
-        title: Text(widget.title),
-      ),
-      body: Center(
-        // Center is a layout widget. It takes a single child and positions it
-        // in the middle of the parent.
-        child: Column(
-          // Column is also a layout widget. It takes a list of children and
-          // arranges them vertically. By default, it sizes itself to fit its
-          // children horizontally, and tries to be as tall as its parent.
-          //
-          // Column has various properties to control how it sizes itself and
-          // how it positions its children. Here we use mainAxisAlignment to
-          // center the children vertically; the main axis here is the vertical
-          // axis because Columns are vertical (the cross axis would be
-          // horizontal).
-          //
-          // TRY THIS: Invoke "debug painting" (choose the "Toggle Debug Paint"
-          // action in the IDE, or press "p" in the console), to see the
-          // wireframe for each widget.
-          mainAxisAlignment: .center,
+        toolbarHeight: 68,
+        titleSpacing: 20,
+        title: Row(
           children: [
-            const Text('You have pushed the button this many times:'),
-            Text(
-              '$_counter',
-              style: Theme.of(context).textTheme.headlineMedium,
+            Container(
+              padding: const EdgeInsets.all(8),
+              decoration: BoxDecoration(
+                color: scheme.primary,
+                borderRadius: BorderRadius.circular(10),
+              ),
+              child: Icon(Icons.route, size: 21, color: scheme.onPrimary),
+            ),
+            const SizedBox(width: 10),
+            const Text(
+              'Cointrail',
+              style: TextStyle(fontWeight: FontWeight.w700),
             ),
           ],
         ),
+        actions: [
+          if (_tab == 0)
+            Padding(
+              padding: const EdgeInsets.only(right: 12),
+              child: IconButton(
+                onPressed: _loading || _opening ? null : _refresh,
+                icon: const Icon(Icons.refresh),
+                tooltip: 'Refresh inbox',
+              ),
+            ),
+        ],
       ),
-      floatingActionButton: FloatingActionButton(
-        onPressed: _incrementCounter,
-        tooltip: 'Increment',
-        child: const Icon(Icons.add),
+      body: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 760),
+          child: switch (_tab) {
+            1 => _rulesView(),
+            2 => _transactionsView(),
+            _ => _inboxView(),
+          },
+        ),
+      ),
+      bottomNavigationBar: NavigationBar(
+        selectedIndex: _tab,
+        onDestinationSelected: (index) => setState(() => _tab = index),
+        destinations: const [
+          NavigationDestination(
+            icon: Icon(Icons.inbox_outlined),
+            selectedIcon: Icon(Icons.inbox),
+            label: 'Inbox',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.rule_outlined),
+            selectedIcon: Icon(Icons.rule),
+            label: 'Rules',
+          ),
+          NavigationDestination(
+            icon: Icon(Icons.receipt_long_outlined),
+            selectedIcon: Icon(Icons.receipt_long),
+            label: 'Matches',
+          ),
+        ],
       ),
     );
   }
+
+  Widget _inboxView() {
+    final textTheme = Theme.of(context).textTheme;
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(20, 10, 20, 20),
+      children: [
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                'Inbox',
+                style: textTheme.headlineMedium?.copyWith(
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ),
+            FilledButton.tonalIcon(
+              onPressed: _opening ? null : _addMailbox,
+              icon: const Icon(Icons.add, size: 19),
+              label: const Text('Add mailbox'),
+            ),
+          ],
+        ),
+        const SizedBox(height: 16),
+        Row(
+          children: [
+            Expanded(
+              child: DropdownMenu<String>(
+                key: ValueKey(_account?.id),
+                leadingIcon: Icon(
+                  _isDemo ? Icons.science_outlined : Icons.mail_outline,
+                ),
+                initialSelection: _account?.id ?? 'demo',
+                expandedInsets: EdgeInsets.zero,
+                label: const Text('Mailbox'),
+                onSelected: _opening
+                    ? null
+                    : (id) {
+                        if (id == null) return;
+                        final mailbox = _accounts
+                            .where((item) => item.id == id)
+                            .firstOrNull;
+                        unawaited(_switchMailbox(mailbox));
+                      },
+                dropdownMenuEntries: [
+                  const DropdownMenuEntry(value: 'demo', label: 'Demo inbox'),
+                  for (final account in _accounts)
+                    DropdownMenuEntry(
+                      value: account.id,
+                      label: '${account.username} · ${account.host}',
+                    ),
+                ],
+              ),
+            ),
+            if (!_isDemo)
+              IconButton(
+                tooltip: 'Disconnect mailbox',
+                onPressed: _opening ? null : _disconnectMailbox,
+                icon: const Icon(Icons.link_off),
+              ),
+          ],
+        ),
+        const SizedBox(height: 18),
+        if (_storageError case final error?) _status(error, error: true),
+        if (_inboxError case final error?) _status(error, error: true),
+        if (_syncError case final error?)
+          _status('Import delayed for $error', error: true),
+        if (_isDemo)
+          _status(
+            'Open a card payment to create a rule, then test it on another sample.',
+          ),
+        if (_loading || _opening) const LinearProgressIndicator(),
+        if (!_loading && _headers.isEmpty && _inboxError == null)
+          const _Empty(
+            icon: Icons.inbox_outlined,
+            title: 'This inbox is empty',
+          ),
+        if (_headers.isNotEmpty) ...[
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  'Messages',
+                  style: textTheme.titleMedium?.copyWith(
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+              Text(
+                '${_page * _pageSize + 1}–${(_page + 1) * _pageSize > _total ? _total : (_page + 1) * _pageSize} of $_total',
+              ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          _panel([
+            for (final header in _headers)
+              ListTile(
+                leading: const Icon(Icons.mail_outline),
+                title: Text(
+                  header.subject,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                subtitle: Text(
+                  header.sender.isEmpty ? 'Unknown sender' : header.sender,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+                trailing: Icon(
+                  Icons.chevron_right,
+                  color: Theme.of(context).colorScheme.primary,
+                ),
+                enabled: !_opening && !_loading,
+                onTap: () => _openMessage(header),
+              ),
+          ]),
+        ],
+        if (_pages > 1)
+          Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              IconButton(
+                tooltip: 'Previous page',
+                onPressed: _loading || _opening || _page == 0
+                    ? null
+                    : () => _loadPage(_page - 1),
+                icon: const Icon(Icons.chevron_left),
+              ),
+              Text('Page ${_page + 1} of $_pages'),
+              IconButton(
+                tooltip: 'Next page',
+                onPressed: _loading || _opening || _page + 1 >= _pages
+                    ? null
+                    : () => _loadPage(_page + 1),
+                icon: const Icon(Icons.chevron_right),
+              ),
+            ],
+          ),
+      ],
+    );
+  }
+
+  Widget _rulesView() => _collectionView(
+    title: 'Rules',
+    empty: const _Empty(
+      icon: Icons.rule_folder_outlined,
+      title: 'No rules yet',
+      description: 'Open an email from the inbox and select Create rule.',
+    ),
+    items: [
+      for (final rule in _rules)
+        ListTile(
+          leading: const Icon(Icons.rule),
+          title: Text(rule.name),
+          subtitle: Text(rule.sender),
+          trailing: IconButton(
+            tooltip: 'Delete ${rule.name}',
+            onPressed: () => _removeRule(rule),
+            icon: const Icon(Icons.delete_outline),
+          ),
+        ),
+    ],
+  );
+
+  Widget _transactionsView() => _collectionView(
+    title: 'Matches',
+    empty: const _Empty(
+      icon: Icons.receipt_long_outlined,
+      title: 'No saved matches',
+      description:
+          'Open an email, test your rules, and save a matching result.',
+    ),
+    items: [
+      for (final transaction in _transactions)
+        ListTile(
+          leading: const Icon(Icons.receipt_long_outlined),
+          title: Text(transaction.values.merchant),
+          isThreeLine: true,
+          subtitle: Text(
+            [
+              '${transaction.demo ? 'Demo · ' : ''}${transaction.ruleName}',
+              transaction.values.instrument ?? transaction.sender,
+            ].join('\n'),
+          ),
+          trailing: Text(
+            transaction.values.amount,
+            style: const TextStyle(fontWeight: FontWeight.w700),
+          ),
+        ),
+    ],
+  );
+
+  Widget _collectionView({
+    required String title,
+    required Widget empty,
+    required List<Widget> items,
+  }) => ListView(
+    padding: const EdgeInsets.fromLTRB(20, 10, 20, 20),
+    children: [
+      Text(
+        title,
+        style: Theme.of(context).textTheme.headlineMedium
+            ?.copyWith(fontWeight: FontWeight.w700),
+      ),
+      const SizedBox(height: 20),
+      if (items.isEmpty) empty else _panel(items),
+    ],
+  );
+
+  Widget _status(String text, {bool error = false}) {
+    final colors = Theme.of(context).colorScheme;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: error
+              ? colors.errorContainer
+              : colors.primaryContainer.withValues(alpha: 0.46),
+          borderRadius: BorderRadius.circular(12),
+        ),
+        child: Padding(
+          padding: const EdgeInsets.all(12),
+          child: Row(
+            children: [
+              Icon(error ? Icons.error_outline : Icons.info_outline, size: 19),
+              const SizedBox(width: 10),
+              Expanded(child: Text(text)),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _panel(List<Widget> items) => Card(
+    color: Colors.white,
+    margin: EdgeInsets.zero,
+    clipBehavior: Clip.antiAlias,
+    elevation: 0,
+    shape: RoundedRectangleBorder(
+      borderRadius: BorderRadius.circular(14),
+      side: BorderSide(color: Theme.of(context).colorScheme.outlineVariant),
+    ),
+    child: Column(
+      children: [
+        for (var index = 0; index < items.length; index++) ...[
+          if (index > 0) const Divider(height: 1, indent: 52, endIndent: 12),
+          items[index],
+        ],
+      ],
+    ),
+  );
 }
+
+class _Empty extends StatelessWidget {
+  const _Empty({required this.icon, required this.title, this.description});
+
+  final IconData icon;
+  final String title;
+  final String? description;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.symmetric(vertical: 48, horizontal: 12),
+    child: Column(
+      children: [
+        Icon(icon, color: Theme.of(context).colorScheme.primary, size: 30),
+        const SizedBox(height: 12),
+        Text(title, style: Theme.of(context).textTheme.titleMedium),
+        if (description case final value?) ...[
+          const SizedBox(height: 4),
+          Text(value, textAlign: TextAlign.center),
+        ],
+      ],
+    ),
+  );
+}
+
+class _AddMailboxDialog extends StatefulWidget {
+  const _AddMailboxDialog({required this.existing, required this.onConnect});
+
+  final Set<String> existing;
+  final Future<void> Function(MailboxAccount account, String password)
+  onConnect;
+
+  @override
+  State<_AddMailboxDialog> createState() => _AddMailboxDialogState();
+}
+
+class _AddMailboxDialogState extends State<_AddMailboxDialog> {
+  final _form = GlobalKey<FormState>();
+  final _host = TextEditingController();
+  final _port = TextEditingController(text: '993');
+  final _username = TextEditingController();
+  final _password = TextEditingController();
+  bool _connecting = false;
+  String? _error;
+
+  @override
+  void dispose() {
+    _host.dispose();
+    _port.dispose();
+    _username.dispose();
+    _password.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    if (!_form.currentState!.validate() || _connecting) return;
+    final host = _host.text.trim().toLowerCase();
+    final port = int.parse(_port.text.trim());
+    final username = _username.text.trim();
+    final id = sha256
+        .convert(utf8.encode('$host\n$port\n$username'))
+        .toString();
+    if (widget.existing.contains(id)) {
+      setState(() => _error = 'This mailbox is already connected.');
+      return;
+    }
+    setState(() {
+      _connecting = true;
+      _error = null;
+    });
+    try {
+      final account = MailboxAccount(
+        id: id,
+        host: host,
+        port: port,
+        username: username,
+      );
+      await widget.onConnect(account, _password.text);
+      if (mounted) Navigator.pop(context, account);
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _error = _errorMessage(error);
+        _connecting = false;
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => PopScope(
+    canPop: !_connecting,
+    child: AlertDialog(
+      title: const Text('Add IMAP mailbox'),
+      scrollable: true,
+      content: Form(
+        key: _form,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const Text(
+              'Use an IMAP server with TLS and an app password if your provider requires one.',
+            ),
+            const SizedBox(height: 16),
+            TextFormField(
+              controller: _host,
+              enabled: !_connecting,
+              decoration: const InputDecoration(
+                labelText: 'IMAP server',
+                hintText: 'imap.example.com',
+              ),
+              keyboardType: TextInputType.url,
+              textInputAction: TextInputAction.next,
+              autocorrect: false,
+              validator: (value) =>
+                  value == null ||
+                      !RegExp(r'^[a-zA-Z0-9][a-zA-Z0-9.-]*$')
+                          .hasMatch(value.trim())
+                  ? 'Enter a server hostname.'
+                  : null,
+            ),
+            const SizedBox(height: 10),
+            TextFormField(
+              controller: _port,
+              enabled: !_connecting,
+              decoration: const InputDecoration(labelText: 'TLS port'),
+              keyboardType: TextInputType.number,
+              textInputAction: TextInputAction.next,
+              validator: (value) {
+                final port = int.tryParse(value?.trim() ?? '');
+                return port == null || port < 1 || port > 65535
+                    ? 'Enter a valid port.'
+                    : null;
+              },
+            ),
+            const SizedBox(height: 10),
+            TextFormField(
+              controller: _username,
+              enabled: !_connecting,
+              decoration: const InputDecoration(
+                labelText: 'Username or email address',
+              ),
+              keyboardType: TextInputType.emailAddress,
+              textInputAction: TextInputAction.next,
+              autocorrect: false,
+              validator: (value) => value == null || value.trim().isEmpty
+                  ? 'Enter a username.'
+                  : null,
+            ),
+            const SizedBox(height: 10),
+            TextFormField(
+              controller: _password,
+              enabled: !_connecting,
+              decoration: const InputDecoration(
+                labelText: 'Password or app password',
+              ),
+              obscureText: true,
+              enableSuggestions: false,
+              autocorrect: false,
+              onFieldSubmitted: (_) => _submit(),
+              validator: (value) => value == null || value.isEmpty
+                  ? 'Enter an IMAP password.'
+                  : null,
+            ),
+            if (_error case final error?) ...[
+              const SizedBox(height: 12),
+              Text(
+                error,
+                style: TextStyle(color: Theme.of(context).colorScheme.error),
+              ),
+            ],
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _connecting ? null : () => Navigator.pop(context),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: _connecting ? null : _submit,
+          child: Text(_connecting ? 'Connecting…' : 'Connect'),
+        ),
+      ],
+    ),
+  );
+}
+
+String _errorMessage(Object error) => switch (error) {
+  ImapException() => error.message,
+  FormatException() => error.message,
+  _ => 'Something went wrong. Please try again.',
+};

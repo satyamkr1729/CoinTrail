@@ -1,30 +1,44 @@
-// This is a basic Flutter widget test.
-//
-// To perform an interaction with a widget in your test, use the WidgetTester
-// utility in the flutter_test package. For example, you can send tap and scroll
-// gestures. You can also use WidgetTester to find child widgets in the widget
-// tree, read text, and verify that the values of widget properties are correct.
-
+import 'package:cointrail/main.dart';
+import 'package:cointrail/workspace.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
-import 'package:cointrail/main.dart';
-
 void main() {
-  testWidgets('Counter increments smoke test', (WidgetTester tester) async {
-    // Build our app and trigger a frame.
+  testWidgets('Pages through the demo inbox and opens a sample', (
+    tester,
+  ) async {
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(
+      CointrailStore.channel,
+      (call) async => switch (call.method) {
+        'listValues' || 'listTransactions' => <String>[],
+        _ => throw StateError('Unexpected storage request: ${call.method}'),
+      },
+    );
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(CointrailStore.channel, null),
+    );
+
     await tester.pumpWidget(const MyApp());
+    await tester.pumpAndSettle();
+    expect(find.text('Card payment at Northstar Coffee'), findsOneWidget);
 
-    // Verify that our counter starts at 0.
-    expect(find.text('0'), findsOneWidget);
-    expect(find.text('1'), findsNothing);
+    final next = find.byTooltip('Next page');
+    await tester.scrollUntilVisible(
+      next,
+      150,
+      scrollable: find.byType(Scrollable).first,
+    );
+    expect(find.text('Page 1 of 2'), findsOneWidget);
+    await tester.tap(next);
+    await tester.pumpAndSettle();
+    expect(find.text('Page 2 of 2'), findsOneWidget);
+    expect(find.text('Card payment at Northstar Coffee'), findsNothing);
 
-    // Tap the '+' icon and trigger a frame.
-    await tester.tap(find.byIcon(Icons.add));
-    await tester.pump();
-
-    // Verify that our counter has incremented.
-    expect(find.text('0'), findsNothing);
-    expect(find.text('1'), findsOneWidget);
+    await tester.tap(find.text('Card payment at River Books'));
+    await tester.pumpAndSettle();
+    expect(find.text('Create rule'), findsOneWidget);
+    expect(find.text('Test rules'), findsOneWidget);
   });
 }

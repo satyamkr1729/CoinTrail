@@ -1,6 +1,19 @@
 # Cointrail
 
-Flutter application targeting Android. The starter counter screen and widget test provide a way to verify the development setup.
+Standalone Flutter test app for turning bank and wallet emails into structured transaction records. The project includes Android and iOS targets.
+
+## Try the rule workflow
+
+1. Open **Demo inbox** and select **Card payment at Northstar Coffee**. This sample shows an HTML email converted to a plain-text table.
+2. Select **Create rule**. Long-press to select each value, then label the amount, merchant, and optional payment instrument. Mark the changing reference number as **Ignore text**. The surrounding field names and separators become part of the template.
+3. Save the rule. Open **Card payment at Metro Market**, choose **Test rules**, and confirm the extracted values. **Save transaction** writes the match to SQLite. Repeating this step on the same message leaves one record in **Matches**.
+4. Try **Your statement is ready** to check that another email from the same sender does not match the card payment rule.
+
+## Connect a mailbox
+
+Choose **Add mailbox** and enter its IMAP hostname, TLS port (usually 993), username, and password or provider-issued app password. The prototype supports read-only INBOX access over implicit TLS. Providers or accounts that require OAuth-only IMAP sign-in need a separate sign-in integration. Credentials are stored in Android Keystore-backed storage or iOS Keychain. Rules and saved transactions stay in the app's local SQLite database.
+
+Existing messages can be paged and tested manually. For live mailboxes, Cointrail checks for new messages at launch, on resume, on refresh, and about every five minutes while the app is active. It compares each new message with rules for that sender and saves the first matching rule with the most fixed text. If two rules have equal amounts of fixed text, a stable rule ID breaks the tie. The raw message's SHA-256 hash is the transaction's primary key. The prototype limits individual messages to 10 MiB. Scheduled sync while the app is closed is outside this test workflow.
 
 ## Development setup
 

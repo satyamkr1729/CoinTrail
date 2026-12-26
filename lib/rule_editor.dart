@@ -1,0 +1,610 @@
+import 'package:material_ui/material_ui.dart';
+
+import 'mail_content.dart';
+import 'rules.dart';
+
+class MessagePage extends StatefulWidget {
+  const MessagePage({
+    required this.message,
+    required this.rules,
+    required this.onSaveRule,
+    required this.onSaveTransaction,
+    super.key,
+  });
+
+  final MailMessage message;
+  final List<MailRule> rules;
+  final Future<void> Function(MailRule rule) onSaveRule;
+  final Future<bool> Function(MailRule rule, RuleValues values)
+  onSaveTransaction;
+
+  @override
+  State<MessagePage> createState() => _MessagePageState();
+}
+
+class _MessagePageState extends State<MessagePage> {
+  final _addedRules = <MailRule>[];
+
+  Future<void> _createRule() async {
+    final rule = await Navigator.of(context).push<MailRule>(
+      MaterialPageRoute(
+        builder: (context) =>
+            _RuleEditorPage(message: widget.message, onSave: widget.onSaveRule),
+      ),
+    );
+    if (!mounted || rule == null) return;
+    setState(() => _addedRules.add(rule));
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text('Rule saved. Open another email to test it.'),
+      ),
+    );
+  }
+
+  void _testRules() {
+    final rules =
+        {
+          for (final rule in [...widget.rules, ..._addedRules]) rule.id: rule,
+        }.values.where(
+          (rule) =>
+              rule.sender == widget.message.header.sender.trim().toLowerCase(),
+        );
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (context) => _RulePreviewPage(
+          message: widget.message,
+          rules: rules.toList(),
+          onSave: widget.onSaveTransaction,
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final message = widget.message;
+    final header = message.header;
+    final canCreate =
+        message.body.trim().isNotEmpty && header.sender.isNotEmpty;
+    final theme = Theme.of(context);
+    final date = header.date;
+    return Scaffold(
+      appBar: AppBar(title: const Text('Email')),
+      bottomNavigationBar: _ActionBar(
+        children: [
+          Expanded(
+            child: OutlinedButton.icon(
+              onPressed: _testRules,
+              icon: const Icon(Icons.play_arrow_rounded),
+              label: const Text('Test rules'),
+            ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: FilledButton.icon(
+              onPressed: canCreate ? _createRule : null,
+              icon: const Icon(Icons.add_rounded),
+              label: const Text('Create rule'),
+            ),
+          ),
+        ],
+      ),
+      body: SafeArea(
+        bottom: false,
+        child: ListView(
+          padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
+          children: [
+            Text(header.subject, style: theme.textTheme.headlineSmall),
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 12,
+              runSpacing: 6,
+              children: [
+                Text(
+                  header.sender.isEmpty ? 'Unknown sender' : header.sender,
+                  style: theme.textTheme.bodyMedium?.copyWith(
+                    color: theme.colorScheme.onSurfaceVariant,
+                  ),
+                ),
+                if (date != null)
+                  Text(
+                    MaterialLocalizations.of(context)
+                        .formatMediumDate(date.toLocal()),
+                    style: theme.textTheme.bodyMedium?.copyWith(
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+              ],
+            ),
+            const SizedBox(height: 20),
+            _EmailPaper(
+              child: message.body.trim().isEmpty
+                  ? const Text('This message has no readable text.')
+                  : SelectableText(message.body, style: _emailStyle),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _RuleEditorPage extends StatefulWidget {
+  const _RuleEditorPage({required this.message, required this.onSave});
+
+  final MailMessage message;
+  final Future<void> Function(MailRule rule) onSave;
+
+  @override
+  State<_RuleEditorPage> createState() => _RuleEditorPageState();
+}
+
+class _RuleEditorPageState extends State<_RuleEditorPage> {
+  final _marks = <TextMark>[];
+  late final _name = TextEditingController(text: widget.message.header.subject);
+  bool _saving = false;
+  String? _error;
+
+  @override
+  void dispose() {
+    _name.dispose();
+    super.dispose();
+  }
+
+  Future<void> _labelSelection(TextSelection selection) async {
+    final field = await showModalBottomSheet<RuleField>(
+      context: context,
+      showDragHandle: true,
+      useSafeArea: true,
+      builder: (context) => SafeArea(
+        top: false,
+        child: Padding(
+          padding: const EdgeInsets.only(bottom: 12),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              for (final field in RuleField.values)
+                ListTile(
+                  leading: Icon(_fieldIcon(field)),
+                  title: Text(field.label),
+                  subtitle: switch (field) {
+                    RuleField.merchant => const Text(
+                      'Who sent or received the payment',
+                    ),
+                    RuleField.instrument => const Text('Optional'),
+                    RuleField.ignore => const Text(
+                      'Exclude this text from the rule',
+                    ),
+                    RuleField.amount => null,
+                  },
+                  onTap: () => Navigator.of(context).pop(field),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (!mounted || field == null) return;
+
+    final selected = widget.message.body.substring(
+      selection.start,
+      selection.end,
+    );
+    if (selected.trim().isEmpty) {
+      setState(() => _error = 'Select some text first.');
+      return;
+    }
+
+    final value = field == RuleField.ignore ? selected : selected.trim();
+    final start = selection.start + selected.indexOf(value);
+    final end = start + value.length;
+    if (_marks.any(
+      (mark) =>
+          (field == RuleField.ignore || mark.field != field) &&
+          start < mark.end &&
+          end > mark.start,
+    )) {
+      setState(
+        () => _error = 'Select text that does not overlap another label.',
+      );
+      return;
+    }
+
+    setState(() {
+      if (field != RuleField.ignore) {
+        _marks.removeWhere((mark) => mark.field == field);
+      }
+      _marks.add(TextMark(start, end, field));
+      _marks.sort((a, b) => a.start.compareTo(b.start));
+      _error = null;
+    });
+  }
+
+  Future<void> _save() async {
+    FocusScope.of(context).unfocus();
+    final MailRule rule;
+    try {
+      rule = MailRule.fromSample(
+        name: _name.text.trim(),
+        sample: widget.message,
+        marks: _marks,
+      );
+    } on FormatException catch (error) {
+      setState(() => _error = error.message.toString());
+      return;
+    }
+
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    try {
+      await widget.onSave(rule);
+      if (mounted) Navigator.of(context).pop(rule);
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          _saving = false;
+          _error = 'Couldn’t save the rule. Try again.';
+        });
+      }
+    }
+  }
+
+  TextSpan _highlightedBody() {
+    final body = widget.message.body;
+    final colors = Theme.of(context).colorScheme;
+    final children = <TextSpan>[];
+    var offset = 0;
+    for (final mark in _marks) {
+      if (offset < mark.start) {
+        children.add(TextSpan(text: body.substring(offset, mark.start)));
+      }
+      children.add(
+        TextSpan(
+          text: body.substring(mark.start, mark.end),
+          style: switch (mark.field) {
+            RuleField.amount => TextStyle(
+              color: colors.onPrimaryContainer,
+              backgroundColor: colors.primaryContainer,
+            ),
+            RuleField.merchant => TextStyle(
+              color: colors.onSecondaryContainer,
+              backgroundColor: colors.secondaryContainer,
+            ),
+            RuleField.instrument => TextStyle(
+              color: colors.onTertiaryContainer,
+              backgroundColor: colors.tertiaryContainer,
+            ),
+            RuleField.ignore => TextStyle(
+              color: colors.onSurfaceVariant,
+              decoration: TextDecoration.lineThrough,
+            ),
+          },
+        ),
+      );
+      offset = mark.end;
+    }
+    children.add(TextSpan(text: body.substring(offset)));
+    return TextSpan(children: children);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Scaffold(
+      appBar: AppBar(title: const Text('Create rule')),
+      bottomNavigationBar: _ActionBar(
+        message: _error,
+        children: [
+          Expanded(
+            child: FilledButton(
+              onPressed: _saving ? null : _save,
+              child: Text(_saving ? 'Saving…' : 'Save rule'),
+            ),
+          ),
+        ],
+      ),
+      body: SafeArea(
+        bottom: false,
+        child: ListView(
+          padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
+          keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+          children: [
+            TextFormField(
+              controller: _name,
+              enabled: !_saving,
+              decoration: const InputDecoration(
+                border: OutlineInputBorder(),
+                labelText: 'Rule name',
+              ),
+              onChanged: (_) {
+                if (_error != null) setState(() => _error = null);
+              },
+            ),
+            const SizedBox(height: 18),
+            Text('Email sample', style: theme.textTheme.titleLarge),
+            const SizedBox(height: 4),
+            Text(
+              'Select the amount and merchant in the email, then choose '
+              'Label selection. You can also label a payment instrument '
+              'or ignore text that changes between emails.',
+              style: theme.textTheme.bodyMedium,
+            ),
+            if (_marks.isNotEmpty) ...[
+              const SizedBox(height: 12),
+              Wrap(
+                spacing: 8,
+                runSpacing: 4,
+                children: [
+                  for (final mark in _marks)
+                    InputChip(
+                      avatar: Icon(_fieldIcon(mark.field), size: 17),
+                      label: Text(mark.field.label),
+                      deleteButtonTooltipMessage:
+                          'Remove ${mark.field.label} label',
+                      onDeleted: _saving
+                          ? null
+                          : () {
+                              setState(() {
+                                _marks.remove(mark);
+                                _error = null;
+                              });
+                            },
+                    ),
+                ],
+              ),
+            ],
+            const SizedBox(height: 12),
+            _EmailPaper(
+              child: SelectableText.rich(
+                _highlightedBody(),
+                style: _emailStyle,
+                contextMenuBuilder: (context, editable) {
+                  final selection = editable.textEditingValue.selection;
+                  if (_saving || !selection.isValid || selection.isCollapsed) {
+                    return AdaptiveTextSelectionToolbar.editableText(
+                      editableTextState: editable,
+                    );
+                  }
+                  return AdaptiveTextSelectionToolbar.buttonItems(
+                    anchors: editable.contextMenuAnchors,
+                    buttonItems: [
+                      ContextMenuButtonItem(
+                        label: 'Label selection',
+                        onPressed: () {
+                          editable.hideToolbar();
+                          _labelSelection(selection);
+                        },
+                      ),
+                      ...editable.contextMenuButtonItems.where(
+                        (item) =>
+                            item.kind == ContextMenuButtonKind.copy ||
+                            item.kind == ContextMenuButtonKind.selectAll,
+                      ),
+                    ],
+                  );
+                },
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _RulePreviewPage extends StatefulWidget {
+  const _RulePreviewPage({
+    required this.message,
+    required this.rules,
+    required this.onSave,
+  });
+
+  final MailMessage message;
+  final List<MailRule> rules;
+  final Future<bool> Function(MailRule rule, RuleValues values) onSave;
+
+  @override
+  State<_RulePreviewPage> createState() => _RulePreviewPageState();
+}
+
+class _RulePreviewPageState extends State<_RulePreviewPage> {
+  late final _results = [
+    for (final rule in widget.rules)
+      (rule: rule, values: rule.match(widget.message)),
+  ];
+  String? _savingRule;
+  bool _alreadySaved = false;
+  String? _notice;
+
+  Future<void> _save(MailRule rule, RuleValues values) async {
+    setState(() {
+      _savingRule = rule.id;
+      _notice = null;
+    });
+    try {
+      final inserted = await widget.onSave(rule, values);
+      if (!mounted) return;
+      setState(() {
+        _alreadySaved = true;
+        _notice = inserted
+            ? 'Transaction saved.'
+            : 'This email already has a saved transaction.';
+      });
+    } catch (_) {
+      if (mounted) {
+        setState(() => _notice = 'Couldn’t save the transaction. Try again.');
+      }
+    } finally {
+      if (mounted) setState(() => _savingRule = null);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Scaffold(
+      appBar: AppBar(title: const Text('Test rules')),
+      body: SafeArea(
+        child: ListView(
+          padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
+          children: [
+            Text(
+              widget.message.header.subject,
+              style: theme.textTheme.titleLarge,
+            ),
+            const SizedBox(height: 4),
+            Text(
+              widget.message.header.sender,
+              style: theme.textTheme.bodyMedium,
+            ),
+            const SizedBox(height: 16),
+            if (_results.isEmpty)
+              const _EmailPaper(child: Text('No saved rules for this sender.')),
+            if (_notice case final notice?)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 12),
+                child: Semantics(liveRegion: true, child: Text(notice)),
+              ),
+            for (final result in _results)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 12),
+                child: _EmailPaper(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        result.rule.name,
+                        style: theme.textTheme.titleMedium,
+                      ),
+                      const SizedBox(height: 8),
+                      if (result.values case final values?) ...[
+                        _ExtractedValue(
+                          field: RuleField.amount,
+                          value: values.amount,
+                        ),
+                        _ExtractedValue(
+                          field: RuleField.merchant,
+                          value: values.merchant,
+                        ),
+                        if (values.instrument case final instrument?)
+                          _ExtractedValue(
+                            field: RuleField.instrument,
+                            value: instrument,
+                          ),
+                        const SizedBox(height: 12),
+                        FilledButton.tonal(
+                          onPressed: _alreadySaved || _savingRule != null
+                              ? null
+                              : () => _save(result.rule, values),
+                          child: Text(
+                            _savingRule == result.rule.id
+                                ? 'Saving…'
+                                : 'Save transaction',
+                          ),
+                        ),
+                      ] else
+                        const Text(
+                          'No match. The email text differs from this rule.',
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _ExtractedValue extends StatelessWidget {
+  const _ExtractedValue({required this.field, required this.value});
+
+  final RuleField field;
+  final String value;
+
+  @override
+  Widget build(BuildContext context) {
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(field.label, style: Theme.of(context).textTheme.labelMedium),
+          SelectableText(value),
+        ],
+      ),
+    );
+  }
+}
+
+const _emailStyle = TextStyle(
+  fontFamily: 'monospace',
+  fontSize: 13,
+  height: 1.55,
+);
+
+IconData _fieldIcon(RuleField field) => switch (field) {
+  RuleField.amount => Icons.payments_outlined,
+  RuleField.merchant => Icons.swap_horiz_rounded,
+  RuleField.instrument => Icons.credit_card_outlined,
+  RuleField.ignore => Icons.strikethrough_s_rounded,
+};
+
+class _EmailPaper extends StatelessWidget {
+  const _EmailPaper({required this.child});
+
+  final Widget child;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: colors.surfaceContainerLowest,
+        border: Border.all(color: colors.outlineVariant),
+        borderRadius: BorderRadius.circular(16),
+      ),
+      child: Padding(padding: const EdgeInsets.all(16), child: child),
+    );
+  }
+}
+
+class _ActionBar extends StatelessWidget {
+  const _ActionBar({required this.children, this.message});
+
+  final List<Widget> children;
+  final String? message;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: colors.surface,
+        border: Border(top: BorderSide(color: colors.outlineVariant)),
+      ),
+      child: SafeArea(
+        top: false,
+        minimum: const EdgeInsets.fromLTRB(20, 10, 20, 12),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (message case final error?)
+              Padding(
+                padding: const EdgeInsets.only(bottom: 8),
+                child: Semantics(
+                  liveRegion: true,
+                  child: Text(error, style: TextStyle(color: colors.error)),
+                ),
+              ),
+            Row(children: children),
+          ],
+        ),
+      ),
+    );
+  }
+}
