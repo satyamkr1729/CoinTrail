@@ -179,4 +179,120 @@ void main() {
     expect(await session.search(), [3, 12]);
     expect(commands.any((command) => command.contains('BODY.PEEK')), isFalse);
   });
+
+  test('combines sender, escaped subject, and inclusive sent dates', () async {
+    final commands = <String>[];
+    final session = await _searchSession((wire, reply) {
+      commands.add(wire.trimRight());
+      final tag = wire.split(' ').first;
+      reply('* SEARCH 12 7 7\r\n$tag OK done\r\n');
+    });
+
+    expect(
+      await session.searchInbox(
+        sender: ' sender@example.test ',
+        subject: r'"Receipt" \ order',
+        start: DateTime(2025, 12, 30),
+        end: DateTime(2025, 12, 31),
+      ),
+      [7, 12],
+    );
+    expect(await session.searchInbox(start: DateTime(2026, 1, 1)), [7, 12]);
+    await expectLater(
+      session.searchInbox(subject: 'first\r\nsecond'),
+      throwsFormatException,
+    );
+    await expectLater(
+      session.searchInbox(
+        start: DateTime(2026, 2, 1),
+        end: DateTime(2026, 1, 1),
+      ),
+      throwsFormatException,
+    );
+    expect(commands, [
+      'A2 UID SEARCH SENTSINCE 30-Dec-2025 SENTBEFORE 1-Jan-2026 '
+          r'FROM "sender@example.test" SUBJECT "\"Receipt\" \\ order"',
+      'A3 UID SEARCH SENTON 1-Jan-2026',
+    ]);
+  });
+
+  test(
+    'waits for each UTF-8 literal continuation and uses byte lengths',
+    () async {
+      final chunks = <String>[];
+      final session = await _searchSession((wire, reply) {
+        chunks.add(wire);
+        if (chunks.length == 1) {
+          reply('* 6 EXISTS\r\n+ Ready {17}\r\n');
+        } else if (chunks.length == 2) {
+          reply('+\r\n');
+        } else {
+          reply('* SEARCH 9\r\nA2 OK done\r\n');
+        }
+      });
+
+      expect(
+        await session.searchInbox(sender: 'é@example.test', subject: '₹42'),
+        [9],
+      );
+      expect(chunks, [
+        'A2 UID SEARCH CHARSET UTF-8 FROM {15}\r\n',
+        'é@example.test SUBJECT {5}\r\n',
+        '₹42\r\n',
+      ]);
+    },
+  );
+
+  test('can retry without UTF-8 when the server rejects the charset', () async {
+    final logs = <String>[];
+    final previousDebugPrint = debugPrint;
+    debugPrint = (message, {wrapWidth}) => logs.add(message ?? '');
+    addTearDown(() => debugPrint = previousDebugPrint);
+    final commands = <String>[];
+    final session = await _searchSession((wire, reply) {
+      commands.add(wire);
+      if (commands.length == 1) {
+        reply('A2 NO [BADCHARSET (US-ASCII)] Private search diagnostic\r\n');
+      } else {
+        reply('* SEARCH 7\r\nA3 OK done\r\n');
+      }
+    });
+
+    await expectLater(
+      session.searchInbox(subject: 'Private search café'),
+      throwsA(isA<ImapSearchCharsetUnsupported>()),
+    );
+    expect(await session.searchInbox(sender: 'sender@example.test'), [7]);
+    expect(commands, [
+      'A2 UID SEARCH CHARSET UTF-8 SUBJECT {20}\r\n',
+      'A3 UID SEARCH FROM "sender@example.test"\r\n',
+    ]);
+    expect(logs.join('\n'), contains('"operation":"UID SEARCH"'));
+    expect(logs.join('\n'), isNot(contains('Private search')));
+  });
+}
+
+Future<ImapSession> _searchSession(
+  void Function(String wire, void Function(String reply) respond) write,
+) async {
+  final server = StreamController<Uint8List>();
+  void reply(String wire) => server.add(Uint8List.fromList(utf8.encode(wire)));
+
+  reply('* PREAUTH Test server\r\n');
+  final session = await ImapSession.openTransport(
+    server.stream,
+    username: 'me',
+    password: 'secret',
+    disconnect: () => unawaited(server.close()),
+    write: (bytes) {
+      final wire = utf8.decode(bytes);
+      if (wire == 'A1 EXAMINE INBOX\r\n') {
+        reply('* OK [UIDVALIDITY 78] UIDs are valid\r\nA1 OK done\r\n');
+      } else {
+        write(wire, reply);
+      }
+    },
+  );
+  addTearDown(session.close);
+  return session;
 }

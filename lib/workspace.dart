@@ -127,6 +127,25 @@ class CointrailStore {
 
   Future<void> deleteRule(MailRule rule) => _delete('rule/${rule.id}');
 
+  String _inboxHeaderKey(String accountId) => 'inboxHeaders/$accountId/';
+
+  Future<String?> inboxHeaders(String accountId) async =>
+      (await channel.invokeListMethod<String>('listValues', {
+        'prefix': _inboxHeaderKey(accountId),
+      }))?.singleOrNull;
+
+  Future<void> saveInboxHeaders(String accountId, String value) =>
+      channel.invokeMethod<void>('writeValue', {
+        'key': _inboxHeaderKey(accountId),
+        'value': value,
+      });
+
+  Future<void> deleteInboxHeaders(String accountId) =>
+      _delete(_inboxHeaderKey(accountId));
+
+  Future<String?> inboxCacheDirectory() =>
+      channel.invokeMethod<String>('inboxCacheDirectory');
+
   Future<InboxCursor?> cursor(String id) async {
     final values = await _values('cursor/$id');
     return values.isEmpty ? null : InboxCursor.fromJson(values.single);

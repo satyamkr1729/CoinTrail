@@ -58,6 +58,11 @@ class ImapAuthenticationFailed extends ImapException {
       );
 }
 
+class ImapSearchCharsetUnsupported extends ImapException {
+  const ImapSearchCharsetUnsupported()
+    : super('The IMAP server rejected UTF-8 search.');
+}
+
 typedef ImapProgress = void Function(String status);
 typedef ImapConnector = Future<ImapSession> Function(
   MailboxAccount account,
@@ -97,6 +102,8 @@ class ImapSession {
     caseSensitive: false,
   );
   static final _literalMarker = RegExp(r'\{(\d+)\+?\}$');
+  static final _control = RegExp(r'[\x00-\x1F\x7F]');
+  static final _nonAscii = RegExp(r'[^\x00-\x7F]');
   static final _commandName = RegExp(
     r'^(?:UID (?:SEARCH|FETCH)|LOGIN|EXAMINE)\b',
   );
@@ -250,15 +257,89 @@ class ImapSession {
   }
 
   Future<List<int>> searchSentDateRange(DateTime start, DateTime end) {
+    return _search(_sentDateRange(start, end));
+  }
+
+  /// Returns candidate UIDs. IMAP FROM matches substrings of the envelope,
+  /// so callers needing exact addresses also check the parsed headers.
+  Future<List<int>> searchInbox({
+    String sender = '',
+    String subject = '',
+    DateTime? start,
+    DateTime? end,
+  }) async {
+    final fields = [
+      ('FROM', sender.trim()),
+      ('SUBJECT', subject.trim()),
+    ].where((field) => field.$2.isNotEmpty);
+    if (fields.any((field) => _control.hasMatch(field.$2))) {
+      throw const FormatException('Email search contains invalid characters.');
+    }
+    if (start == null && end != null) {
+      throw const FormatException('Select a valid email date range.');
+    }
+
+    final usesUtf8 = fields.any((field) => _nonAscii.hasMatch(field.$2));
+    final segment = StringBuffer(usesUtf8 ? 'CHARSET UTF-8' : '');
+    final continuations = <List<int>>[];
+    var query = '';
+    List<int>? pendingLiteral;
+
+    void append(String word) {
+      if (segment.isNotEmpty || pendingLiteral != null) segment.write(' ');
+      segment.write(word);
+    }
+
+    void flush() {
+      if (pendingLiteral case final bytes?) {
+        continuations.add([...bytes, ...ascii.encode('$segment\r\n')]);
+      } else {
+        query = segment.toString();
+      }
+      segment.clear();
+    }
+
+    if (start != null) {
+      final last = end ?? start;
+      final isSingleDay =
+          start.year == last.year &&
+          start.month == last.month &&
+          start.day == last.day;
+      if (isSingleDay) {
+        if (start.year < 1 || start.year > 9999) {
+          throw const FormatException('Select a valid email date.');
+        }
+        append('SENTON ${_searchDate(start)}');
+      } else {
+        append(_sentDateRange(start, last));
+      }
+    }
+    for (final (name, value) in fields) {
+      if (_nonAscii.hasMatch(value)) {
+        final bytes = utf8.encode(value);
+        append('$name {${bytes.length}}');
+        flush();
+        pendingLiteral = bytes;
+      } else {
+        append('$name ${_quote(value)}');
+      }
+    }
+    flush();
+    return _search(
+      query.isEmpty ? 'ALL' : query,
+      continuations: continuations,
+      utf8Search: usesUtf8,
+    );
+  }
+
+  static String _sentDateRange(DateTime start, DateTime end) {
     final first = DateTime.utc(start.year, start.month, start.day);
     final last = DateTime.utc(end.year, end.month, end.day);
     final exclusiveEnd = DateTime.utc(end.year, end.month, end.day + 1);
     if (last.isBefore(first) || first.year < 1 || exclusiveEnd.year > 9999) {
       throw const FormatException('Select a valid email date range.');
     }
-    return _search(
-      'SENTSINCE ${_searchDate(first)} SENTBEFORE ${_searchDate(exclusiveEnd)}',
-    );
+    return 'SENTSINCE ${_searchDate(first)} SENTBEFORE ${_searchDate(exclusiveEnd)}';
   }
 
   static String _searchDate(DateTime date) {
@@ -266,9 +347,18 @@ class ImapSession {
     return '${date.day}-${_searchMonths[date.month - 1]}-$year';
   }
 
-  Future<List<int>> _search(String query) async {
+  Future<List<int>> _search(
+    String query, {
+    List<List<int>> continuations = const [],
+    bool utf8Search = false,
+  }) async {
     final found = <int>{};
-    for (final reply in await _command('UID SEARCH $query')) {
+    final replies = await _command(
+      'UID SEARCH $query',
+      continuations: continuations,
+      utf8Search: utf8Search,
+    );
+    for (final reply in replies) {
       final matches = RegExp(
         r'^\* SEARCH(?: (.*))?$',
         caseSensitive: false,
@@ -369,7 +459,7 @@ class ImapSession {
   }
 
   static String _quote(String value) {
-    if (value.contains(RegExp(r'[\x00-\x1F\x7F]'))) {
+    if (_control.hasMatch(value)) {
       throw const ImapException(
         'The IMAP sign-in details contain invalid characters.',
       );
@@ -383,6 +473,8 @@ class ImapSession {
       'The server could not complete the IMAP request.',
     ),
     int literalLimit = 0,
+    List<List<int>> continuations = const [],
+    bool utf8Search = false,
   }) async {
     if (_closed) {
       throw const ImapException('The IMAP connection is closed.');
@@ -396,6 +488,8 @@ class ImapSession {
         command,
         failure,
         literalLimit,
+        continuations,
+        utf8Search,
       ).timeout(_commandTimeout);
     } catch (error, stack) {
       AppLog.error('imap.command_failed', error, stack, {
@@ -419,11 +513,14 @@ class ImapSession {
     String command,
     ImapException failure,
     int literalLimit,
+    List<List<int>> continuations,
+    bool utf8Search,
   ) async {
     final tag = 'A${++_tag}';
     _write(utf8.encode('$tag $command\r\n'));
     final responses = <_ImapResponse>[];
     var incomingBytes = 0;
+    var nextContinuation = 0;
     while (true) {
       var line = await _reader.line();
       incomingBytes += line.length;
@@ -432,8 +529,24 @@ class ImapSession {
         throw const ImapException('The IMAP reply exceeds the size limit.');
       }
       if (line.startsWith('$tag ')) {
-        final status = line.substring(tag.length + 1).split(' ').first;
-        if (status.toUpperCase() != 'OK') throw failure;
+        final response = line.substring(tag.length + 1).toUpperCase();
+        final status = response.split(' ').first;
+        if (status != 'OK') {
+          if (utf8Search &&
+              status == 'NO' &&
+              (!response.startsWith('NO [') ||
+                  response.startsWith('NO [BADCHARSET]') ||
+                  response.startsWith('NO [BADCHARSET '))) {
+            throw const ImapSearchCharsetUnsupported();
+          }
+          throw failure;
+        }
+        if (nextContinuation < continuations.length) {
+          close();
+          throw const ImapException(
+            'The IMAP reply ended before the search was sent.',
+          );
+        }
         responses.add((line: line, literals: const []));
         return responses;
       }
@@ -441,10 +554,20 @@ class ImapSession {
         close();
         throw const ImapException('The server closed the IMAP connection.');
       }
+      if (line == '+' || line.startsWith('+ ')) {
+        if (nextContinuation >= continuations.length) {
+          close();
+          throw const ImapException(
+            'The IMAP server sent an unexpected continuation.',
+          );
+        }
+        _write(continuations[nextContinuation++]);
+        continue;
+      }
 
       final literals = <Uint8List?>[];
-      // Status and continuation replies can end with braces as ordinary text.
-      var marker = _untaggedStatus.hasMatch(line) || line.startsWith('+')
+      // Status replies can end with braces as ordinary text.
+      var marker = _untaggedStatus.hasMatch(line)
           ? null
           : _literalMarker.firstMatch(line);
       while (marker != null) {

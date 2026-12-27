@@ -81,6 +81,17 @@ private final class CointrailStorage {
     case "deleteValue":
       try execute("DELETE FROM app_values WHERE key = ?", bindings: [required("key")])
       return nil
+    case "inboxCacheDirectory":
+      let manager = FileManager.default
+      var directory = try manager.url(
+        for: .applicationSupportDirectory, in: .userDomainMask,
+        appropriateFor: nil, create: true
+      ).appendingPathComponent("inbox-cache", isDirectory: true)
+      try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+      var resources = URLResourceValues()
+      resources.isExcludedFromBackup = true
+      try directory.setResourceValues(resources)
+      return directory.path
     case "listTransactions":
       return try query("SELECT value FROM transactions ORDER BY rowid DESC")
     case "insertTransaction":

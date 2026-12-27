@@ -6,6 +6,9 @@ import 'package:material_ui/material_ui.dart';
 
 import 'app_log.dart';
 import 'imap.dart';
+import 'inbox.dart';
+import 'inbox_cache.dart';
+import 'inbox_search.dart';
 import 'mail_content.dart';
 import 'rule_editor.dart';
 import 'rules.dart';
@@ -137,6 +140,8 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     widget.store,
     openSession: widget.openImapSession,
   );
+  late final InboxCache _inboxCache = InboxCache(widget.store);
+  late final InboxLoader _inbox = InboxLoader(_workspace, _inboxCache);
   List<MailboxAccount> _accounts = [];
   List<MailRule> _rules = [];
   MailRule? _ruleAwaitingSample;
@@ -145,6 +150,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   List<MailHeader> _headers = [];
   List<int> _uids = [];
   MailboxAccount? _account;
+  InboxSearch _search = const InboxSearch();
   int? _uidValidity;
   int _tab = 0;
   int _page = 0;
@@ -163,7 +169,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   Future<void>? _sync;
   Timer? _timer;
 
-  static const _pageSize = 20;
+  static const _pageSize = InboxLoader.pageSize;
   int get _total => _uids.length;
   int get _pages => _total == 0 ? 1 : (_total + _pageSize - 1) ~/ _pageSize;
 
@@ -181,10 +187,12 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     _active = state == AppLifecycleState.resumed;
     if (_active) {
+      _scheduleCacheCleanup();
       unawaited(_syncAccounts());
       if (_tab == 0 &&
           _page == 0 &&
           !_loading &&
+          !_opening &&
           _captureProgress == null &&
           _account != null) {
         unawaited(_loadPage(0, reload: true));
@@ -217,12 +225,14 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
         _rules = rules;
         _transactions = transactions;
         _account = accounts.firstOrNull;
+        _search = const InboxSearch();
         _headers = [];
         _uids = [];
         _uidValidity = null;
         _page = 0;
         _storageError = null;
       });
+      _scheduleCacheCleanup();
     } catch (error, stack) {
       AppLog.error('workspace.load_failed', error, stack);
       if (!mounted) return;
@@ -232,43 +242,46 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     if (mounted) unawaited(_syncAccounts());
   }
 
+  void _scheduleCacheCleanup() {
+    if (_accounts.isEmpty) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) {
+        unawaited(_inboxCache.maintain(_accounts.map((account) => account.id)));
+      }
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
   Future<void> _loadPage(int page, {bool reload = false}) async {
     final request = ++_request;
     final account = _account;
+    bool isCurrent() => mounted && request == _request;
     setState(() {
       _loading = account != null;
       _inboxError = null;
     });
     if (account == null) return;
     try {
-      List<MailHeader> headers;
-      var uids = _uids;
-      var validity = _uidValidity;
-      final session = await _workspace.connect(account);
-      try {
-        if (reload || session.uidValidity != validity) {
-          uids = (await session.search()).reversed.toList();
-          validity = session.uidValidity;
-          if (!reload) page = 0;
-        }
-        headers = await session.headers(
-          uids.skip(page * _pageSize).take(_pageSize).toList(),
-        );
-        headers.sort((a, b) => b.uid.compareTo(a.uid));
-      } finally {
-        session.close();
-      }
+      final result = await _inbox.load(
+        account,
+        _search,
+        page: page,
+        uids: _uids,
+        validity: _uidValidity,
+        refresh: reload,
+        isCurrent: isCurrent,
+      );
+      if (result == null || !isCurrent()) return;
       AppLog.debug('inbox.page_loaded', {
-        'page': page + 1,
-        'headers': headers.length,
-        'mailboxMessages': uids.length,
+        'page': result.number + 1,
+        'headers': result.headers.length,
+        'matches': result.uids.length,
       });
-      if (!mounted || request != _request) return;
       setState(() {
-        _headers = headers;
-        _uids = uids;
-        _uidValidity = validity;
-        _page = page;
+        _headers = result.headers;
+        _uids = result.uids;
+        _uidValidity = result.validity;
+        _page = result.number;
       });
     } catch (error, stack) {
       AppLog.error('inbox.load_failed', error, stack, {'page': page + 1});
@@ -282,12 +295,30 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   Future<void> _switchMailbox(MailboxAccount? account) async {
     setState(() {
       _account = account;
+      _search = const InboxSearch();
       _headers = [];
       _uids = [];
       _uidValidity = null;
       _page = 0;
       _captureSummary = null;
       _captureError = null;
+    });
+    await _loadPage(0, reload: true);
+  }
+
+  Future<void> _editInboxSearch() async {
+    final account = _account;
+    final search = await showInboxSearch(context, _search);
+    if (!mounted || search == null || _account != account) return;
+    await _applyInboxSearch(search);
+  }
+
+  Future<void> _applyInboxSearch(InboxSearch search) async {
+    setState(() {
+      _search = search;
+      _page = 0;
+      _headers = [];
+      _uids = [];
     });
     await _loadPage(0, reload: true);
   }
@@ -339,52 +370,47 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
 
   Future<void> _openMessage(MailHeader header) async {
     final account = _account;
-    if (_opening || account == null) return;
+    final expectedValidity = _uidValidity;
+    if (_opening || _loading || account == null || expectedValidity == null) {
+      return;
+    }
     final rule = _ruleAwaitingSample;
     setState(() => _opening = true);
-    final expectedValidity = _uidValidity;
     try {
-      final MailMessage? fetched;
-      final session = await _workspace.connect(account);
-      try {
-        if (expectedValidity != session.uidValidity) {
-          throw const FormatException(
-            'The inbox changed. Refresh it and open the email again.',
-          );
-        }
-        fetched = await session.message(header.uid);
-      } finally {
-        session.close();
-      }
+      final (message: opened, :mailboxChanged) = await _inbox.openMessage(
+        account,
+        expectedValidity,
+        header.uid,
+      );
       if (!mounted) return;
-      final message = fetched;
-      if (message == null) {
-        _notice('This email is no longer in the inbox.');
+      if (opened == null) {
+        _notice(
+          mailboxChanged
+              ? 'The inbox changed. Open the email again after it refreshes.'
+              : 'This email is no longer in the inbox.',
+        );
+        await _loadPage(0, reload: true);
         return;
       }
       if (rule != null) {
-        final marks = rule.recoverMarks(message);
+        final marks = rule.recoverMarks(opened);
         if (marks == null) {
           _notice(
             'This email does not match the rule. Select its original email.',
           );
           return;
         }
-        await _openRuleEditor(rule, RuleSample(message, marks));
+        await _openRuleEditor(rule, RuleSample(opened, marks));
         return;
       }
       await Navigator.of(context).push<void>(
         MaterialPageRoute(
           builder: (_) => MessagePage(
-            message: message,
+            message: opened,
             rules: List.of(_rules),
             onSaveRule: _saveRule,
             onSaveTransaction: (rule, values) async {
-              final inserted = await _workspace.saveMatch(
-                message,
-                rule,
-                values,
-              );
+              final inserted = await _workspace.saveMatch(opened, rule, values);
               AppLog.info('transaction.manual_save_completed', {
                 'inserted': inserted,
                 'dateCaptured': values.transactionDate != null,
@@ -642,10 +668,12 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
       // Remove it from future sync runs before waiting for the current run.
       setState(() {
         _opening = true;
+        _request++;
         _accounts = _accounts.where((item) => item.id != account.id).toList();
       });
       await _sync;
       await widget.store.removeAccount(account);
+      await _inboxCache.disconnect(account.id);
       AppLog.info('mailbox.disconnected');
       if (mounted) await _switchMailbox(_accounts.firstOrNull);
     } catch (error, stack) {
@@ -831,6 +859,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     final textTheme = Theme.of(context).textTheme;
     final editing = _ruleAwaitingSample;
     final hasMailbox = _account != null;
+    final searchDates = _search.dates;
     return ListView(
       padding: const EdgeInsets.fromLTRB(20, 10, 20, 20),
       children: [
@@ -885,6 +914,35 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
               ),
             ],
           ),
+          const SizedBox(height: 12),
+          Wrap(
+            spacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              OutlinedButton.icon(
+                onPressed: _loading || _opening ? null : _editInboxSearch,
+                icon: const Icon(Icons.search),
+                label: const Text('Search emails'),
+              ),
+              if (!_search.isEmpty)
+                TextButton(
+                  onPressed: _loading || _opening
+                      ? null
+                      : () => _applyInboxSearch(const InboxSearch()),
+                  child: const Text('Clear search'),
+                ),
+            ],
+          ),
+          if (!_search.isEmpty)
+            Text(
+              [
+                if (_search.sender.isNotEmpty) _search.sender,
+                if (_search.subject.isNotEmpty) '“${_search.subject}”',
+                if (searchDates != null)
+                  formatInboxDateRange(context, searchDates),
+              ].join(' · '),
+              style: textTheme.bodySmall,
+            ),
           if (editing == null) ...[
             const SizedBox(height: 12),
             Align(
@@ -927,7 +985,8 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
             ),
           ),
         ],
-        if (_loading && hasMailbox) _status('Loading inbox…'),
+        if (_loading && hasMailbox)
+          _status(_search.isEmpty ? 'Loading inbox…' : 'Searching emails…'),
         if (_loading || _opening) const LinearProgressIndicator(),
         if (!_loading && !hasMailbox)
           const _Empty(
@@ -936,9 +995,9 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
             description: 'Use Add mailbox to connect an IMAP inbox.',
           ),
         if (!_loading && hasMailbox && _headers.isEmpty && _inboxError == null)
-          const _Empty(
+          _Empty(
             icon: Icons.inbox_outlined,
-            title: 'This inbox is empty',
+            title: _search.isEmpty ? 'This inbox is empty' : 'No emails match',
           ),
         if (_headers.isNotEmpty) ...[
           const SizedBox(height: 12),
@@ -946,7 +1005,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
             children: [
               Expanded(
                 child: Text(
-                  'Messages',
+                  _search.isEmpty ? 'Messages' : 'Search results',
                   style: textTheme.titleMedium?.copyWith(
                     fontWeight: FontWeight.w700,
                   ),
@@ -967,10 +1026,16 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
                   maxLines: 2,
                   overflow: TextOverflow.ellipsis,
                 ),
-                subtitle: Text(
-                  header.sender.isEmpty ? 'Unknown sender' : header.sender,
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
+                subtitle: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      header.sender.isEmpty ? 'Unknown sender' : header.sender,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    Text(formatInboxDate(context, header)),
+                  ],
                 ),
                 trailing: Icon(
                   Icons.chevron_right,

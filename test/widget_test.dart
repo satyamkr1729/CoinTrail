@@ -120,6 +120,8 @@ void main() {
           ];
         case 'listTransactions':
           return <String>[];
+        case 'inboxCacheDirectory':
+          return null;
         case 'writeValue':
           rows[args['key'] as String] = args['value'] as String;
           return null;
@@ -333,6 +335,11 @@ void main() {
           rows.remove(call.arguments['key'] as String);
           return null;
         }
+        if (call.method == 'writeValue') {
+          rows[call.arguments['key'] as String] =
+              call.arguments['value'] as String;
+          return null;
+        }
         return switch (call.method) {
           'listValues' => [
             for (final row in rows.entries)
@@ -340,6 +347,7 @@ void main() {
                 row.value,
           ],
           'listTransactions' => <String>[],
+          'inboxCacheDirectory' => null,
           'readSecret' => 'test-password',
           'deleteSecret' => null,
           _ => throw StateError('Unexpected storage request: ${call.method}'),

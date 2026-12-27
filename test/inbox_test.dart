@@ -1,0 +1,375 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+import 'dart:typed_data';
+
+import 'package:cointrail/imap.dart';
+import 'package:cointrail/inbox.dart';
+import 'package:cointrail/inbox_cache.dart';
+import 'package:cointrail/inbox_search.dart';
+import 'package:cointrail/mail_content.dart';
+import 'package:cointrail/main.dart' show MyApp;
+import 'package:cointrail/workspace.dart';
+import 'package:flutter/foundation.dart' show debugPrint;
+import 'package:flutter/services.dart' show PlatformException;
+import 'package:flutter_test/flutter_test.dart';
+import 'package:material_ui/material_ui.dart' show TextFormField;
+
+const _account = MailboxAccount(
+  id: 'inbox-test-account',
+  host: 'imap.example.test',
+  port: 993,
+  username: 'me@example.test',
+);
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  const store = CointrailStore();
+  late Directory directory;
+  Completer<String?>? pendingCacheDirectory;
+  var requestedCacheDirectory = false;
+  var failHeaderReads = false;
+
+  setUp(() async {
+    directory = await Directory.systemTemp.createTemp('cointrail-inbox-test');
+    pendingCacheDirectory = null;
+    requestedCacheDirectory = false;
+    failHeaderReads = false;
+    final rows = {'account/${_account.id}': jsonEncode(_account.toJson())};
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(CointrailStore.channel, (call) async {
+      final args = (call.arguments as Map?) ?? const {};
+      switch (call.method) {
+        case 'listValues':
+          if (failHeaderReads &&
+              (args['prefix'] as String).startsWith('inboxHeaders/')) {
+            throw PlatformException(
+              code: 'storage_error',
+              message: 'Private cached sender and subject',
+            );
+          }
+          return [
+            for (final row in rows.entries)
+              if (row.key.startsWith(args['prefix'] as String)) row.value,
+          ];
+        case 'writeValue':
+          rows[args['key'] as String] = args['value'] as String;
+          return null;
+        case 'deleteValue':
+          rows.remove(args['key']);
+          return null;
+        case 'readSecret':
+          return 'test-password';
+        case 'listTransactions':
+          return <String>[];
+        case 'inboxCacheDirectory':
+          requestedCacheDirectory = true;
+          if (pendingCacheDirectory case final pending?) {
+            return await pending.future;
+          }
+          return directory.path;
+        default:
+          fail('Unexpected storage operation: ${call.method}');
+      }
+    });
+    addTearDown(() async {
+      messenger.setMockMethodCallHandler(CointrailStore.channel, null);
+      await directory.delete(recursive: true);
+    });
+  });
+
+  testWidgets('loads the inbox and accepts search while cleanup is pending', (
+    tester,
+  ) async {
+    final server = _InboxServer();
+    final delayedCleanup = pendingCacheDirectory = Completer<String?>();
+    await tester.pumpWidget(MyApp(openImapSession: server.open));
+    await tester.pumpAndSettle();
+    expect(find.text('Messages'), findsOneWidget);
+    expect(find.text('1–20 of 45'), findsOneWidget);
+    expect(requestedCacheDirectory, isTrue);
+    expect(delayedCleanup.isCompleted, isFalse);
+
+    await tester.tap(find.text('Search emails'));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.widgetWithText(TextFormField, 'Sender address'),
+      'bank@example.test',
+    );
+    await tester.tap(find.text('Search'));
+    await tester.pumpAndSettle();
+    expect(find.text('Search results'), findsOneWidget);
+    expect(find.text('1–20 of 44'), findsOneWidget);
+
+    await tester.tap(find.text('Clear search'));
+    await tester.pumpAndSettle();
+    expect(find.text('Messages'), findsOneWidget);
+    expect(find.text('1–20 of 45'), findsOneWidget);
+    delayedCleanup.complete(null);
+    await tester.pumpAndSettle();
+  });
+
+  test(
+    'a cache error falls back to IMAP and omits private diagnostics',
+    () async {
+      final logs = <String>[];
+      final originalDebugPrint = debugPrint;
+      debugPrint = (message, {wrapWidth}) => logs.add(message ?? '');
+      addTearDown(() => debugPrint = originalDebugPrint);
+      failHeaderReads = true;
+      final server = _InboxServer();
+      final inbox = InboxLoader(
+        MailWorkspace(store, openSession: server.open),
+        InboxCache(store),
+      );
+
+      final page = await _load(inbox);
+      expect(page.headers, hasLength(20));
+      expect(server.headerFetches, hasLength(1));
+      expect(logs, contains(startsWith('Cointrail ERROR inbox.cache_failed')));
+      expect(logs.join('\n'), contains('read_headers'));
+      expect(
+        logs.join('\n'),
+        isNot(contains('Private cached sender and subject')),
+      );
+    },
+  );
+
+  test(
+    'revisits cached pages without IMAP and prunes deleted messages',
+    () async {
+      final server = _InboxServer();
+      final cache = _ObservedCache(store);
+      final inbox = InboxLoader(
+        MailWorkspace(store, openSession: server.open),
+        cache,
+      );
+
+      final first = await _load(inbox);
+      final second = await _load(inbox, page: 1, previous: first);
+      expect(first.headers.first.uid, 45);
+      expect(
+        second.headers.map((header) => header.uid),
+        List.generate(20, (i) => 25 - i),
+      );
+      expect(server.connections, 2);
+
+      final revisited = await _load(inbox, page: 1, previous: second);
+      expect(revisited.headers, hasLength(20));
+      expect(server.connections, 2);
+      expect(server.headerFetches, hasLength(2));
+
+      await cache.saveMessage(_account.id, 1, _message(second.headers.first));
+      server.uids.remove(25);
+      final refreshed = await _load(inbox, previous: revisited);
+      expect(refreshed.uids, isNot(contains(25)));
+      expect(server.connections, 3);
+      expect(server.headerFetches, hasLength(2));
+      await cache.pruning;
+      expect(await cache.message(_account.id, 1, 25), isNull);
+      expect(await cache.headers(_account.id, 1, [25]), isEmpty);
+    },
+  );
+
+  test(
+    'servers can return sender substrings and reject Unicode search',
+    () async {
+      final server = _InboxServer();
+      final inbox = InboxLoader(
+        MailWorkspace(store, openSession: server.open),
+        InboxCache(store),
+      );
+      final logs = <String>[];
+      final originalDebugPrint = debugPrint;
+      debugPrint = (message, {wrapWidth}) => logs.add(message ?? '');
+      addTearDown(() => debugPrint = originalDebugPrint);
+
+      const query = InboxSearch(sender: 'bank@example.test', subject: 'RÉSUMÉ');
+      final first = await _load(inbox, query: query);
+      expect(first.uids, hasLength(43));
+      expect(first.uids, isNot(contains(44)));
+      expect(first.uids, isNot(contains(43)));
+      expect(first.headers, hasLength(20));
+      final next = await _load(inbox, page: 1, previous: first, query: query);
+      expect(next.headers, hasLength(20));
+      expect(server.connections, 1);
+      expect(server.commands, contains('UID SEARCH FROM "bank@example.test"'));
+      expect(
+        logs,
+        contains(startsWith('Cointrail DEBUG inbox.search_completed')),
+      );
+      expect(logs.join('\n'), isNot(contains('bank@example.test')));
+      expect(logs.join('\n'), isNot(contains('RÉSUMÉ')));
+    },
+  );
+
+  test('reopening a message makes no IMAP request', () async {
+    final server = _InboxServer();
+    final inbox = InboxLoader(
+      MailWorkspace(store, openSession: server.open),
+      InboxCache(store),
+    );
+    final page = await _load(inbox);
+    final uid = page.headers.first.uid;
+    final first = await inbox.openMessage(_account, page.validity, uid);
+    final count = server.commands.length;
+    expect(first.message?.body, 'Receipt body');
+    expect(server.connections, 2);
+
+    final reopened = await inbox.openMessage(_account, page.validity, uid);
+    expect(reopened.message?.body, first.message?.body);
+    expect(reopened.message?.hash, first.message?.hash);
+    expect(reopened.message?.header.subject, first.message?.header.subject);
+    expect(server.connections, 2);
+    expect(server.commands, hasLength(count));
+  });
+
+  test(
+    'persists opened messages, expires both caches and isolates UID validity',
+    () async {
+      var now = DateTime.utc(2026, 1, 1);
+      InboxCache newCache() => InboxCache(store, now: () => now);
+      final original = newCache();
+      const header = MailHeader(
+        uid: 7,
+        sender: 'bank@example.test',
+        subject: 'Receipt',
+      );
+      await original.validate(_account.id, 10);
+      await original.saveHeaders(_account.id, 10, [header]);
+      await original.saveMessage(_account.id, 10, _message(header));
+
+      final restarted = newCache();
+      await restarted.validate(_account.id, 10);
+      expect(
+        (await restarted.headers(_account.id, 10, [7]))[7]?.subject,
+        'Receipt',
+      );
+      final reopened = await restarted.message(_account.id, 10, 7);
+      expect(reopened?.body, 'Cached receipt');
+      expect(reopened?.hash, 'original-message-hash');
+
+      now = now.add(const Duration(days: 7));
+      expect(await restarted.headers(_account.id, 10, [7]), isEmpty);
+      expect(await restarted.message(_account.id, 10, 7), isNull);
+      await restarted.maintain([_account.id]);
+
+      await restarted.saveHeaders(_account.id, 10, [header]);
+      await restarted.saveMessage(_account.id, 10, _message(header));
+      await restarted.validate(_account.id, 11);
+      expect(await restarted.headers(_account.id, 11, [7]), isEmpty);
+      expect(await restarted.message(_account.id, 11, 7), isNull);
+      await restarted.disconnect(_account.id);
+      await restarted.saveMessage(_account.id, 11, _message(header));
+      expect(await restarted.message(_account.id, 11, 7), isNull);
+    },
+  );
+}
+
+MailMessage _message(MailHeader header) => MailMessage(
+  header: header,
+  body: 'Cached receipt',
+  hash: 'original-message-hash',
+);
+
+class _ObservedCache extends InboxCache {
+  _ObservedCache(super.store);
+
+  Future<void>? pruning;
+
+  @override
+  Future<void> prune(String accountId, int validity, Set<int> liveUids) =>
+      pruning = super.prune(accountId, validity, liveUids);
+}
+
+Future<InboxPage> _load(
+  InboxLoader inbox, {
+  int page = 0,
+  InboxPage? previous,
+  InboxSearch query = const InboxSearch(),
+}) async => (await inbox.load(
+  _account,
+  query,
+  page: page,
+  uids: previous?.uids ?? [],
+  validity: previous?.validity,
+  refresh: page == 0,
+  isCurrent: () => true,
+))!;
+
+class _InboxServer {
+  final uids = List.generate(45, (index) => index + 1);
+  final commands = <String>[];
+  final headerFetches = <List<int>>[];
+  int connections = 0;
+
+  Future<ImapSession> open(
+    MailboxAccount account,
+    String password, {
+    ImapProgress? onProgress,
+  }) {
+    connections++;
+    final server = StreamController<Uint8List>();
+    void reply(String value) =>
+        server.add(Uint8List.fromList(utf8.encode(value)));
+
+    reply('* OK Test mailbox\r\n');
+    return ImapSession.openTransport(
+      server.stream,
+      username: account.username,
+      password: password,
+      onProgress: onProgress,
+      disconnect: () => unawaited(server.close()),
+      write: (bytes) {
+        final wire = utf8.decode(bytes).trimRight();
+        final split = wire.indexOf(' ');
+        final tag = wire.substring(0, split);
+        final command = wire.substring(split + 1);
+        if (!command.startsWith('LOGIN ')) commands.add(command);
+        if (command == 'EXAMINE INBOX') {
+          reply('* OK [UIDVALIDITY 1] Inbox generation\r\n');
+        } else if (command.startsWith('UID SEARCH CHARSET UTF-8')) {
+          reply('$tag NO [BADCHARSET (US-ASCII)] Unsupported charset\r\n');
+          return;
+        } else if (command.startsWith('UID SEARCH')) {
+          reply('* SEARCH ${uids.join(' ')}\r\n');
+        } else if (command.contains('HEADER.FIELDS')) {
+          final requested = command
+              .split(' ')[2]
+              .split(',')
+              .map(int.parse)
+              .toList();
+          headerFetches.add(requested);
+          for (final uid in requested.where(uids.contains)) {
+            final sender = uid == 44
+                ? 'not-bank@example.test'
+                : 'bank@example.test';
+            final subject = uid == 43
+                ? 'Other'
+                : '=?UTF-8?Q?R=C3=A9sum=C3=A9?=';
+            final header = 'From: $sender\r\nSubject: $subject\r\n\r\n';
+            reply(
+              '* $uid FETCH (UID $uid BODY[HEADER.FIELDS (FROM SUBJECT DATE)] '
+              '{${header.length}}\r\n$header)\r\n',
+            );
+          }
+        } else if (command.startsWith('UID FETCH')) {
+          final uid = int.parse(command.split(' ')[2]);
+          if (uids.contains(uid)) {
+            const mail =
+                'From: bank@example.test\r\nSubject: Receipt\r\n\r\nReceipt body';
+            if (command.contains('RFC822.SIZE')) {
+              reply('* $uid FETCH (UID $uid RFC822.SIZE ${mail.length})\r\n');
+            } else if (command.contains('BODY.PEEK[]')) {
+              reply(
+                '* $uid FETCH (UID $uid BODY[] {${mail.length}}\r\n$mail)\r\n',
+              );
+            }
+          }
+        }
+        reply('$tag OK done\r\n');
+      },
+    );
+  }
+}

@@ -16,17 +16,20 @@ class MailHeader {
 
   factory MailHeader.parse(int uid, List<int> bytes) {
     final headers = _headers(_rawText(bytes));
-    final from = headers['from'] ?? '';
+    final from = _decodeUtf8Header(headers['from'] ?? '');
     final angleAddress = RegExp(r'<([^<>]+)>').firstMatch(from)?.group(1);
     final address = RegExp(
-      r"[\w.!#$%&'*+/=?^_{}|~\x60-]+@[\w.-]+",
+      r"[\w\p{L}\p{M}\p{N}.!#$%&'*+/=?^_{}|~\x60-]+"
+      r"@[\w\p{L}\p{M}\p{N}.-]+",
       unicode: true,
     ).firstMatch(angleAddress ?? from);
     final sent = _parseDate(headers['date'] ?? '');
     return MailHeader(
       uid: uid,
       sender: address?.group(0)?.toLowerCase() ?? '',
-      subject: _decodeHeader(headers['subject'] ?? '(No subject)'),
+      subject: _decodeHeader(
+        _decodeUtf8Header(headers['subject'] ?? '(No subject)'),
+      ),
       date: sent?.date,
       sentOffsetMinutes: sent?.offsetMinutes,
     );
@@ -65,6 +68,14 @@ class MailMessage {
 
 String _rawText(List<int> bytes) =>
     latin1.decode(bytes).replaceAll('\r\n', '\n').replaceAll('\r', '\n');
+
+String _decodeUtf8Header(String value) {
+  try {
+    return utf8.decode(latin1.encode(value));
+  } on FormatException {
+    return value;
+  }
+}
 
 Map<String, String> _headers(String raw) {
   final end = raw.indexOf('\n\n');

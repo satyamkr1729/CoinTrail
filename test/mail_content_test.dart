@@ -5,6 +5,17 @@ import 'package:cointrail/mail_content.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test('preserves UTF-8 sender addresses and subjects for inbox search', () {
+    final header = MailHeader.parse(
+      1,
+      utf8.encode(
+        'From: Alerts <Àlerts@bücher.example>\r\nSubject: Résumé\r\n\r\n',
+      ),
+    );
+    expect(header.sender, 'àlerts@bücher.example');
+    expect(header.subject, 'Résumé');
+  });
+
   test('keeps the sent time in UTC and preserves its original offset', () {
     final dates = [
       ('Thu, 25 Dec 2025 01:15 +0530', DateTime.utc(2025, 12, 24, 19, 45), 330),

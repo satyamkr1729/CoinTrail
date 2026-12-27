@@ -13,6 +13,7 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugin.common.StandardMethodCodec
+import java.io.File
 import java.security.KeyStore
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
@@ -42,6 +43,7 @@ class MainActivity : FlutterActivity() {
 }
 
 private class LocalStorage(context: Context) : SQLiteOpenHelper(context, "cointrail.db", null, 1) {
+    private val inboxCacheDirectory = File(context.noBackupFilesDir, "inbox-cache")
     private val credentials = context.getSharedPreferences("cointrail_credentials", Context.MODE_PRIVATE)
     private val keystore = KeyStore.getInstance("AndroidKeyStore")
 
@@ -60,6 +62,7 @@ private class LocalStorage(context: Context) : SQLiteOpenHelper(context, "cointr
                 "listValues" -> listValues(required("prefix"))
                 "writeValue" -> writeValue(required("key"), required("value"))
                 "deleteValue" -> deleteValue(required("key"))
+                "inboxCacheDirectory" -> inboxCacheDirectory.path
                 "listTransactions" -> listTransactions()
                 "insertTransaction" -> insertTransaction(required("hash"), required("value"))
                 "deleteTransaction" -> {
