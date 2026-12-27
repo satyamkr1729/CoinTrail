@@ -18,12 +18,32 @@ typedef InboxPage = ({
 class InboxLoader {
   const InboxLoader(this.workspace, this.cache);
 
-  static const pageSize = 20;
+  static const pageSize = InboxCache.pageSize;
   static const _searchBatchSize = 100;
   static final _nonAscii = RegExp(r'[^\x00-\x7F]');
 
   final MailWorkspace workspace;
   final InboxCache cache;
+
+  Future<InboxPage?> loadCached(MailboxAccount account, {int page = 0}) async {
+    final result = await cache.indexedPage(
+      account.id,
+      page * pageSize,
+      pageSize,
+    );
+    if (result == null) return null;
+    AppLog.debug('inbox.cached_page_loaded', {
+      'page': page + 1,
+      'headers': result.headers.length,
+      'messages': result.uids.length,
+    });
+    return (
+      number: page,
+      validity: result.validity,
+      uids: result.uids,
+      headers: result.headers,
+    );
+  }
 
   Future<({MailMessage? message, bool mailboxChanged})> openMessage(
     MailboxAccount account,
@@ -90,13 +110,19 @@ class InboxLoader {
       final generation = session.uidValidity;
       await cache.validate(id, generation);
       if (!isCurrent()) return null;
-      if (page == 0 || refresh || generation != validity) {
+      final searched = page == 0 || refresh || generation != validity;
+      if (searched) {
         page = 0;
         final found = await _search(session, account, query, isCurrent);
         if (!isCurrent()) return null;
         uids = found.reversed.toList();
         if (query.isEmpty) {
-          unawaited(cache.prune(id, generation, found.toSet()));
+          final pruning = cache.prune(id, generation, found.toSet());
+          if (cache.shared) {
+            await pruning;
+          } else {
+            unawaited(pruning);
+          }
         }
       }
 
@@ -112,6 +138,9 @@ class InboxLoader {
             .where((uid) => !headers.containsKey(uid))
             .toSet();
         if (missing.isEmpty) {
+          if (cache.shared && searched && query.isEmpty) {
+            await cache.saveIndex(id, generation, uids);
+          }
           return (
             number: page,
             validity: generation,

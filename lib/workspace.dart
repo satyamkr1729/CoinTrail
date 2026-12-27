@@ -5,6 +5,7 @@ import 'package:material_ui/material_ui.dart' show ThemeMode;
 
 import 'app_log.dart';
 import 'imap.dart';
+import 'inbox_cache.dart';
 import 'mail_content.dart';
 import 'rules.dart';
 import 'transaction_timestamp.dart';
@@ -131,6 +132,24 @@ class CointrailStore {
       MailboxAccount.fromJson(value),
   ];
 
+  Future<bool> hasMailbox(String id) async =>
+      (await _values('account/$id')).any((row) => row['id'] == id);
+
+  Future<DateTime?> lastMailboxSync(String id) async {
+    final values = await _values('mailSync/$id');
+    final last =
+        values.where((row) => row['id'] == id).singleOrNull?['completedAt']
+            as int?;
+    return last == null
+        ? null
+        : DateTime.fromMillisecondsSinceEpoch(last, isUtc: true);
+  }
+
+  Future<void> markMailboxSynced(String id, DateTime at) => _write(
+    'mailSync/$id',
+    {'id': id, 'completedAt': at.millisecondsSinceEpoch},
+  );
+
   Future<List<MailRule>> rules() async => [
     for (final value in await _values('rule/')) MailRule.fromJson(value),
   ];
@@ -189,6 +208,7 @@ class CointrailStore {
   Future<void> removeAccount(MailboxAccount account) async {
     await _delete('account/${account.id}');
     await _delete('cursor/${account.id}');
+    await _delete('mailSync/${account.id}');
     await channel.invokeMethod<void>('deleteSecret', {'id': account.id});
   }
 
@@ -406,8 +426,12 @@ class MailWorkspace {
     }
   }
 
-  Future<void> syncAccount(MailboxAccount account, List<MailRule> rules) async {
-    if (rules.isEmpty) return;
+  Future<void> syncAccount(
+    MailboxAccount account,
+    List<MailRule> rules, {
+    InboxCache? cache,
+  }) async {
+    if (rules.isEmpty && cache == null) return;
     final elapsed = Stopwatch()..start();
     final bySender = _rulesBySender(rules);
     final session = await connect(account);
@@ -415,6 +439,18 @@ class MailWorkspace {
       final cursor = await store.cursor(account.id);
       final sameInbox = cursor?.uidValidity == session.uidValidity;
       final previousUid = sameInbox ? cursor!.lastUid : 0;
+      if (cache != null) {
+        await _syncCachedInbox(
+          account.id,
+          session,
+          cache,
+          bySender,
+          previousUid: previousUid,
+          checkpointReset: !sameInbox,
+          elapsed: elapsed,
+        );
+        return;
+      }
       final uids = await session.search(afterUid: previousUid);
       // A new UIDVALIDITY invalidates the earlier checkpoint. The persisted
       // message hashes make replaying surviving messages safe.
@@ -434,19 +470,157 @@ class MailWorkspace {
           InboxCursor(session.uidValidity, lastUid),
         ),
       );
-      final stats = {
-        'candidates': uids.length,
-        'saved': saved,
-        'checkpointReset': !sameInbox,
-        'elapsedMs': elapsed.elapsedMilliseconds,
-      };
-      if (uids.isEmpty && sameInbox) {
-        AppLog.debug('sync.completed', stats);
-      } else {
-        AppLog.info('sync.completed', stats);
-      }
+      _logSync(uids.length, saved, !sameInbox, elapsed);
     } finally {
       session.close();
+    }
+  }
+
+  Future<void> _syncCachedInbox(
+    String accountId,
+    ImapSession session,
+    InboxCache cache,
+    Map<String, List<MailRule>> bySender, {
+    required int previousUid,
+    required bool checkpointReset,
+    required Stopwatch elapsed,
+  }) async {
+    final validity = session.uidValidity;
+    final index = await cache.index(accountId, allowExpired: true);
+    final live = await session.search();
+    await cache.validate(accountId, validity);
+
+    final newest = live.reversed.take(InboxCache.pageSize).toSet();
+    final lastServerUid = live.lastOrNull ?? 0;
+    final lastIndexed = switch (index) {
+      (
+        validity: final cachedValidity,
+        uids: _,
+        syncedThrough: final syncedThrough?,
+      )
+          when cachedValidity == validity =>
+        syncedThrough,
+      _ when checkpointReset => lastServerUid,
+      _ => previousUid,
+    };
+    final pending = bySender.isEmpty
+        ? const <int>{}
+        : live.where((uid) => uid > previousUid).toSet();
+    final requested = [
+      for (final uid in live)
+        if (uid > lastIndexed || pending.contains(uid) || newest.contains(uid))
+          uid,
+    ];
+    final unavailable = <int>{};
+    final resolvedPageHeaders = <int>{};
+    var saved = 0;
+    (Object, StackTrace)? captureFailure;
+    if (bySender.isNotEmpty && checkpointReset) {
+      try {
+        await store.saveCursor(accountId, InboxCursor(validity, 0));
+      } catch (error, stack) {
+        captureFailure = (error, stack);
+      }
+    }
+
+    for (var offset = 0; offset < requested.length; offset += _scanBatchSize) {
+      final batch = requested.skip(offset).take(_scanBatchSize).toList();
+      final headers = await _cacheHeaders(cache, accountId, session, batch);
+      unavailable.addAll(batch.where((uid) => !headers.containsKey(uid)));
+      resolvedPageHeaders.addAll(headers.keys.where(newest.contains));
+      final capture = batch.where(pending.contains).toList();
+      if (capture.isEmpty || captureFailure != null) continue;
+      try {
+        await _scanBatch(
+          session,
+          capture,
+          headers,
+          bySender,
+          onOutcome: (outcome) {
+            if (outcome == _CaptureOutcome.saved) saved++;
+          },
+        );
+        await store.saveCursor(accountId, InboxCursor(validity, capture.last));
+      } catch (error, stack) {
+        // Cache later mail even if import has to retry from this batch.
+        captureFailure = (error, stack);
+      }
+    }
+
+    final ordered = live.reversed
+        .where((uid) => !unavailable.contains(uid))
+        .toList();
+    while (true) {
+      final missing = ordered
+          .take(InboxCache.pageSize)
+          .where((uid) => !resolvedPageHeaders.contains(uid))
+          .toList();
+      if (missing.isEmpty) break;
+      // A message can disappear between SEARCH and FETCH. Backfill its slot.
+      final headers = await _cacheHeaders(cache, accountId, session, missing);
+      resolvedPageHeaders.addAll(headers.keys);
+      final gone = missing.where((uid) => !headers.containsKey(uid)).toSet();
+      ordered.removeWhere(gone.contains);
+    }
+    await cache.prune(accountId, validity, ordered.toSet());
+    await cache.saveIndex(
+      accountId,
+      validity,
+      ordered,
+      syncedThrough: lastServerUid,
+    );
+    AppLog.debug('sync.inbox_indexed', {
+      'messages': ordered.length,
+      'transactionCandidates': pending.length,
+      'transactionsSaved': saved,
+    });
+    if (captureFailure case (final error, final stack)) {
+      Error.throwWithStackTrace(error, stack);
+    }
+    _logSync(
+      pending.length,
+      saved,
+      checkpointReset && bySender.isNotEmpty,
+      elapsed,
+    );
+  }
+
+  Future<Map<int, MailHeader>> _cacheHeaders(
+    InboxCache cache,
+    String accountId,
+    ImapSession session,
+    List<int> uids,
+  ) async {
+    final validity = session.uidValidity;
+    final cached = await cache.headers(accountId, validity, uids);
+    final missing = uids.where((uid) => !cached.containsKey(uid)).toList();
+    if (missing.isEmpty) return cached;
+    final fetched = await session.headers(missing);
+    await cache.saveHeaders(accountId, validity, fetched);
+    AppLog.debug('sync.headers_fetched', {
+      'requested': missing.length,
+      'received': fetched.length,
+      'reused': cached.length,
+    });
+    return {...cached, for (final header in fetched) header.uid: header};
+  }
+
+  void _logSync(
+    int candidates,
+    int saved,
+    bool checkpointReset,
+    Stopwatch elapsed,
+  ) {
+    final stats = {
+      'candidates': candidates,
+      'saved': saved,
+      'checkpointReset': checkpointReset,
+      'elapsedMs': elapsed.elapsedMilliseconds,
+    };
+    if (candidates == 0 && !checkpointReset) {
+      AppLog.debug('sync.completed', stats);
+    } else {
+      AppLog.info('sync.completed', stats);
     }
   }
 
@@ -464,6 +638,8 @@ class MailWorkspace {
     return bySender;
   }
 
+  static const _scanBatchSize = 20;
+
   Future<void> _scan(
     ImapSession session,
     List<int> uids,
@@ -472,42 +648,62 @@ class MailWorkspace {
     void Function(_CaptureOutcome)? onOutcome,
     Future<void> Function(int)? onBatch,
   }) async {
-    for (var index = 0; index < uids.length; index += 20) {
-      final batch = uids.skip(index).take(20).toList();
+    for (var index = 0; index < uids.length; index += _scanBatchSize) {
+      final batch = uids.skip(index).take(_scanBatchSize).toList();
       final headers = <int, MailHeader>{
         for (final header in await session.headers(batch)) header.uid: header,
       };
-      for (final (indexInBatch, uid) in batch.indexed) {
-        final header = headers[uid];
-        final email = logMessages
-            ? <String, Object>{
-                'emailPosition': index + indexInBatch + 1,
-                if (header != null) ...{
-                  'sender': header.sender,
-                  'subject': header.subject,
-                  'sentDate': ?header.date?.toUtc().toIso8601String(),
-                },
-              }
-            : null;
-        final candidates = bySender[header?.sender];
-        if (candidates == null) {
-          _logCaptureOutcome(
-            email,
-            'skipped',
-            reason: header == null ? 'missing_header' : 'no_sender_rule',
-          );
-          onOutcome?.call(_CaptureOutcome.skipped);
-        } else {
-          final outcome = await _captureMessage(
-            session,
-            uid,
-            candidates,
-            email: email,
-          );
-          onOutcome?.call(outcome);
-        }
-      }
+      await _scanBatch(
+        session,
+        batch,
+        headers,
+        bySender,
+        logMessages: logMessages,
+        offset: index,
+        onOutcome: onOutcome,
+      );
       if (onBatch != null) await onBatch(batch.last);
+    }
+  }
+
+  Future<void> _scanBatch(
+    ImapSession session,
+    List<int> batch,
+    Map<int, MailHeader> headers,
+    Map<String, List<MailRule>> bySender, {
+    bool logMessages = false,
+    int offset = 0,
+    void Function(_CaptureOutcome)? onOutcome,
+  }) async {
+    for (final (index, uid) in batch.indexed) {
+      final header = headers[uid];
+      final email = logMessages
+          ? <String, Object>{
+              'emailPosition': offset + index + 1,
+              if (header != null) ...{
+                'sender': header.sender,
+                'subject': header.subject,
+                'sentDate': ?header.date?.toUtc().toIso8601String(),
+              },
+            }
+          : null;
+      final candidates = bySender[header?.sender];
+      if (candidates == null) {
+        _logCaptureOutcome(
+          email,
+          'skipped',
+          reason: header == null ? 'missing_header' : 'no_sender_rule',
+        );
+        onOutcome?.call(_CaptureOutcome.skipped);
+      } else {
+        final outcome = await _captureMessage(
+          session,
+          uid,
+          candidates,
+          email: email,
+        );
+        onOutcome?.call(outcome);
+      }
     }
   }
 

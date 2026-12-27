@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:crypto/crypto.dart';
 import 'package:material_ui/material_ui.dart';
@@ -10,23 +11,32 @@ import 'inbox.dart';
 import 'inbox_cache.dart';
 import 'inbox_search.dart';
 import 'mail_content.dart';
+import 'mail_sync.dart';
 import 'rule_editor.dart';
 import 'rules.dart';
 import 'transaction_details_page.dart';
 import 'transactions_view.dart';
 import 'workspace.dart';
 
-void main() => runApp(const MyApp());
+void main() => runApp(MyApp(androidSync: Platform.isAndroid));
+
+@pragma('vm:entry-point')
+Future<void> cointrailBackgroundSync() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  await const AndroidMailSync().runWorker();
+}
 
 class MyApp extends StatefulWidget {
   const MyApp({
     super.key,
     this.store = const CointrailStore(),
     this.openImapSession,
+    this.androidSync = false,
   });
 
   final CointrailStore store;
   final ImapConnector? openImapSession;
+  final bool androidSync;
 
   @override
   State<MyApp> createState() => _MyAppState();
@@ -113,6 +123,7 @@ class _MyAppState extends State<MyApp> {
     home: _Home(
       store: widget.store,
       openImapSession: widget.openImapSession,
+      androidSync: widget.androidSync,
       themeMode: _themeMode,
       onThemeModeChanged: _loadingTheme || _savingTheme ? null : _setThemeMode,
     ),
@@ -123,12 +134,14 @@ class _Home extends StatefulWidget {
   const _Home({
     required this.store,
     this.openImapSession,
+    required this.androidSync,
     required this.themeMode,
     required this.onThemeModeChanged,
   });
 
   final CointrailStore store;
   final ImapConnector? openImapSession;
+  final bool androidSync;
   final ThemeMode themeMode;
   final Future<void> Function(ThemeMode mode)? onThemeModeChanged;
 
@@ -141,8 +154,12 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     widget.store,
     openSession: widget.openImapSession,
   );
-  late final InboxCache _inboxCache = InboxCache(widget.store);
+  late final InboxCache _inboxCache = InboxCache(
+    widget.store,
+    shared: widget.androidSync,
+  );
   late final InboxLoader _inbox = InboxLoader(_workspace, _inboxCache);
+  static const _androidSync = AndroidMailSync();
   List<MailboxAccount> _accounts = [];
   List<MailRule> _rules = [];
   MailRule? _ruleAwaitingSample;
@@ -164,6 +181,9 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   String? _storageError;
   CaptureProgress? _captureProgress;
   bool _syncPending = false;
+  bool _rulesSyncPending = false;
+  bool _inboxUpdatePending = false;
+  bool _transactionUpdatePending = false;
   Future<void>? _sync;
   Timer? _timer;
 
@@ -175,10 +195,14 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    if (widget.androidSync) {
+      _androidSync.listen(_onWorkerCompleted);
+    } else {
+      _timer = Timer.periodic(const Duration(minutes: 5), (_) {
+        if (_active) unawaited(_syncAccounts());
+      });
+    }
     unawaited(_start());
-    _timer = Timer.periodic(const Duration(minutes: 5), (_) {
-      if (_active) unawaited(_syncAccounts());
-    });
   }
 
   @override
@@ -187,7 +211,10 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     if (_active) {
       _scheduleCacheCleanup();
       unawaited(_syncAccounts());
-      if (_tab == 0 &&
+      if (widget.androidSync) {
+        _inboxUpdatePending = true;
+        unawaited(_updateInboxFromCache(cacheOnly: true));
+      } else if (_tab == 0 &&
           _page == 0 &&
           !_loading &&
           !_opening &&
@@ -201,6 +228,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   @override
   void dispose() {
     _timer?.cancel();
+    if (widget.androidSync) _androidSync.listen(null);
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -238,8 +266,25 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
       setState(() => _storageError = message);
       _notice(message, error: true);
     }
-    await _loadPage(0, reload: true);
-    if (mounted) unawaited(_syncAccounts());
+    if (widget.androidSync && _storageError == null) {
+      unawaited(_scheduleAndroidSync());
+    }
+    await _loadPage(0, reload: true, cacheOnly: widget.androidSync);
+    if (!mounted) return;
+    final sync = _syncAccounts();
+    if (widget.androidSync && _account != null && _uidValidity == null) {
+      await _loadPage(0, reload: true, cacheFirst: true, after: sync);
+    } else {
+      unawaited(sync);
+    }
+  }
+
+  Future<void> _scheduleAndroidSync() async {
+    try {
+      await _androidSync.schedule(enabled: _accounts.isNotEmpty);
+    } catch (error, stack) {
+      AppLog.error('sync.schedule_failed', error, stack);
+    }
   }
 
   void _scheduleCacheCleanup() {
@@ -252,44 +297,81 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     WidgetsBinding.instance.ensureVisualUpdate();
   }
 
-  Future<void> _loadPage(int page, {bool reload = false}) async {
+  Future<T> _withMailbox<T>(String id, Future<T> Function() action) =>
+      widget.androidSync ? _androidSync.withMailbox(id, action) : action();
+
+  Future<void> _loadPage(
+    int page, {
+    bool reload = false,
+    bool cacheFirst = false,
+    bool cacheOnly = false,
+    bool quiet = false,
+    Future<void>? after,
+  }) async {
     final request = ++_request;
     final account = _account;
+    final search = _search;
     bool isCurrent() => mounted && request == _request;
-    setState(() {
-      _loading = account != null;
-      _inboxLoadFailed = false;
-    });
+    if (!quiet) {
+      setState(() {
+        _loading = account != null;
+        _inboxLoadFailed = false;
+      });
+    }
     if (account == null) return;
     try {
-      final result = await _inbox.load(
-        account,
-        _search,
-        page: page,
-        uids: _uids,
-        validity: _uidValidity,
-        refresh: reload,
-        isCurrent: isCurrent,
-      );
+      if (after != null) {
+        await after;
+        if (!isCurrent()) return;
+        _inboxUpdatePending = false;
+      }
+      final useCache = search.isEmpty && (cacheFirst || cacheOnly);
+      InboxPage? result;
+      if (useCache) result = await _inbox.loadCached(account, page: page);
+      if (result == null && !cacheOnly && isCurrent()) {
+        result = await _withMailbox(account.id, () async {
+          if (!isCurrent()) return null;
+          if (useCache) {
+            final cached = await _inbox.loadCached(account, page: page);
+            if (cached != null || !isCurrent()) return cached;
+          }
+          return _inbox.load(
+            account,
+            search,
+            page: page,
+            uids: _uids,
+            validity: _uidValidity,
+            refresh: reload,
+            isCurrent: isCurrent,
+          );
+        });
+      }
       if (result == null || !isCurrent()) return;
       AppLog.debug('inbox.page_loaded', {
         'page': result.number + 1,
         'headers': result.headers.length,
         'matches': result.uids.length,
       });
+      final loaded = result;
       setState(() {
-        _headers = result.headers;
-        _uids = result.uids;
-        _uidValidity = result.validity;
-        _page = result.number;
+        _headers = loaded.headers;
+        _uids = loaded.uids;
+        _uidValidity = loaded.validity;
+        _page = loaded.number;
+        _inboxLoadFailed = false;
       });
     } catch (error, stack) {
       AppLog.error('inbox.load_failed', error, stack, {'page': page + 1});
-      if (!mounted || request != _request) return;
+      if (!isCurrent() || quiet) return;
       setState(() => _inboxLoadFailed = true);
       _notice(_errorMessage(error), error: true);
     } finally {
-      if (mounted && request == _request) setState(() => _loading = false);
+      if (isCurrent()) {
+        if (!quiet) setState(() => _loading = false);
+        if (widget.androidSync && !cacheOnly) {
+          unawaited(_updateInboxFromCache());
+        }
+      }
     }
   }
 
@@ -302,7 +384,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
       _uidValidity = null;
       _page = 0;
     });
-    await _loadPage(0, reload: true);
+    await _loadPage(0, reload: true, cacheFirst: widget.androidSync);
   }
 
   Future<void> _editInboxSearch() async {
@@ -323,23 +405,120 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   }
 
   Future<void> _refresh() async {
+    if (widget.androidSync) {
+      await _loadPage(
+        0,
+        reload: true,
+        cacheFirst: true,
+        after: _syncAccounts(force: true),
+      );
+      return;
+    }
     await Future.wait([_loadPage(0, reload: true), _syncAccounts()]);
   }
 
-  Future<void> _syncAccounts() {
+  Future<void> _syncAccounts({bool force = false, bool rulesChanged = false}) {
     if (_captureProgress != null || _writingTransactions) {
       _syncPending = true;
+      _rulesSyncPending |= rulesChanged;
       return Future.value();
     }
     _syncPending = false;
+    rulesChanged |= _rulesSyncPending;
+    _rulesSyncPending = false;
     final running = _sync;
-    if (running != null) return running;
-    if (_accounts.isEmpty || _rules.isEmpty) return Future.value();
+    if (running != null) {
+      if (!rulesChanged) return running;
+      return running.then((_) {
+        if (mounted) return _syncAccounts(rulesChanged: true);
+      });
+    }
+    if (_accounts.isEmpty) return Future.value();
+    if (widget.androidSync) {
+      return _sync = _runAndroidSync(
+        force: force || rulesChanged,
+        rulesChanged: rulesChanged,
+      );
+    }
+    if (_rules.isEmpty) return Future.value();
     final accounts = List.of(_accounts);
     final rules = List.of(_rules);
     final future = _runSync(accounts, rules);
     _sync = future;
     return future;
+  }
+
+  Future<void> _runAndroidSync({
+    required bool force,
+    required bool rulesChanged,
+  }) async {
+    try {
+      final failures = await _androidSync.request(
+        force: force,
+        rulesChanged: rulesChanged,
+      );
+      if (mounted && failures.isNotEmpty) {
+        _notice(failures.first, error: true);
+      }
+    } catch (error, stack) {
+      AppLog.error('sync.request_failed', error, stack);
+      if (mounted) _notice('Mail sync could not start.', error: true);
+    } finally {
+      _sync = null;
+      await _onWorkerCompleted();
+    }
+  }
+
+  Future<void> _onWorkerCompleted() async {
+    if (!mounted || _sync != null) return;
+    _transactionUpdatePending = true;
+    _inboxUpdatePending = true;
+    await (_updateTransactionsFromStorage(), _updateInboxFromCache()).wait;
+  }
+
+  Future<void> _updateTransactionsFromStorage() async {
+    if (!mounted ||
+        !_active ||
+        !_transactionUpdatePending ||
+        _writingTransactions ||
+        _captureProgress != null) {
+      return;
+    }
+    _transactionUpdatePending = false;
+    try {
+      final transactions = await widget.store.transactions();
+      if (!mounted) return;
+      if (_writingTransactions || _captureProgress != null) {
+        _transactionUpdatePending = true;
+      } else {
+        setState(() => _transactions = transactions);
+      }
+    } catch (error, stack) {
+      AppLog.error('sync.transactions_reload_failed', error, stack);
+    }
+  }
+
+  Future<void> _updateInboxFromCache({bool cacheOnly = false}) async {
+    if (!mounted ||
+        !_active ||
+        !_inboxUpdatePending ||
+        _tab != 0 ||
+        _page != 0 ||
+        _account == null ||
+        _loading ||
+        _opening ||
+        _captureProgress != null) {
+      return;
+    }
+    if (cacheOnly && !_search.isEmpty) return;
+    _inboxUpdatePending = false;
+    await _loadPage(
+      0,
+      reload: true,
+      cacheFirst: true,
+      cacheOnly: cacheOnly,
+      quiet: _uidValidity != null,
+    );
   }
 
   Future<void> _runSync(
@@ -378,10 +557,9 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     final rule = _ruleAwaitingSample;
     setState(() => _opening = true);
     try {
-      final (message: opened, :mailboxChanged) = await _inbox.openMessage(
-        account,
-        expectedValidity,
-        header.uid,
+      final (message: opened, :mailboxChanged) = await _withMailbox(
+        account.id,
+        () => _inbox.openMessage(account, expectedValidity, header.uid),
       );
       if (!mounted) return;
       if (opened == null) {
@@ -429,7 +607,10 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
       AppLog.error('inbox.message_open_failed', error, stack);
       if (mounted) _notice(_errorMessage(error), error: true);
     } finally {
-      if (mounted) setState(() => _opening = false);
+      if (mounted) {
+        setState(() => _opening = false);
+        if (widget.androidSync) unawaited(_updateInboxFromCache());
+      }
     }
   }
 
@@ -443,6 +624,10 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     });
     if (mounted) {
       setState(() => _rules = rules);
+      if (widget.androidSync) {
+        unawaited(_syncAccounts(rulesChanged: true));
+        return;
+      }
       final running = _sync;
       if (running == null) {
         unawaited(_syncAccounts());
@@ -616,6 +801,10 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
       if (mounted) {
         setState(() => _writingTransactions = false);
         if (_active && _syncPending) unawaited(_syncAccounts());
+        if (widget.androidSync) {
+          unawaited(_updateTransactionsFromStorage());
+          unawaited(_updateInboxFromCache());
+        }
       }
     }
   }
@@ -654,15 +843,18 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     try {
       await _sync;
       if (!mounted) return;
-      await _workspace.captureAccount(
-        account,
-        rules,
-        start: range.start,
-        end: range.end,
-        onProgress: (update) {
-          progress = update;
-          if (mounted) setState(() => _captureProgress = update);
-        },
+      await _withMailbox(
+        account.id,
+        () => _workspace.captureAccount(
+          account,
+          rules,
+          start: range.start,
+          end: range.end,
+          onProgress: (update) {
+            progress = update;
+            if (mounted) setState(() => _captureProgress = update);
+          },
+        ),
       );
       AppLog.info('capture.completed', captureStats());
     } catch (error, stack) {
@@ -687,6 +879,10 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
       error: failure != null,
     );
     if (_active && _syncPending) unawaited(_syncAccounts());
+    if (widget.androidSync) {
+      unawaited(_updateTransactionsFromStorage());
+      unawaited(_updateInboxFromCache());
+    }
   }
 
   Future<void> _addMailbox() async {
@@ -702,6 +898,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     AppLog.info('mailbox.connected');
     setState(() => _accounts = [..._accounts, account]);
     _notice('Mailbox connected.');
+    if (widget.androidSync) unawaited(_scheduleAndroidSync());
     await _switchMailbox(account);
   }
 
@@ -733,9 +930,12 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
         _request++;
         _accounts = _accounts.where((item) => item.id != account.id).toList();
       });
-      await _sync;
-      await widget.store.removeAccount(account);
-      await _inboxCache.disconnect(account.id);
+      if (!widget.androidSync) await _sync;
+      await _withMailbox(account.id, () async {
+        await widget.store.removeAccount(account);
+        await _inboxCache.disconnect(account.id);
+      });
+      if (widget.androidSync) unawaited(_scheduleAndroidSync());
       AppLog.info('mailbox.disconnected');
       if (mounted) await _switchMailbox(_accounts.firstOrNull);
     } catch (error, stack) {
@@ -745,7 +945,10 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
         await _start();
       }
     } finally {
-      if (mounted) setState(() => _opening = false);
+      if (mounted) {
+        setState(() => _opening = false);
+        if (widget.androidSync) unawaited(_updateInboxFromCache());
+      }
     }
   }
 
@@ -855,10 +1058,17 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
         selectedIndex: _tab,
         onDestinationSelected: _opening || _writingTransactions
             ? null
-            : (index) => setState(() {
-                _tab = index;
-                if (index != 0) _ruleAwaitingSample = null;
-              }),
+            : (index) {
+                final returningToInbox = _tab != 0 && index == 0;
+                setState(() {
+                  _tab = index;
+                  if (index != 0) _ruleAwaitingSample = null;
+                });
+                if (widget.androidSync && returningToInbox) {
+                  _inboxUpdatePending = true;
+                  unawaited(_updateInboxFromCache());
+                }
+              },
         destinations: const [
           NavigationDestination(
             icon: Icon(Icons.inbox_outlined),

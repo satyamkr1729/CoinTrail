@@ -11,9 +11,10 @@ import 'workspace.dart';
 /// A disposable cache for the inbox UI. Only the server establishes which
 /// UIDVALIDITY is current and which UIDs are still in the mailbox.
 class InboxCache {
-  InboxCache(this._store, {DateTime Function()? now})
+  InboxCache(this._store, {DateTime Function()? now, this.shared = false})
     : _now = now ?? DateTime.now;
 
+  static const pageSize = 20;
   static const _ttl = Duration(days: 7);
   static const _maxHeaders = 1000;
   static const _maxHeaderBytes = 512 * 1024;
@@ -24,6 +25,9 @@ class InboxCache {
 
   final CointrailStore _store;
   final DateTime Function() _now;
+  // Engines share the persisted cache. Callers serialize each mailbox's live
+  // operations, and readers always load the latest committed row.
+  final bool shared;
   final _headerPacks = <String, Future<_HeaderPack?>>{};
   final _validities = <String, int>{};
   final _disconnected = <String>{};
@@ -37,16 +41,16 @@ class InboxCache {
 
   bool _accepts(String accountId, int validity) =>
       !_disconnected.contains(accountId) &&
-      (_validities[accountId] ?? validity) == validity;
+      (shared || (_validities[accountId] ?? validity) == validity);
 
   bool _expired(DateTime fetchedAt) => !_now().isBefore(fetchedAt.add(_ttl));
 
   Future<void> validate(String accountId, int validity) {
     if (_disconnected.contains(accountId)) return Future.value();
     final previous = _validities[accountId];
-    if (previous == validity) return Future.value();
+    if (!shared && previous == validity) return Future.value();
     _validities[accountId] = validity;
-    var changed = previous != null;
+    var changed = previous != null && previous != validity;
     var hasHeaders = false;
     var headersRemoved = 0;
     final validated = _writeHeaders('validate', () async {
@@ -61,23 +65,92 @@ class InboxCache {
         );
       }
     });
-    unawaited(
-      validated.then((_) async {
-        if ((!changed && hasHeaders) || !_accepts(accountId, validity)) return;
-        var bodiesRemoved = 0;
-        await _writeBodies('invalidate_bodies', () async {
-          if (!_accepts(accountId, validity)) return;
-          bodiesRemoved = await _removeBodies(
-            accountId,
-            (storedValidity, _) => storedValidity != validity,
-          );
-        });
-        if (changed || bodiesRemoved > 0) {
-          _logRemoved('uidvalidity_changed', headersRemoved, bodiesRemoved);
-        }
-      }),
-    );
+    final invalidated = validated.then((_) async {
+      if ((!changed && hasHeaders) || !_accepts(accountId, validity)) return;
+      var bodiesRemoved = 0;
+      await _writeBodies('invalidate_bodies', () async {
+        if (!_accepts(accountId, validity)) return;
+        bodiesRemoved = await _removeBodies(
+          accountId,
+          (storedValidity, _) => storedValidity != validity,
+        );
+      });
+      if (changed || bodiesRemoved > 0) {
+        _logRemoved('uidvalidity_changed', headersRemoved, bodiesRemoved);
+      }
+    });
+    if (shared) return invalidated;
+    unawaited(invalidated);
     return validated;
+  }
+
+  /// The last complete unfiltered mailbox listing, in newest-first order.
+  Future<({int validity, List<int> uids, int? syncedThrough})?> index(
+    String accountId, {
+    bool allowExpired = false,
+  }) async {
+    final pack = await _loadHeaders(accountId);
+    final index = pack?.index;
+    if (_disconnected.contains(accountId) ||
+        index == null ||
+        (!allowExpired && _expired(index.fetchedAt))) {
+      return null;
+    }
+    return (
+      validity: pack!.validity,
+      uids: index.uids,
+      syncedThrough: index.syncedThrough,
+    );
+  }
+
+  /// A page assembled from one durable snapshot, so its counts and rows agree.
+  Future<({int validity, List<int> uids, List<MailHeader> headers})?>
+  indexedPage(String accountId, int offset, int limit) async {
+    final pack = await _loadHeaders(accountId);
+    final index = pack?.index;
+    if (_disconnected.contains(accountId) ||
+        index == null ||
+        _expired(index.fetchedAt) ||
+        (offset != 0 && offset >= index.uids.length)) {
+      return null;
+    }
+    final headers = <MailHeader>[];
+    for (final uid in index.uids.skip(offset).take(limit)) {
+      final entry = pack!.entries[uid];
+      if (entry == null || _expired(entry.fetchedAt)) return null;
+      headers.add(entry.header);
+    }
+    return (validity: pack!.validity, uids: index.uids, headers: headers);
+  }
+
+  Future<void> saveIndex(
+    String accountId,
+    int validity,
+    List<int> uids, {
+    int? syncedThrough,
+  }) {
+    final fetchedAt = _now();
+    final ordered = List<int>.unmodifiable(uids);
+    return _writeHeaders('save_index', () async {
+      if (!_accepts(accountId, validity)) return;
+      final stored = await _loadHeaders(accountId);
+      final previous = stored?.validity == validity ? stored : null;
+      final previousWatermark = previous?.index?.syncedThrough;
+      // A foreground listing only fetched its visible page. Its highest UID
+      // does not establish how far the worker processed new headers.
+      final watermark = switch ((previousWatermark, syncedThrough)) {
+        (final int previous, final int current) when previous > current =>
+          previous,
+        (_, final int current) => current,
+        (final previous, null) => previous,
+      };
+      await _replaceHeaders(
+        accountId,
+        validity,
+        previous?.entries.values ?? [],
+        index: _InboxIndex(ordered, fetchedAt, watermark),
+      );
+    });
   }
 
   Future<Map<int, MailHeader>> headers(
@@ -111,19 +184,29 @@ class InboxCache {
     final fetchedAt = _now();
     await _writeHeaders('save_headers', () async {
       if (!_accepts(accountId, validity)) return;
-      final existing = await _loadHeaders(accountId);
+      final stored = await _loadHeaders(accountId);
+      final existing = stored?.validity == validity ? stored : null;
       final entries = {
-        if (existing?.validity == validity) ...existing!.entries,
+        ...?existing?.entries,
         for (final header in headers)
           header.uid: _HeaderEntry(header, fetchedAt),
       };
-      await _replaceHeaders(accountId, validity, entries.values);
+      await _replaceHeaders(
+        accountId,
+        validity,
+        entries.values,
+        index: existing?.index,
+      );
     });
   }
 
   Future<MailMessage?> message(String accountId, int validity, int uid) =>
       _guard<MailMessage?>('read_body', null, () async {
         if (!_accepts(accountId, validity)) return null;
+        if (shared) {
+          final pack = await _loadHeaders(accountId);
+          if (pack != null && pack.validity != validity) return null;
+        }
         final file = await _bodyFile(accountId, validity, uid);
         if (file == null) return null;
         final stat = await file.stat();
@@ -193,8 +276,21 @@ class InboxCache {
             .where((entry) => !matches(entry.header.uid))
             .toList();
         headersRemoved = existing.entries.length - remaining.length;
-        if (headersRemoved > 0) {
-          await _replaceHeaders(accountId, validity, remaining);
+        final index = existing.index;
+        final retainedUids = index?.uids.where((uid) => !matches(uid)).toList();
+        if (headersRemoved > 0 || retainedUids?.length != index?.uids.length) {
+          await _replaceHeaders(
+            accountId,
+            validity,
+            remaining,
+            index: index == null
+                ? null
+                : _InboxIndex(
+                    retainedUids!,
+                    index.fetchedAt,
+                    index.syncedThrough,
+                  ),
+          );
         }
       }),
       _writeBodies('remove_bodies', () async {
@@ -244,6 +340,12 @@ class InboxCache {
 
   Future<void> _maintain(List<String> accountIds) async {
     var headersRemoved = 0;
+    // Shared rows are trimmed by writes inside the mailbox lock. Expired
+    // entries remain unreadable if maintenance runs before the next write.
+    if (shared) {
+      await _sweepMessageCache();
+      return;
+    }
     for (final accountId in accountIds) {
       await _writeHeaders('cleanup_headers', () async {
         if (_disconnected.contains(accountId)) return;
@@ -252,32 +354,44 @@ class InboxCache {
         final fresh = existing.entries.values
             .where((entry) => !_expired(entry.fetchedAt))
             .toList();
-        if (fresh.length == existing.entries.length) return;
+        final index = existing.index;
+        if (fresh.length == existing.entries.length &&
+            (index == null || !_expired(index.fetchedAt))) {
+          return;
+        }
         headersRemoved += existing.entries.length - fresh.length;
-        await _replaceHeaders(accountId, existing.validity, fresh);
+        await _replaceHeaders(
+          accountId,
+          existing.validity,
+          fresh,
+          index: index != null && !_expired(index.fetchedAt) ? index : null,
+        );
       });
     }
     if (headersRemoved > 0) _logRemoved('expired', headersRemoved, 0);
     await _sweepMessageCache();
   }
 
-  Future<_HeaderPack?> _loadHeaders(String accountId) =>
-      _headerPacks.putIfAbsent(accountId, () async {
-        try {
-          final raw = await _store.inboxHeaders(accountId);
-          if (raw == null) return null;
-          return raw.length < _backgroundHeaderChars
-              ? _HeaderPack.decode(raw)
-              : await _decodeHeaderPack(raw);
-        } catch (error, stack) {
-          _headerPacks.remove(accountId);
-          _reportFailure('read_headers', error, stack);
-          return null;
-        }
-      });
+  Future<_HeaderPack?> _loadHeaders(String accountId) => shared
+      ? _readHeaders(accountId)
+      : _headerPacks.putIfAbsent(accountId, () => _readHeaders(accountId));
+
+  Future<_HeaderPack?> _readHeaders(String accountId) async {
+    try {
+      final raw = await _store.inboxHeaders(accountId);
+      if (raw == null) return null;
+      return raw.length < _backgroundHeaderChars
+          ? _HeaderPack.decode(raw)
+          : await _decodeHeaderPack(raw);
+    } catch (error, stack) {
+      _headerPacks.remove(accountId);
+      _reportFailure('read_headers', error, stack);
+      return null;
+    }
+  }
 
   Future<int> _discardHeaders(String accountId, int count) async {
-    _headerPacks[accountId] = Future.value(null);
+    if (!shared) _headerPacks[accountId] = Future.value(null);
     return _guard('invalidate_headers', 0, () async {
       await _store.deleteInboxHeaders(accountId);
       return count;
@@ -287,14 +401,15 @@ class InboxCache {
   Future<void> _replaceHeaders(
     String accountId,
     int validity,
-    Iterable<_HeaderEntry> entries,
-  ) async {
+    Iterable<_HeaderEntry> entries, {
+    _InboxIndex? index,
+  }) async {
     final cutoff = _now().subtract(_ttl);
     final fresh = entries
         .where((entry) => entry.fetchedAt.isAfter(cutoff))
         .toList();
-    if (fresh.isEmpty) {
-      _headerPacks[accountId] = Future.value(null);
+    if (fresh.isEmpty && index == null) {
+      if (!shared) _headerPacks[accountId] = Future.value(null);
       await _store.deleteInboxHeaders(accountId);
       return;
     }
@@ -303,10 +418,13 @@ class InboxCache {
       estimatedChars +=
           100 + entry.header.sender.length + entry.header.subject.length;
     }
-    final (pack, encoded) = estimatedChars >= _backgroundHeaderChars
-        ? await _encodeHeaderPack(validity, fresh)
-        : _prepareHeaderPack(validity, fresh);
-    _headerPacks[accountId] = Future.value(pack);
+    final (
+      pack,
+      encoded,
+    ) = estimatedChars + (index?.uids.length ?? 0) * 6 >= _backgroundHeaderChars
+        ? await _encodeHeaderPack(validity, fresh, index)
+        : _prepareHeaderPack(validity, fresh, index);
+    if (!shared) _headerPacks[accountId] = Future.value(pack);
     await _store.saveInboxHeaders(accountId, encoded);
   }
 
@@ -459,11 +577,13 @@ Future<_HeaderPack> _decodeHeaderPack(String raw) =>
 Future<(_HeaderPack, String)> _encodeHeaderPack(
   int validity,
   List<_HeaderEntry> entries,
-) => Isolate.run(() => _prepareHeaderPack(validity, entries));
+  _InboxIndex? index,
+) => Isolate.run(() => _prepareHeaderPack(validity, entries, index));
 
 (_HeaderPack, String) _prepareHeaderPack(
   int validity,
   List<_HeaderEntry> entries,
+  _InboxIndex? index,
 ) {
   entries.sort((a, b) {
     final time = b.fetchedAt.compareTo(a.fetchedAt);
@@ -480,11 +600,15 @@ Future<(_HeaderPack, String)> _encodeHeaderPack(
     retained[entry.header.uid] = entry;
   }
   final jsonEntries = retained.values.map((entry) => entry.encoded).join(',');
-  return (_HeaderPack(validity, retained), '$prefix$jsonEntries]}');
+  final indexField = index == null ? '' : ',"index":${index.encoded}';
+  return (
+    _HeaderPack(validity, retained, index),
+    '$prefix$jsonEntries]$indexField}',
+  );
 }
 
 class _HeaderPack {
-  const _HeaderPack(this.validity, this.entries);
+  const _HeaderPack(this.validity, this.entries, this.index);
 
   factory _HeaderPack.decode(String raw) {
     final json = jsonDecode(raw) as Map<String, dynamic>;
@@ -497,11 +621,38 @@ class _HeaderPack {
         DateTime.fromMillisecondsSinceEpoch(row['fetchedAt'] as int),
       );
     }
-    return _HeaderPack(json['validity'] as int, entries);
+    final index = json['index'] as Map<String, dynamic>?;
+    return _HeaderPack(
+      json['validity'] as int,
+      entries,
+      index == null
+          ? null
+          : _InboxIndex(
+              (index['uids'] as List<dynamic>).cast<int>(),
+              DateTime.fromMillisecondsSinceEpoch(index['fetchedAt'] as int),
+              index['syncedThrough'] as int?,
+            ),
+    );
   }
 
   final int validity;
   final Map<int, _HeaderEntry> entries;
+  final _InboxIndex? index;
+}
+
+class _InboxIndex {
+  _InboxIndex(List<int> uids, this.fetchedAt, this.syncedThrough)
+    : uids = List.unmodifiable(uids);
+
+  final List<int> uids;
+  final DateTime fetchedAt;
+  final int? syncedThrough;
+
+  late final encoded = jsonEncode({
+    'uids': uids,
+    'fetchedAt': fetchedAt.millisecondsSinceEpoch,
+    'syncedThrough': ?syncedThrough,
+  });
 }
 
 class _HeaderEntry {

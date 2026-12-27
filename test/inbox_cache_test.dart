@@ -8,6 +8,72 @@ import 'package:cointrail/workspace.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
+  test(
+    'shared readers see committed pages and invalidate old UID generations',
+    () async {
+      final store = _CacheStore();
+      final reader = InboxCache(store, shared: true);
+      final worker = InboxCache(store, shared: true);
+
+      await worker.saveHeaders('mailbox', 1, [_header(3), _header(2)]);
+      expect(await reader.indexedPage('mailbox', 0, 20), isNull);
+
+      await worker.saveIndex('mailbox', 1, [3, 2]);
+      final initial = await reader.indexedPage('mailbox', 0, 20);
+      expect(initial?.uids, [3, 2]);
+      expect(initial?.headers.map((header) => header.uid), [3, 2]);
+
+      await worker.saveHeaders('mailbox', 1, [_header(4)]);
+      expect((await reader.indexedPage('mailbox', 0, 20))?.uids, [3, 2]);
+      await worker.saveIndex('mailbox', 1, [4, 3, 2]);
+      await reader.remove('mailbox', 1, [3]);
+      expect((await worker.indexedPage('mailbox', 0, 20))?.uids, [4, 2]);
+
+      await worker.validate('mailbox', 2);
+      expect(await reader.indexedPage('mailbox', 0, 20), isNull);
+      await worker.saveIndex('mailbox', 2, []);
+      final empty = await reader.indexedPage('mailbox', 0, 20);
+      expect(empty?.validity, 2);
+      expect(empty?.headers, isEmpty);
+    },
+  );
+
+  test('an expired index remains available as a sync baseline', () async {
+    final store = _CacheStore();
+    var now = DateTime.utc(2026, 12, 27);
+    final cache = InboxCache(store, shared: true, now: () => now);
+    await cache.saveHeaders('mailbox', 1, [_header(3)]);
+    await cache.saveIndex('mailbox', 1, [3]);
+    now = now.add(const Duration(days: 7));
+
+    expect(await cache.indexedPage('mailbox', 0, 20), isNull);
+    expect(await cache.index('mailbox'), isNull);
+    expect((await cache.index('mailbox', allowExpired: true))?.uids, [3]);
+  });
+
+  test(
+    'foreground indexing preserves the worker watermark by generation',
+    () async {
+      final store = _CacheStore();
+      final reader = InboxCache(store, shared: true);
+      final worker = InboxCache(store, shared: true);
+
+      await reader.saveIndex('mailbox', 1, [4, 3, 2]);
+      expect((await worker.index('mailbox'))?.syncedThrough, isNull);
+      await worker.saveIndex('mailbox', 1, [4, 3, 2], syncedThrough: 4);
+      await reader.saveIndex('mailbox', 1, [6, 5, 4, 3, 2]);
+      await reader.remove('mailbox', 1, [4]);
+      await worker.saveIndex('mailbox', 1, [6, 5, 3, 2], syncedThrough: 3);
+
+      final previous = await reader.index('mailbox');
+      expect(previous?.uids, [6, 5, 3, 2]);
+      expect(previous?.syncedThrough, 4);
+
+      await reader.saveIndex('mailbox', 2, [6, 5]);
+      expect((await worker.index('mailbox'))?.syncedThrough, isNull);
+    },
+  );
+
   test('keeps the newest headers within the count and byte limits', () async {
     final store = _CacheStore();
     final cache = InboxCache(store);

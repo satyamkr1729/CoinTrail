@@ -24,7 +24,9 @@ Choose **Add mailbox** and enter its IMAP hostname, TLS port (usually 993), user
 
 For Gmail, use `imap.gmail.com` on port `993`, your full email address, and a [Google app password](https://support.google.com/accounts/answer/185833). App passwords require 2-Step Verification and may be unavailable on some accounts.
 
-Existing messages can be paged and tested manually. For live mailboxes, Cointrail checks for new messages at launch, on resume, on refresh, and about every five minutes while the app is active. It compares each new message with rules for that sender and saves the first matching rule with the most fixed text. If two rules have equal amounts of fixed text, a stable rule ID breaks the tie. The raw message's SHA-256 hash is the transaction's primary key. The prototype limits individual messages to 10 MiB. Scheduled sync while the app is closed is outside this test workflow.
+Existing messages can be paged and tested manually. On Android, Cointrail requests a sync on launch, on resume, and on refresh. WorkManager also schedules a background check every 15 minutes when a network is available. Android decides when a scheduled check can run. The Inbox displays cached headers from the last successful check, including emails that produced no transaction. On iOS, live sync checks about every five minutes while the app is active, as well as on launch, resume, and refresh.
+
+Cointrail compares new messages with rules for that sender and saves the first matching rule with the most fixed text. If two rules have equal amounts of fixed text, a stable rule ID breaks the tie. The raw message's SHA-256 hash is the transaction's primary key. The prototype limits individual messages to 10 MiB.
 
 ## Development setup
 
@@ -99,8 +101,10 @@ During `flutter run`, press `r` for hot reload, `R` for hot restart, or `q` to q
 Look for lines beginning with `Cointrail DEBUG`, `Cointrail INFO`, or `Cointrail ERROR`. Debug builds include extra detail and short stack traces. Info and error events are also available in other builds. Capture and sync events include aggregate counts and timings. Native storage failures use the `CointrailStorage` tag on Android and the `CointrailStorage` category in macOS Console for iOS. Diagnostics use the platform log stream, with no separate app log file.
 
 ```sh
-adb -s <device-id> logcat -s flutter:I CointrailStorage:E
+adb -s <device-id> logcat -s CointrailSync:I flutter:I CointrailStorage:E
 ```
+
+For automatic Android sync, `CointrailSync` logs scheduling requests, whether an app or scheduled request started or joined a run, and retry decisions. `sync.worker_completed` reports mailbox counts, recent-sync skips, failures, and duration. In a debug build, look for `sync.headers_fetched`, `sync.inbox_indexed`, and `inbox.cached_page_loaded` to trace header downloads and Inbox updates. These events contain aggregate counts and timings.
 
 In a debug build, run **Capture transactions** and filter for `capture.rule_evaluated` and `capture.message_outcome`. These events include the email sender, subject, and sent date when available. They report attempted rules and explain whether the email was saved, already saved, skipped, or failed. They omit message bodies and captured transaction values.
 

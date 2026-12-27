@@ -3,6 +3,9 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:cointrail/imap.dart';
+import 'package:cointrail/inbox.dart';
+import 'package:cointrail/inbox_cache.dart';
+import 'package:cointrail/inbox_search.dart';
 import 'package:cointrail/mail_content.dart';
 import 'package:cointrail/rules.dart';
 import 'package:cointrail/workspace.dart';
@@ -240,6 +243,151 @@ void main() {
     expect(_captureEntries(logs, 'rule_evaluated'), isEmpty);
     expect(logs.join('\n'), isNot(contains('bank@example.test')));
   });
+
+  test(
+    'scheduled sync indexes all mail and reuses headers for import',
+    () async {
+      final firstReceipt = _receipt('First shop', '1,280.15');
+      final secondReceipt = _receipt('Second shop', '900.25');
+      final sample = MailMessage.parse(
+        2,
+        Uint8List.fromList(utf8.encode(firstReceipt)),
+      );
+      TextMark select(String value, RuleField field) {
+        final start = sample.body.indexOf(value);
+        return TextMark(start, start + value.length, field);
+      }
+
+      final rule = MailRule.fromSample(
+        name: 'Purchases',
+        sample: sample,
+        marks: [
+          select('1,280.15', RuleField.amount),
+          select('First shop', RuleField.merchant),
+        ],
+      );
+      final store = _CaptureStore(initialCursor: const InboxCursor(9, 1));
+      final cache = InboxCache(store, shared: true);
+      final commands = <String>[];
+      var lastUid = 22;
+      final workspace = MailWorkspace(
+        store,
+        openSession: (account, password, {onProgress}) => _openMailbox(
+          commands,
+          {2: firstReceipt, 22: secondReceipt},
+          searchUids: '1:$lastUid',
+          onClose: () {},
+        ),
+      );
+
+      // A foreground page can publish the mailbox listing after caching just
+      // its visible headers. The worker still needs earlier arriving mail.
+      final foreground = await InboxLoader(workspace, cache).load(
+        _account,
+        const InboxSearch(),
+        page: 0,
+        uids: [],
+        validity: null,
+        refresh: true,
+        isCurrent: () => true,
+      );
+      expect(foreground?.headers.map((header) => header.uid), [
+        for (var uid = 22; uid >= 3; uid--) uid,
+      ]);
+      commands.clear();
+
+      await workspace.syncAccount(_account, [], cache: cache);
+      final initial = await cache.index(_account.id);
+      expect(initial?.validity, 9);
+      expect(initial?.syncedThrough, 22);
+      expect(initial?.uids, List.generate(22, (index) => 22 - index));
+      expect((await cache.headers(_account.id, 9, [2, 3, 22])).keys, [
+        2,
+        3,
+        22,
+      ]);
+      expect(store.currentCursor.lastUid, 1);
+      expect(store.saved, isEmpty);
+      expect(commands.where((command) => command.startsWith('UID SEARCH')), [
+        'UID SEARCH ALL',
+      ]);
+      expect(commands.where((command) => command.contains('HEADER.FIELDS')), [
+        'UID FETCH 2 (UID BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])',
+      ]);
+      expect(
+        commands.where((command) => command.endsWith('(UID BODY.PEEK[])')),
+        isEmpty,
+      );
+
+      commands.clear();
+      await expectLater(
+        workspace.syncAccount(_account, [rule], cache: cache),
+        throwsStateError,
+      );
+      expect(store.currentCursor.lastUid, 21);
+      expect(store.saved.values.single.values.merchant, 'First shop');
+      expect(
+        commands.where((command) => command.contains('HEADER.FIELDS')),
+        isEmpty,
+      );
+
+      commands.clear();
+      lastUid = 23;
+      await workspace.syncAccount(_account, [rule], cache: cache);
+      final indexed = await cache.index(_account.id);
+      expect(indexed?.uids.first, 23);
+      expect(indexed?.syncedThrough, 23);
+      expect(store.currentCursor.lastUid, 23);
+      expect(store.saved.values.map((txn) => txn.values.merchant), [
+        'First shop',
+        'Second shop',
+      ]);
+      expect(commands.where((command) => command.startsWith('UID SEARCH')), [
+        'UID SEARCH ALL',
+      ]);
+      expect(commands.where((command) => command.contains('HEADER.FIELDS')), [
+        'UID FETCH 23 (UID BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])',
+      ]);
+      expect(
+        commands.where((command) => command.endsWith('(UID BODY.PEEK[])')),
+        ['UID FETCH 22 (UID BODY.PEEK[])'],
+      );
+    },
+  );
+
+  test(
+    'scheduled sync rebuilds the first page after UIDVALIDITY changes',
+    () async {
+      final store = _CaptureStore(initialCursor: const InboxCursor(9, 1));
+      final cache = InboxCache(store, shared: true);
+      var validity = 9;
+      final workspace = MailWorkspace(
+        store,
+        openSession: (account, password, {onProgress}) => _openMailbox(
+          [],
+          {},
+          searchUids: validity == 9 ? '2:3' : '1:21',
+          headers: validity == 9 ? const {} : const {21: null},
+          validity: validity,
+          onClose: () {},
+        ),
+      );
+
+      await workspace.syncAccount(_account, [], cache: cache);
+      expect((await cache.index(_account.id))?.uids, [3, 2]);
+
+      validity++;
+      await workspace.syncAccount(_account, [], cache: cache);
+      final current = await cache.index(_account.id);
+      expect(current?.validity, 10);
+      expect(current?.uids, [for (var uid = 20; uid >= 1; uid--) uid]);
+      expect(current?.syncedThrough, 21);
+      expect(await cache.headers(_account.id, 9, [2, 3]), isEmpty);
+      expect((await cache.headers(_account.id, 10, [1])).keys, [1]);
+      expect(store.currentCursor.uidValidity, 9);
+      expect(store.currentCursor.lastUid, 1);
+    },
+  );
 }
 
 List<String> _recordDebugLogs() {
@@ -265,6 +413,7 @@ Future<ImapSession> _openMailbox(
   String searchUids = '2:22',
   Map<int, String?> headers = const {},
   Set<int> oversized = const {},
+  int validity = 9,
   ImapProgress? onProgress,
   required void Function() onClose,
 }) {
@@ -288,7 +437,7 @@ Future<ImapSession> _openMailbox(
       final command = wire.substring(boundary + 1);
       commands.add(command);
       if (command == 'EXAMINE INBOX') {
-        reply('* OK [UIDVALIDITY 9] In test inbox\r\n');
+        reply('* OK [UIDVALIDITY $validity] In test inbox\r\n');
       } else if (command.startsWith('UID SEARCH')) {
         reply('* ESEARCH (TAG "$tag") UID ALL $searchUids\r\n');
       } else if (command.startsWith('UID FETCH')) {
@@ -329,7 +478,12 @@ Future<ImapSession> _openMailbox(
 }
 
 class _CaptureStore extends CointrailStore {
+  _CaptureStore({InboxCursor initialCursor = const InboxCursor(8, 30)})
+    : currentCursor = initialCursor;
+
   final saved = <String, SavedTransaction>{};
+  final _cachedHeaders = <String, String>{};
+  InboxCursor currentCursor;
   var cursorAccesses = 0;
   var _failSecondReceipt = true;
 
@@ -339,13 +493,31 @@ class _CaptureStore extends CointrailStore {
   @override
   Future<InboxCursor?> cursor(String id) async {
     cursorAccesses++;
-    return const InboxCursor(8, 30);
+    return currentCursor;
   }
 
   @override
   Future<void> saveCursor(String id, InboxCursor cursor) async {
     cursorAccesses++;
+    currentCursor = cursor;
   }
+
+  @override
+  Future<String?> inboxHeaders(String accountId) async =>
+      _cachedHeaders[accountId];
+
+  @override
+  Future<void> saveInboxHeaders(String accountId, String value) async {
+    _cachedHeaders[accountId] = value;
+  }
+
+  @override
+  Future<void> deleteInboxHeaders(String accountId) async {
+    _cachedHeaders.remove(accountId);
+  }
+
+  @override
+  Future<String?> inboxCacheDirectory() async => null;
 
   @override
   Future<bool> saveTransaction(SavedTransaction transaction) async {

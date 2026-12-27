@@ -8,10 +8,12 @@ import 'package:cointrail/inbox.dart';
 import 'package:cointrail/inbox_cache.dart';
 import 'package:cointrail/inbox_search.dart';
 import 'package:cointrail/mail_content.dart';
+import 'package:cointrail/mail_sync.dart';
 import 'package:cointrail/main.dart' show MyApp;
 import 'package:cointrail/workspace.dart';
 import 'package:flutter/foundation.dart' show debugPrint;
-import 'package:flutter/services.dart' show PlatformException;
+import 'package:flutter/services.dart'
+    show MethodCall, PlatformException, StandardMethodCodec;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart'
     show SnackBar, SnackBarBehavior, TextFormField;
@@ -78,6 +80,65 @@ void main() {
       messenger.setMockMethodCallHandler(CointrailStore.channel, null);
       await directory.delete(recursive: true);
     });
+  });
+
+  testWidgets('Android shows Inbox updates committed by the worker', (
+    tester,
+  ) async {
+    pendingCacheDirectory = Completer<String?>()..complete(null);
+    final server = _InboxServer();
+    final cache = InboxCache(store, shared: true);
+    const existing = MailHeader(
+      uid: 12,
+      sender: 'bank@example.test',
+      subject: 'Earlier email',
+    );
+    await cache.saveHeaders(_account.id, 1, [existing]);
+    await cache.saveIndex(_account.id, 1, [12]);
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final requested = <MethodCall>[];
+    messenger.setMockMethodCallHandler(AndroidMailSync.channel, (call) async {
+      requested.add(call);
+      return switch (call.method) {
+        'schedule' => null,
+        'request' => {'failures': <String>[]},
+        _ => fail('Unexpected Android sync operation: ${call.method}'),
+      };
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(AndroidMailSync.channel, null),
+    );
+
+    await tester.pumpWidget(
+      MyApp(androidSync: true, openImapSession: server.open),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Earlier email'), findsOneWidget);
+    expect(requested.map((call) => call.method), ['schedule', 'request']);
+    expect(requested.first.arguments, {'enabled': true});
+    expect(requested.last.arguments['force'], isFalse);
+
+    await cache.saveHeaders(_account.id, 1, [
+      const MailHeader(
+        uid: 13,
+        sender: 'other@example.test',
+        subject: 'New email from worker',
+      ),
+    ]);
+    await cache.saveIndex(_account.id, 1, [13, 12]);
+    await messenger.handlePlatformMessage(
+      AndroidMailSync.channel.name,
+      const StandardMethodCodec().encodeMethodCall(
+        const MethodCall('completed'),
+      ),
+      (_) {},
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('New email from worker'), findsOneWidget);
+    expect(find.text('1–2 of 2'), findsOneWidget);
+    expect(server.connections, 0);
+    expect(requested, hasLength(2));
   });
 
   testWidgets('loads the inbox and accepts search while cleanup is pending', (
