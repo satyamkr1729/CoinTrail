@@ -102,6 +102,6 @@ Look for lines beginning with `Cointrail DEBUG`, `Cointrail INFO`, or `Cointrail
 adb -s <device-id> logcat -s flutter:I CointrailStorage:E
 ```
 
-Cointrail's routine diagnostic events omit mailbox identities, credentials, email content, and individual transaction details.
+In a debug build, run **Capture transactions** and filter for `capture.rule_evaluated` and `capture.message_outcome`. These events include the email sender, subject, and sent date when available. They report attempted rules and explain whether the email was saved, already saved, skipped, or failed. They omit message bodies and captured transaction values.
 
-In a debug build, tap **Test rules** and filter for `rules.test_`. Each test run gets a `run` number. The `rule` number is the rule card's position in the preview, starting at 1. A failed template block reports the expected literal text from the saved rule or the expected field name, nearby field labels, and the email line reached by the matching prefix. The trace also reports rejected fields, invalid timestamps, timestamp fallbacks, and the final result for each rule.
+In a debug build, tap **Test rules** and filter for `rules.test_`. Each test run gets a `run` number. The `ruleId` matches the permanent ID shown on the **Edit rule** page, and `ruleName` shows the rule's current name. A failed template block reports the expected literal text from the saved rule or the expected field name, nearby field labels, and the email line reached by the matching prefix. The trace also reports rejected fields, invalid timestamps, timestamp fallbacks, and the final result for each rule.

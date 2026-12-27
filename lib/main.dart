@@ -412,6 +412,8 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
             onSaveTransaction: (rule, values) async {
               final inserted = await _workspace.saveMatch(opened, rule, values);
               AppLog.info('transaction.manual_save_completed', {
+                'ruleId': rule.id,
+                'ruleName': rule.name,
                 'inserted': inserted,
                 'dateCaptured': values.transactionDate != null,
                 'timeCaptured': values.transactionTime != null,
@@ -433,7 +435,11 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   Future<void> _saveRule(MailRule rule) async {
     await widget.store.saveRule(rule);
     final rules = await widget.store.rules();
-    AppLog.info('rule.saved', {'rules': rules.length});
+    AppLog.info('rule.saved', {
+      'ruleId': rule.id,
+      'ruleName': rule.name,
+      'rules': rules.length,
+    });
     if (mounted) {
       setState(() => _rules = rules);
       final running = _sync;
@@ -498,10 +504,17 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     try {
       await widget.store.deleteRule(rule);
       final rules = await widget.store.rules();
-      AppLog.info('rule.deleted', {'rules': rules.length});
+      AppLog.info('rule.deleted', {
+        'ruleId': rule.id,
+        'ruleName': rule.name,
+        'rules': rules.length,
+      });
       if (mounted) setState(() => _rules = rules);
     } catch (error, stack) {
-      AppLog.error('rule.delete_failed', error, stack);
+      AppLog.error('rule.delete_failed', error, stack, {
+        'ruleId': rule.id,
+        'ruleName': rule.name,
+      });
       if (mounted) _notice(_errorMessage(error));
     }
   }

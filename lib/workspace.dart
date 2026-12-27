@@ -336,6 +336,7 @@ class MailWorkspace {
         session,
         uids,
         bySender,
+        logMessages: AppLog.debugEnabled,
         onOutcome: (outcome) {
           processed++;
           switch (outcome) {
@@ -416,6 +417,7 @@ class MailWorkspace {
     ImapSession session,
     List<int> uids,
     Map<String, List<MailRule>> bySender, {
+    bool logMessages = false,
     void Function(_CaptureOutcome)? onOutcome,
     Future<void> Function(int)? onBatch,
   }) async {
@@ -424,12 +426,35 @@ class MailWorkspace {
       final headers = <int, MailHeader>{
         for (final header in await session.headers(batch)) header.uid: header,
       };
-      for (final uid in batch) {
-        final candidates = bySender[headers[uid]?.sender];
-        final outcome = candidates == null
-            ? _CaptureOutcome.skipped
-            : await _captureMessage(session, uid, candidates);
-        onOutcome?.call(outcome);
+      for (final (indexInBatch, uid) in batch.indexed) {
+        final header = headers[uid];
+        final email = logMessages
+            ? <String, Object>{
+                'emailPosition': index + indexInBatch + 1,
+                if (header != null) ...{
+                  'sender': header.sender,
+                  'subject': header.subject,
+                  'sentDate': ?header.date?.toUtc().toIso8601String(),
+                },
+              }
+            : null;
+        final candidates = bySender[header?.sender];
+        if (candidates == null) {
+          _logCaptureOutcome(
+            email,
+            'skipped',
+            reason: header == null ? 'missing_header' : 'no_sender_rule',
+          );
+          onOutcome?.call(_CaptureOutcome.skipped);
+        } else {
+          final outcome = await _captureMessage(
+            session,
+            uid,
+            candidates,
+            email: email,
+          );
+          onOutcome?.call(outcome);
+        }
       }
       if (onBatch != null) await onBatch(batch.last);
     }
@@ -438,21 +463,106 @@ class MailWorkspace {
   Future<_CaptureOutcome> _captureMessage(
     ImapSession session,
     int uid,
-    List<MailRule> rules,
-  ) async {
+    List<MailRule> rules, {
+    Map<String, Object>? email,
+  }) async {
     final MailMessage? message;
     try {
       message = await session.message(uid);
     } on ImapMessageTooLarge {
+      _logCaptureOutcome(email, 'skipped', reason: 'message_too_large');
+      return _CaptureOutcome.skipped;
+    } catch (_) {
+      _logCaptureOutcome(email, 'failed', reason: 'message_fetch_failed');
+      rethrow;
+    }
+    if (message == null) {
+      _logCaptureOutcome(email, 'skipped', reason: 'missing_message');
       return _CaptureOutcome.skipped;
     }
-    if (message == null) return _CaptureOutcome.skipped;
     for (final rule in rules) {
-      final values = rule.match(message);
+      final RuleValues? values;
+      try {
+        values = _matchCaptureRule(message, rule, email);
+      } catch (_) {
+        _logCaptureOutcome(
+          email,
+          'failed',
+          reason: 'rule_evaluation_failed',
+          rule: rule,
+        );
+        rethrow;
+      }
       if (values == null) continue;
-      final inserted = await saveMatch(message, rule, values);
-      return inserted ? _CaptureOutcome.saved : _CaptureOutcome.duplicate;
+      try {
+        final inserted = await saveMatch(message, rule, values);
+        final outcome = inserted
+            ? _CaptureOutcome.saved
+            : _CaptureOutcome.duplicate;
+        _logCaptureOutcome(email, outcome.name, rule: rule);
+        return outcome;
+      } catch (_) {
+        _logCaptureOutcome(email, 'failed', reason: 'save_failed', rule: rule);
+        rethrow;
+      }
     }
+    _logCaptureOutcome(email, 'skipped', reason: 'no_matching_rule');
     return _CaptureOutcome.skipped;
+  }
+
+  RuleValues? _matchCaptureRule(
+    MailMessage message,
+    MailRule rule,
+    Map<String, Object>? email,
+  ) {
+    if (email == null) return rule.match(message);
+
+    Map<String, Object>? rejection;
+    final values = rule.match(
+      message,
+      trace: (event, fields) {
+        switch (event) {
+          case 'sender_checked' when fields['matched'] == false:
+            rejection = {'reason': 'sender_mismatch'};
+          case 'block_failed':
+            rejection = {
+              'reason': 'template_mismatch',
+              'block': ?fields['block'],
+              'part': ?fields['part'],
+              'afterField': ?fields['afterField'],
+              'beforeField': ?fields['beforeField'],
+            };
+          case 'field_rejected':
+            rejection = {
+              'reason': ?fields['reason'],
+              'field': ?fields['field'],
+              'block': ?fields['block'],
+            };
+        }
+      },
+    );
+    AppLog.debug('capture.rule_evaluated', {
+      ...email,
+      'ruleId': rule.id,
+      'ruleName': rule.name,
+      'matched': values != null,
+      if (values == null) ...?rejection,
+    });
+    return values;
+  }
+
+  void _logCaptureOutcome(
+    Map<String, Object>? email,
+    String outcome, {
+    String? reason,
+    MailRule? rule,
+  }) {
+    if (email == null) return;
+    AppLog.debug('capture.message_outcome', {
+      ...email,
+      'outcome': outcome,
+      'reason': ?reason,
+      if (rule != null) ...{'ruleId': rule.id, 'ruleName': rule.name},
+    });
   }
 }

@@ -411,6 +411,11 @@ void main() {
   testWidgets('Edits a saved rule in place using its original email', (
     tester,
   ) async {
+    final logs = <String>[];
+    final previousDebugPrint = debugPrint;
+    debugPrint = (message, {wrapWidth}) => logs.add(message ?? '');
+    addTearDown(() => debugPrint = previousDebugPrint);
+
     final sample = demoMessages.first;
     TextMark select(String text, RuleField field) {
       final start = sample.body.indexOf(text);
@@ -457,12 +462,33 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('Rules'));
     await tester.pumpAndSettle();
+    expect(find.textContaining(rule.id), findsNothing);
     await tester.tap(find.byTooltip('Edit Card payments'));
     await tester.pumpAndSettle();
     expect(find.text('Edit rule'), findsOneWidget);
-    expect(find.text(sample.header.subject), findsOneWidget);
+    final idField = tester.widget<EditableText>(
+      find.descendant(
+        of: find.widgetWithText(TextFormField, 'Rule ID'),
+        matching: find.byType(EditableText),
+      ),
+    );
+    expect(idField.controller.text, rule.id);
+    expect(idField.readOnly, isTrue);
+    expect(find.byIcon(Icons.pan_tool_alt_outlined), findsOneWidget);
     expect(find.byTooltip('Remove Amount label'), findsOneWidget);
     expect(find.byTooltip('Remove Ignore text label'), findsOneWidget);
+    final editorScroll = find.byType(Scrollable).first;
+    final subject = find.widgetWithText(Column, 'Subject');
+    await tester.scrollUntilVisible(subject, 120, scrollable: editorScroll);
+    expect(
+      find.descendant(of: subject, matching: find.text(sample.header.subject)),
+      findsOneWidget,
+    );
+    await tester.scrollUntilVisible(
+      find.byType(SelectableText),
+      120,
+      scrollable: editorScroll,
+    );
     final highlights = tester
         .widget<SelectableText>(find.byType(SelectableText))
         .textSpan!
@@ -481,15 +507,24 @@ void main() {
       expect(chip.backgroundColor, highlight.style!.backgroundColor);
       expect(chip.labelStyle!.color, highlight.style!.color);
     }
-    await tester.enterText(find.byType(TextFormField), 'Updated card payments');
+    final nameField = find.widgetWithText(TextFormField, 'Rule name');
+    await tester.scrollUntilVisible(nameField, -120, scrollable: editorScroll);
+    await tester.enterText(nameField, 'Updated card payments');
     await tester.tap(find.text('Save changes'));
     await tester.pumpAndSettle();
 
     expect(find.text('Updated card payments'), findsOneWidget);
+    expect(find.textContaining(rule.id), findsNothing);
     expect(rows.keys, ['rule/${rule.id}']);
     final edited = MailRule.fromJson(
       jsonDecode(rows.values.single) as Map<String, dynamic>,
     );
+    expect(edited.id, rule.id);
+    final saveLog = logs.singleWhere(
+      (line) => line.startsWith('Cointrail INFO rule.saved '),
+    );
+    expect(saveLog, contains('"ruleId":"${rule.id}"'));
+    expect(saveLog, contains('"ruleName":"${edited.name}"'));
     expect(edited.sample?.message.hash, sample.hash);
     expect(
       edited.sample?.marks.any((mark) => mark.field == RuleField.ignore),

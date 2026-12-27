@@ -6,8 +6,9 @@ import 'package:flutter/services.dart';
 abstract final class AppLog {
   static const debugEnabled = kDebugMode;
 
-  // Keep credentials, identifiers, transaction values, and raw errors out of
-  // diagnostics. Test rules can include the expected literal from its template.
+  // Keep credentials, mailbox identifiers, transaction values, and raw errors
+  // out of diagnostics. Manual capture debug events can include email headers.
+  // Rule test traces can include the expected literal from a saved template.
   static void debug(String event, [Map<String, Object> fields = const {}]) {
     if (debugEnabled) _write('DEBUG', event, fields);
   }

@@ -72,7 +72,7 @@ Future<void> _labelWord(
 }
 
 void main() {
-  testWidgets('Traces expected template text without logging captured values', (
+  testWidgets('Identifies rules in traces without logging captured values', (
     tester,
   ) async {
     final logs = <String>[];
@@ -122,36 +122,56 @@ void main() {
           message: _secondMessage,
           rules: rules,
           onSaveRule: (_) async {},
-          onSaveTransaction: (_, _) async => false,
+          onSaveTransaction: (_, _) async =>
+              throw StateError('Private transaction failure'),
         ),
       ),
     );
     await tester.tap(find.text('Test rules'));
     await tester.pumpAndSettle();
 
-    String entry(String event, {int? rule}) => logs.singleWhere(
+    String entry(String event, {MailRule? rule}) => logs.singleWhere(
       (line) =>
           line.contains('rules.test_$event ') &&
-          (rule == null || line.contains('"rule":$rule,')),
+          (rule == null || line.contains('"ruleId":"${rule.id}"')),
     );
     expect(entry('started'), contains('"skippedOtherSenders":1'));
-    expect(entry('block_failed', rule: 1), contains('"block":2'));
+    expect(entry('block_failed', rule: rules[0]), contains('"block":2'));
     expect(
-      entry('timestamp_fallback_started', rule: 1),
+      entry('timestamp_fallback_started', rule: rules[0]),
       contains('transactionDate'),
     );
-    final mismatch = entry('block_failed', rule: 2);
+    final mismatch = entry('block_failed', rule: rules[1]);
     expect(mismatch, contains(r'"expected":"\nMerchant account: "'));
     expect(mismatch, contains('"afterField":"amount"'));
     expect(mismatch, contains('"beforeField":"merchant"'));
-    expect(entry('rule_completed', rule: 1), contains('"matched":true'));
-    expect(entry('rule_completed', rule: 2), contains('"matched":false'));
+    expect(mismatch, contains('"ruleName":"${rules[1].name}"'));
+    final match = entry('rule_completed', rule: rules[0]);
+    expect(match, contains('"ruleName":"${rules[0].name}"'));
+    expect(match, contains('"matched":true'));
+    expect(
+      entry('rule_completed', rule: rules[1]),
+      contains('"matched":false'),
+    );
     expect(entry('completed'), contains('"matched":1'));
     expect(find.text('Save transaction'), findsOneWidget);
+
+    await tester.tap(find.text('Save transaction'));
+    await tester.pumpAndSettle();
+    final saveFailure = logs.singleWhere(
+      (line) => line.contains('transaction.manual_save_failed '),
+    );
+    expect(saveFailure, contains('"ruleId":"${rules[0].id}"'));
+    expect(saveFailure, contains('"ruleName":"${rules[0].name}"'));
     expect(
       logs.join('\n'),
       isNot(
-        matches(RegExp(r'Private|bank@example\.com|Cafe|Amount: 120|120\.00')),
+        matches(
+          RegExp(
+            r'Private sample|Private skipped rule|Private transaction failure|'
+            r'bank@example\.com|Cafe|Amount: 120|120\.00|"rule":',
+          ),
+        ),
       ),
     );
   });
@@ -202,7 +222,13 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        final text = tester.widget<SelectableText>(find.byType(SelectableText));
+        final body = find.byType(SelectableText);
+        await tester.scrollUntilVisible(
+          body,
+          120,
+          scrollable: find.byType(Scrollable).first,
+        );
+        final text = tester.widget<SelectableText>(body);
         final highlights = text.textSpan!.children!.whereType<TextSpan>();
         final chipColors = <Color>{};
         for (final entry in selections.entries) {
@@ -259,6 +285,25 @@ void main() {
 
       await tester.tap(find.text('Create rule'));
       await tester.pumpAndSettle();
+      final instructions = tester.widget<Text>(
+        find.textContaining('Select the amount and merchant in the email'),
+      );
+      expect(instructions.style?.fontStyle, FontStyle.italic);
+      expect(
+        instructions.style?.color,
+        Theme.of(tester.element(find.text('Email sample')))
+            .colorScheme
+            .onSurfaceVariant,
+      );
+      expect(find.byIcon(Icons.pan_tool_alt_outlined), findsOneWidget);
+      final subject = find.widgetWithText(Column, 'Subject');
+      expect(
+        find.descendant(
+          of: subject,
+          matching: find.text(_sample.header.subject),
+        ),
+        findsOneWidget,
+      );
       await tester.tap(find.text('Save rule'));
       expect(saved, isNull);
       await tester.pumpAndSettle();

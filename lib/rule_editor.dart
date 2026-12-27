@@ -243,17 +243,22 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
 
   Future<void> _save() async {
     FocusScope.of(context).unfocus();
+    final name = _name.text.trim();
     final MailRule rule;
     try {
       rule = MailRule.fromSample(
-        name: _name.text.trim(),
+        name: name,
         sample: widget.message,
         marks: _marks,
         direction: _direction,
         previous: widget.previous,
       );
     } on FormatException catch (error) {
-      AppLog.debug('rule.validation_failed', {'labels': _marks.length});
+      AppLog.debug('rule.validation_failed', {
+        if (widget.previous case final previous?) 'ruleId': previous.id,
+        if (name.isNotEmpty) 'ruleName': name,
+        'labels': _marks.length,
+      });
       setState(() => _error = error.message.toString());
       return;
     }
@@ -266,7 +271,10 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
       await widget.onSave(rule);
       if (mounted) Navigator.of(context).pop(rule);
     } catch (error, stack) {
-      AppLog.error('rule.save_failed', error, stack);
+      AppLog.error('rule.save_failed', error, stack, {
+        'ruleId': rule.id,
+        'ruleName': rule.name,
+      });
       if (mounted) {
         setState(() {
           _saving = false;
@@ -389,6 +397,18 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
                 if (_error != null) setState(() => _error = null);
               },
             ),
+            if (widget.previous case final rule?) ...[
+              const SizedBox(height: 12),
+              TextFormField(
+                initialValue: rule.id,
+                readOnly: true,
+                maxLines: null,
+                decoration: const InputDecoration(
+                  border: OutlineInputBorder(),
+                  labelText: 'Rule ID',
+                ),
+              ),
+            ],
             const SizedBox(height: 18),
             Row(
               children: [
@@ -411,14 +431,32 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
             ),
             const SizedBox(height: 18),
             Text('Email sample', style: theme.textTheme.titleLarge),
-            if (editing) Text(widget.message.header.subject),
-            const SizedBox(height: 4),
-            Text(
-              'Select the amount and merchant in the email, then choose '
-              'Label selection. Payment instrument, transaction date, and '
-              'transaction time are optional. Ignore text you want to skip '
-              'when matching.',
-              style: theme.textTheme.bodyMedium,
+            const SizedBox(height: 8),
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                RotatedBox(
+                  quarterTurns: 1,
+                  child: Icon(
+                    Icons.pan_tool_alt_outlined,
+                    color: theme.colorScheme.onSurfaceVariant,
+                    size: 20,
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'Select the amount and merchant in the email, then choose '
+                    'Label selection. Payment instrument, transaction date, and '
+                    'transaction time are optional. Ignore text you want to skip '
+                    'when matching.',
+                    style: theme.textTheme.bodyMedium?.copyWith(
+                      color: theme.colorScheme.onSurfaceVariant,
+                      fontStyle: FontStyle.italic,
+                    ),
+                  ),
+                ),
+              ],
             ),
             if (_marks.isNotEmpty) ...[
               const SizedBox(height: 12),
@@ -432,6 +470,25 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
               ),
             ],
             const SizedBox(height: 12),
+            _EmailPaper(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Subject',
+                    style: theme.textTheme.labelMedium?.copyWith(
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                  const SizedBox(height: 4),
+                  Text(
+                    widget.message.header.subject,
+                    style: theme.textTheme.bodyLarge,
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 8),
             _EmailPaper(
               child: SelectableText.rich(
                 _highlightedBody(),
@@ -503,9 +560,8 @@ class _RulePreviewPageState extends State<_RulePreviewPage> {
       'skippedOtherSenders': widget.skippedSenders,
     });
     final results = <({MailRule rule, RuleValues? values})>[];
-    for (final (index, rule) in widget.rules.indexed) {
-      final position = index + 1;
-      final context = {'run': run, 'rule': position};
+    for (final rule in widget.rules) {
+      final context = {'run': run, 'ruleId': rule.id, 'ruleName': rule.name};
       try {
         final values = rule.match(
           widget.message,
@@ -548,7 +604,10 @@ class _RulePreviewPageState extends State<_RulePreviewPage> {
             : 'This email already has a saved transaction.';
       });
     } catch (error, stack) {
-      AppLog.error('transaction.manual_save_failed', error, stack);
+      AppLog.error('transaction.manual_save_failed', error, stack, {
+        'ruleId': rule.id,
+        'ruleName': rule.name,
+      });
       if (mounted) {
         setState(() => _notice = 'Couldn’t save the transaction. Try again.');
       }

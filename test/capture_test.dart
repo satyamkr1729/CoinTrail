@@ -6,6 +6,7 @@ import 'package:cointrail/imap.dart';
 import 'package:cointrail/mail_content.dart';
 import 'package:cointrail/rules.dart';
 import 'package:cointrail/workspace.dart';
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter_test/flutter_test.dart';
 
 const _account = MailboxAccount(
@@ -24,6 +25,7 @@ String _receipt(String merchant, String amount) =>
 
 void main() {
   test('captures in-range UIDs in batches and retries a partial save', () async {
+    final logs = _recordDebugLogs();
     final firstReceipt = _receipt('First shop', '1,280.15');
     final secondReceipt = _receipt('Second shop', '900.25');
     final sample = MailMessage.parse(
@@ -80,6 +82,10 @@ void main() {
     expect(first.date, DateTime.utc(2026, 11, 29, 13));
     expect(first.values.amountMinor, 128015);
     expect(first.direction, TransactionDirection.debit);
+    final failed = _captureEntries(logs, 'message_outcome').last;
+    expect(failed, containsPair('outcome', 'failed'));
+    expect(failed, containsPair('reason', 'save_failed'));
+    expect(failed, containsPair('ruleId', rule.id));
 
     progress.clear();
     await capture();
@@ -108,11 +114,157 @@ void main() {
       );
     }
   });
+
+  test('logs per-email capture decisions with safe rule diagnostics', () async {
+    final logs = _recordDebugLogs();
+    final receipt = _receipt('Private shop', '97.25');
+    MailRule makeRule(String name, String source) {
+      final message = MailMessage.parse(
+        1,
+        Uint8List.fromList(utf8.encode(source)),
+      );
+      TextMark mark(String value, RuleField field) {
+        final start = message.body.indexOf(value);
+        return TextMark(start, start + value.length, field);
+      }
+
+      return MailRule.fromSample(
+        name: name,
+        sample: message,
+        marks: [
+          mark('97.25', RuleField.amount),
+          mark('Private shop', RuleField.merchant),
+        ],
+      );
+    }
+
+    final rule = makeRule('Purchases', receipt);
+    final otherRule = makeRule(
+      'Other layout',
+      receipt.replaceFirst('Merchant:', 'Private template literal:'),
+    );
+    final rules = [rule, otherRule];
+    final workspace = MailWorkspace(
+      _CaptureStore(),
+      openSession: (account, password, {onProgress}) => _openMailbox(
+        [],
+        {
+          1: receipt,
+          6: receipt.replaceFirst('Merchant:', 'Private different label:'),
+          7: receipt.replaceFirst('97.25', 'Private invalid value'),
+        },
+        searchUids: '1:7',
+        headers: {2: null, 4: _receiptHeaders, 5: _receiptHeaders},
+        oversized: {5},
+        onProgress: onProgress,
+        onClose: () {},
+      ),
+    );
+
+    final progress = <CaptureProgress>[];
+    Future<void> capture() => workspace.captureAccount(
+      _account,
+      rules,
+      start: DateTime(2026, 12, 31),
+      end: DateTime(2026, 12, 31),
+      onProgress: progress.add,
+    );
+    await capture();
+
+    final emails = _captureEntries(logs, 'message_outcome');
+    expect(emails, hasLength(7));
+    expect(emails.first, {
+      'emailPosition': 1,
+      'sender': 'bank@example.test',
+      'subject': 'Receipt',
+      'sentDate': '2026-12-31T13:00:00.000Z',
+      'outcome': 'saved',
+      'ruleId': rule.id,
+      'ruleName': rule.name,
+    });
+    expect(emails[1], {
+      'emailPosition': 2,
+      'outcome': 'skipped',
+      'reason': 'missing_header',
+    });
+    expect(emails.skip(2).map((email) => email['reason']), [
+      'no_sender_rule',
+      'missing_message',
+      'message_too_large',
+      'no_matching_rule',
+      'no_matching_rule',
+    ]);
+    expect(progress.last.saved, 1);
+    expect(progress.last.skipped, 6);
+
+    final attempts = _captureEntries(logs, 'rule_evaluated');
+    expect(attempts.map((attempt) => attempt['emailPosition']), [
+      1,
+      1,
+      6,
+      6,
+      7,
+      7,
+    ]);
+    expect(attempts.first, containsPair('ruleId', otherRule.id));
+    expect(attempts.first, containsPair('ruleName', otherRule.name));
+    expect(attempts.first, containsPair('matched', false));
+    expect(attempts.first, containsPair('reason', 'template_mismatch'));
+    expect(attempts.first, containsPair('block', 1));
+    expect(attempts[1], containsPair('ruleId', rule.id));
+    expect(attempts[1], containsPair('matched', true));
+    expect(attempts.last, containsPair('reason', 'invalid_amount'));
+    expect(attempts.last, containsPair('field', 'amount'));
+    expect(
+      logs.join('\n'),
+      isNot(
+        matches(
+          RegExp(
+            r'Private shop|Private template literal|Private different label|'
+            r'Private invalid value|97\.25|Receipt ends\.|test-password',
+          ),
+        ),
+      ),
+    );
+
+    logs.clear();
+    await capture();
+    final duplicate = _captureEntries(logs, 'message_outcome').first;
+    expect(duplicate, containsPair('outcome', 'duplicate'));
+    expect(duplicate, containsPair('ruleId', rule.id));
+    expect(progress.last.duplicates, 1);
+
+    logs.clear();
+    await workspace.syncAccount(_account, rules);
+    expect(_captureEntries(logs, 'message_outcome'), isEmpty);
+    expect(_captureEntries(logs, 'rule_evaluated'), isEmpty);
+    expect(logs.join('\n'), isNot(contains('bank@example.test')));
+  });
+}
+
+List<String> _recordDebugLogs() {
+  final logs = <String>[];
+  final previousDebugPrint = debugPrint;
+  debugPrint = (message, {wrapWidth}) => logs.add(message ?? '');
+  addTearDown(() => debugPrint = previousDebugPrint);
+  return logs;
+}
+
+List<Map<String, dynamic>> _captureEntries(List<String> logs, String event) {
+  final prefix = 'Cointrail DEBUG capture.$event ';
+  return [
+    for (final line in logs)
+      if (line.startsWith(prefix))
+        jsonDecode(line.substring(prefix.length)) as Map<String, dynamic>,
+  ];
 }
 
 Future<ImapSession> _openMailbox(
   List<String> commands,
   Map<int, String> receipts, {
+  String searchUids = '2:22',
+  Map<int, String?> headers = const {},
+  Set<int> oversized = const {},
   ImapProgress? onProgress,
   required void Function() onClose,
 }) {
@@ -138,23 +290,32 @@ Future<ImapSession> _openMailbox(
       if (command == 'EXAMINE INBOX') {
         reply('* OK [UIDVALIDITY 9] In test inbox\r\n');
       } else if (command.startsWith('UID SEARCH')) {
-        reply('* ESEARCH (TAG "$tag") UID ALL 2:22\r\n');
+        reply('* ESEARCH (TAG "$tag") UID ALL $searchUids\r\n');
       } else if (command.startsWith('UID FETCH')) {
         final uids = command.split(' ')[2].split(',').map(int.parse);
         for (final uid in uids) {
           if (command.contains('HEADER.FIELDS')) {
-            final headers = receipts.containsKey(uid)
+            final header = headers.containsKey(uid)
+                ? headers[uid]
+                : receipts.containsKey(uid)
                 ? _receiptHeaders
                 : _receiptHeaders.replaceFirst('bank@', 'other@');
+            if (header == null) continue;
             reply(
               '* $uid FETCH (UID $uid BODY[HEADER.FIELDS (FROM SUBJECT DATE)] '
-              '{${utf8.encode(headers).length}}\r\n$headers)\r\n',
+              '{${utf8.encode(header).length}}\r\n$header)\r\n',
             );
           } else if (command.contains('RFC822.SIZE')) {
-            final size = utf8.encode(receipts[uid]!).length;
+            final body = receipts[uid];
+            final size = oversized.contains(uid)
+                ? 11 * 1024 * 1024
+                : body == null
+                ? 0
+                : utf8.encode(body).length;
             reply('* $uid FETCH (UID $uid RFC822.SIZE $size)\r\n');
           } else if (command.endsWith('(UID BODY.PEEK[])')) {
-            final body = receipts[uid]!;
+            final body = receipts[uid];
+            if (body == null) continue;
             reply(
               '* $uid FETCH (UID $uid BODY[] {${utf8.encode(body).length}}\r\n'
               '$body)\r\n',
