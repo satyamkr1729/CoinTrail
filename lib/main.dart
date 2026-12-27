@@ -159,11 +159,8 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   bool _opening = false;
   bool _deletingTransaction = false;
   bool _active = true;
-  String? _inboxError;
+  bool _inboxLoadFailed = false;
   String? _storageError;
-  String? _syncError;
-  String? _captureSummary;
-  String? _captureError;
   CaptureProgress? _captureProgress;
   bool _syncPending = false;
   Future<void>? _sync;
@@ -236,7 +233,9 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     } catch (error, stack) {
       AppLog.error('workspace.load_failed', error, stack);
       if (!mounted) return;
-      setState(() => _storageError = 'Local storage could not be opened.');
+      const message = 'Local storage could not be opened.';
+      setState(() => _storageError = message);
+      _notice(message, error: true);
     }
     await _loadPage(0, reload: true);
     if (mounted) unawaited(_syncAccounts());
@@ -258,7 +257,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     bool isCurrent() => mounted && request == _request;
     setState(() {
       _loading = account != null;
-      _inboxError = null;
+      _inboxLoadFailed = false;
     });
     if (account == null) return;
     try {
@@ -286,7 +285,8 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     } catch (error, stack) {
       AppLog.error('inbox.load_failed', error, stack, {'page': page + 1});
       if (!mounted || request != _request) return;
-      setState(() => _inboxError = _errorMessage(error));
+      setState(() => _inboxLoadFailed = true);
+      _notice(_errorMessage(error), error: true);
     } finally {
       if (mounted && request == _request) setState(() => _loading = false);
     }
@@ -300,8 +300,6 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
       _uids = [];
       _uidValidity = null;
       _page = 0;
-      _captureSummary = null;
-      _captureError = null;
     });
     await _loadPage(0, reload: true);
   }
@@ -364,7 +362,9 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
       failure ??= 'Saved transactions could not be loaded.';
     } finally {
       _sync = null;
-      if (mounted) setState(() => _syncError = failure);
+      if (mounted && failure != null) {
+        _notice('Import delayed for $failure', error: true);
+      }
     }
   }
 
@@ -424,7 +424,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
       );
     } catch (error, stack) {
       AppLog.error('inbox.message_open_failed', error, stack);
-      if (mounted) _notice(_errorMessage(error));
+      if (mounted) _notice(_errorMessage(error), error: true);
     } finally {
       if (mounted) setState(() => _opening = false);
     }
@@ -576,11 +576,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     final elapsed = Stopwatch()..start();
     AppLog.info('capture.started', {'rules': rules.length});
     var progress = const CaptureProgress(stage: 'Waiting for mailbox sync…');
-    setState(() {
-      _captureProgress = progress;
-      _captureSummary = null;
-      _captureError = null;
-    });
+    setState(() => _captureProgress = progress);
     Map<String, Object> captureStats() => {
       'candidates': ?progress.total,
       'processed': progress.processed,
@@ -616,14 +612,15 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
       failure ??= 'Saved transactions could not be loaded.';
     }
     if (!mounted) return;
-    setState(() {
-      _captureProgress = null;
-      _captureError = failure;
-      _captureSummary = failure == null && progress.total == 0
-          ? 'No emails were sent in this date range.'
-          : 'Saved ${progress.saved} · Already saved ${progress.duplicates}'
-                ' · Skipped ${progress.skipped}';
-    });
+    setState(() => _captureProgress = null);
+    final summary = failure == null && progress.total == 0
+        ? 'No emails were sent in this date range.'
+        : 'Saved ${progress.saved} · Already saved ${progress.duplicates}'
+              ' · Skipped ${progress.skipped}';
+    _notice(
+      failure == null ? summary : '$failure\n$summary',
+      error: failure != null,
+    );
     if (_active && _syncPending) unawaited(_syncAccounts());
   }
 
@@ -679,7 +676,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     } catch (error, stack) {
       AppLog.error('mailbox.disconnect_failed', error, stack);
       if (mounted) {
-        _notice(_errorMessage(error));
+        _notice(_errorMessage(error), error: true);
         await _start();
       }
     } finally {
@@ -687,8 +684,19 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     }
   }
 
-  void _notice(String text) =>
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
+  void _notice(String text, {bool error = false}) {
+    final colors = Theme.of(context).colorScheme;
+    ScaffoldMessenger.of(context).showSnackBar(
+      SnackBar(
+        behavior: SnackBarBehavior.floating,
+        backgroundColor: error ? colors.errorContainer : null,
+        content: Text(
+          text,
+          style: error ? TextStyle(color: colors.onErrorContainer) : null,
+        ),
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -962,14 +970,8 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
           ],
         ],
         const SizedBox(height: 18),
-        if (_storageError case final error?) _status(error, error: true),
-        if (_inboxError case final error?) _status(error, error: true),
-        if (_syncError case final error?)
-          _status('Import delayed for $error', error: true),
-        if (_captureError case final error?) _status(error, error: true),
-        if (_captureSummary case final summary?) _status(summary),
         if (editing != null) ...[
-          _status(
+          Text(
             'Select the original email from ${editing.sender} to edit this rule.',
           ),
           Align(
@@ -986,7 +988,12 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
           ),
         ],
         if (_loading && hasMailbox)
-          _status(_search.isEmpty ? 'Loading inbox…' : 'Searching emails…'),
+          Semantics(
+            liveRegion: true,
+            child: Text(
+              _search.isEmpty ? 'Loading inbox…' : 'Searching emails…',
+            ),
+          ),
         if (_loading || _opening) const LinearProgressIndicator(),
         if (!_loading && !hasMailbox)
           const _Empty(
@@ -994,7 +1001,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
             title: 'Connect a mailbox',
             description: 'Use Add mailbox to connect an IMAP inbox.',
           ),
-        if (!_loading && hasMailbox && _headers.isEmpty && _inboxError == null)
+        if (!_loading && hasMailbox && _headers.isEmpty && !_inboxLoadFailed)
           _Empty(
             icon: Icons.inbox_outlined,
             title: _search.isEmpty ? 'This inbox is empty' : 'No emails match',
@@ -1123,42 +1130,6 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
       if (items.isEmpty) empty else _panel(items),
     ],
   );
-
-  Widget _status(String text, {bool error = false}) {
-    final colors = Theme.of(context).colorScheme;
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 8),
-      child: DecoratedBox(
-        decoration: BoxDecoration(
-          color: error
-              ? colors.errorContainer
-              : colors.primaryContainer.withValues(alpha: 0.46),
-          borderRadius: BorderRadius.circular(12),
-        ),
-        child: Padding(
-          padding: const EdgeInsets.all(12),
-          child: Row(
-            children: [
-              Icon(
-                error ? Icons.error_outline : Icons.info_outline,
-                size: 19,
-                color: error ? colors.onErrorContainer : null,
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Text(
-                  text,
-                  style: error
-                      ? TextStyle(color: colors.onErrorContainer)
-                      : null,
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
-  }
 
   Widget _panel(List<Widget> items) => Card(
     color: Theme.of(context).colorScheme.surfaceContainerLow,

@@ -13,7 +13,8 @@ import 'package:cointrail/workspace.dart';
 import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter/services.dart' show PlatformException;
 import 'package:flutter_test/flutter_test.dart';
-import 'package:material_ui/material_ui.dart' show TextFormField;
+import 'package:material_ui/material_ui.dart'
+    show SnackBar, SnackBarBehavior, TextFormField;
 
 const _account = MailboxAccount(
   id: 'inbox-test-account',
@@ -109,6 +110,42 @@ void main() {
     delayedCleanup.complete(null);
     await tester.pumpAndSettle();
   });
+
+  testWidgets(
+    'an inbox connection error appears briefly and refresh can retry',
+    (tester) async {
+      pendingCacheDirectory = Completer<String?>()..complete(null);
+      final server = _InboxServer();
+      var failConnection = true;
+      const message = 'The IMAP connection timed out.';
+      await tester.pumpWidget(
+        MyApp(
+          openImapSession: (account, password, {onProgress}) async {
+            if (failConnection) throw const ImapException(message);
+            return server.open(account, password, onProgress: onProgress);
+          },
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      final notification = find.widgetWithText(SnackBar, message);
+      expect(notification, findsOneWidget);
+      expect(
+        tester.widget<SnackBar>(notification).behavior,
+        SnackBarBehavior.floating,
+      );
+      expect(find.text('This inbox is empty'), findsNothing);
+
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+      expect(find.text(message), findsNothing);
+
+      failConnection = false;
+      await tester.tap(find.byTooltip('Refresh inbox'));
+      await tester.pumpAndSettle();
+      expect(find.text('1–20 of 45'), findsOneWidget);
+    },
+  );
 
   test(
     'a cache error falls back to IMAP and omits private diagnostics',

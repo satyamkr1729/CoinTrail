@@ -389,11 +389,12 @@ void main() {
 
       releaseSearch.complete();
       await tester.pumpAndSettle();
-      expect(
-        find.text('No emails were sent in this date range.'),
-        findsOneWidget,
-      );
+      const summary = 'No emails were sent in this date range.';
+      expect(find.widgetWithText(SnackBar, summary), findsOneWidget);
       expect(find.byType(NavigationBar), findsOneWidget);
+      await tester.pump(const Duration(seconds: 5));
+      await tester.pumpAndSettle();
+      expect(find.text(summary), findsNothing);
 
       await tester.tap(find.byTooltip('Disconnect mailbox'));
       await tester.pumpAndSettle();
