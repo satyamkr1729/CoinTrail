@@ -15,6 +15,54 @@ TextMark mark(String body, String selection, RuleField field) {
 }
 
 void main() {
+  test('Keeps date and time captures separated on the same line', () {
+    MailMessage email(String timestamp) => MailMessage(
+      header: MailHeader(
+        uid: 1,
+        sender: 'bank@example.test',
+        subject: 'Receipt',
+        date: DateTime.utc(2026, 12, 28),
+      ),
+      body: 'Amount: 280\nMerchant: Northstar Coffee\nPaid on $timestamp',
+      hash: timestamp,
+    );
+
+    final sample = email('2026-12-27 10:23:49');
+    final rule = MailRule.fromSample(
+      name: 'Card payment',
+      sample: sample,
+      marks: [
+        mark(sample.body, '280', RuleField.amount),
+        mark(sample.body, 'Northstar Coffee', RuleField.merchant),
+        mark(sample.body, '2026-12-27', RuleField.transactionDate),
+        mark(sample.body, '10:23:49', RuleField.transactionTime),
+      ],
+    );
+    final restored = MailRule.fromJson(rule.toJson());
+    final examples = [
+      ('2026-12-27 10:23:49', '2026-12-27', '10:23:49'),
+      ('28 Dec 2026 6:40 PM', '28 Dec 2026', '6:40 PM'),
+      ('2026-12-29 unavailable', '2026-12-29', 'unavailable'),
+      ('unavailable 10:23:49', 'unavailable', '10:23:49'),
+      ('28 Dec 2026', '28 Dec 2026', null),
+      ('6:40 PM', null, '6:40 PM'),
+    ];
+    for (final (timestamp, date, time) in examples) {
+      final message = email(timestamp);
+      final values = restored.match(message);
+      expect(values, isNotNull, reason: timestamp);
+      expect(values!.transactionDate, date, reason: timestamp);
+      expect(values.transactionTime, time, reason: timestamp);
+      final marks = restored.recoverMarks(message)!;
+      final captured = {
+        for (final mark in marks)
+          mark.field: message.body.substring(mark.start, mark.end),
+      };
+      expect(captured[RuleField.transactionDate], date, reason: timestamp);
+      expect(captured[RuleField.transactionTime], time, reason: timestamp);
+    }
+  });
+
   test('Saves captured timestamps and independently falls back to sent time', () async {
     const body =
         'Card payment\nAmount: 280\nMerchant: Northstar Coffee\n'
@@ -48,12 +96,12 @@ void main() {
     final store = _RecordingStore();
     final workspace = MailWorkspace(store);
     final cases = [
-      (body, '25/12/2026', '6:40 PM', DateTime.utc(2026, 12, 25, 13, 10)),
+      (body, '25/12/2026', '6:40 PM', DateTime(2026, 12, 25, 18, 40).toUtc()),
       (
         body.replaceFirst('Transaction date: 25/12/2026\n', ''),
         null,
         '6:40 PM',
-        DateTime.utc(2026, 12, 26, 13, 10),
+        DateTime(2026, 12, 26, 18, 40).toUtc(),
       ),
       (
         body.replaceFirst('Transaction time: 6:40 PM\n', ''),
@@ -74,13 +122,13 @@ void main() {
         body.replaceFirst('Transaction date: 25/12/2026', 'Transaction date:'),
         null,
         '6:40 PM',
-        DateTime.utc(2026, 12, 26, 13, 10),
+        DateTime(2026, 12, 26, 18, 40).toUtc(),
       ),
       (
         body.replaceFirst('25/12/2026', 'unavailable'),
         'unavailable',
         '6:40 PM',
-        DateTime.utc(2026, 12, 26, 13, 10),
+        DateTime(2026, 12, 26, 18, 40).toUtc(),
       ),
     ];
     for (final (candidate, date, time, expected) in cases) {

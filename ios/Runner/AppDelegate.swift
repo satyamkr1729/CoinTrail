@@ -82,6 +82,9 @@ private final class CointrailStorage {
         "INSERT OR IGNORE INTO transactions (hash, value) VALUES (?, ?)",
         bindings: [required("hash"), required("value")])
       return sqlite3_changes(try openDatabase()) == 1
+    case "deleteTransaction":
+      try execute("DELETE FROM transactions WHERE hash = ?", bindings: [required("hash")])
+      return nil
     case "readSecret":
       return try readSecret(required("id"))
     case "writeSecret":

@@ -61,6 +61,10 @@ private class LocalStorage(context: Context) : SQLiteOpenHelper(context, "cointr
                 "deleteValue" -> deleteValue(required("key"))
                 "listTransactions" -> listTransactions()
                 "insertTransaction" -> insertTransaction(required("hash"), required("value"))
+                "deleteTransaction" -> {
+                    writableDatabase.delete("transactions", "hash = ?", arrayOf(required("hash")))
+                    null
+                }
                 "readSecret" -> readSecret(required("id"))
                 "writeSecret" -> writeSecret(required("id"), required("password"))
                 "deleteSecret" -> deleteSecret(required("id"))

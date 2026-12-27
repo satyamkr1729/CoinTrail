@@ -177,6 +177,9 @@ class CointrailStore {
       }) ??
       false;
 
+  Future<void> deleteTransaction(String hash) =>
+      channel.invokeMethod<void>('deleteTransaction', {'hash': hash});
+
   Map<String, dynamic> _json(String value) =>
       jsonDecode(value) as Map<String, dynamic>;
 }

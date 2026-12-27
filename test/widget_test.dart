@@ -12,6 +12,69 @@ import 'package:material_ui/material_ui.dart';
 import 'fixtures/sample_mail.dart';
 
 void main() {
+  testWidgets('Deletes a confirmed transaction and updates the daily total', (
+    tester,
+  ) async {
+    final now = DateTime.now();
+    final date = DateTime(now.year, now.month, now.day, 12).toUtc();
+    String receipt(String hash, String merchant, int amount) => jsonEncode(
+      SavedTransaction(
+        hash: hash,
+        subject: 'Receipt',
+        sender: 'bank@example.test',
+        ruleName: 'Card payment',
+        values: RuleValues(amountMinor: amount, merchant: merchant),
+        date: date,
+      ).toJson(),
+    );
+
+    final transactions = {
+      'receipt-to-delete': receipt('receipt-to-delete', 'Bookshop', 8000),
+      'other-receipt': receipt('other-receipt', 'Grocer', 4000),
+    };
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(CointrailStore.channel, (call) async {
+      switch (call.method) {
+        case 'listValues':
+          return <String>[];
+        case 'listTransactions':
+          return transactions.values.toList();
+        case 'deleteTransaction':
+          transactions.remove(call.arguments['hash'] as String);
+          return null;
+        default:
+          throw StateError('Unexpected storage request: ${call.method}');
+      }
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(CointrailStore.channel, null),
+    );
+
+    await tester.pumpWidget(const MyApp());
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Transactions'));
+    await tester.pumpAndSettle();
+    expect(find.text('120.00'), findsOneWidget);
+
+    final delete = find.byTooltip('Delete transaction for Bookshop');
+    await tester.tap(delete);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(transactions, hasLength(2));
+
+    await tester.tap(delete);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Delete'));
+    await tester.pumpAndSettle();
+    expect(transactions.keys, ['other-receipt']);
+    expect(find.text('Bookshop'), findsNothing);
+    expect(find.text('Grocer'), findsOneWidget);
+    expect(find.text('120.00'), findsNothing);
+    expect(find.text('40.00'), findsNWidgets(2));
+  });
+
   testWidgets('Shows Gmail sign-in progress, errors, and the connected inbox', (
     tester,
   ) async {

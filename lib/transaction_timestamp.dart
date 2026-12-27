@@ -1,5 +1,6 @@
 /// Combines labelled values with the date and clock time of the source email.
 /// [sentOffsetMinutes] is the original email's signed offset east of UTC.
+/// A captured time without an explicit offset uses the device's local zone.
 DateTime resolveTransactionTimestamp({
   required DateTime sentAt,
   int? sentOffsetMinutes,
@@ -12,7 +13,8 @@ DateTime resolveTransactionTimestamp({
   final selectedTime = _parseTime(time);
   if (selectedDate == null && selectedTime == null) return sentAt;
 
-  return DateTime.utc(
+  final useDeviceZone = selectedTime != null && selectedTime.offset == null;
+  final wallTime = (useDeviceZone ? DateTime.new : DateTime.utc)(
     selectedDate?.year ?? sentWallTime.year,
     selectedDate?.month ?? sentWallTime.month,
     selectedDate?.day ?? sentWallTime.day,
@@ -21,7 +23,10 @@ DateTime resolveTransactionTimestamp({
     selectedTime?.second ?? sentWallTime.second,
     selectedTime?.millisecond ?? sentWallTime.millisecond,
     selectedTime?.microsecond ?? sentWallTime.microsecond,
-  ).subtract(Duration(minutes: selectedTime?.offset ?? offset));
+  );
+  return useDeviceZone
+      ? wallTime.toUtc()
+      : wallTime.subtract(Duration(minutes: selectedTime?.offset ?? offset));
 }
 
 bool isValidTransactionDate(

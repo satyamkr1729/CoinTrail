@@ -1,6 +1,7 @@
 import 'package:uuid/uuid.dart';
 
 import 'mail_content.dart';
+import 'transaction_timestamp.dart';
 
 enum RuleField {
   amount('Amount'),
@@ -169,6 +170,65 @@ class _RuleBlock {
 
   final List<_RulePart> parts;
   final RegExp pattern;
+  static final _horizontalSpace = RegExp(r'[^\S\r\n]+');
+
+  List<String> captures(RegExpMatch match, MailHeader header) {
+    final values = [
+      for (var index = 0; index < parts.length; index++)
+        match.group(index + 2)!,
+    ];
+    for (var index = 1; index + 1 < parts.length; index++) {
+      final first = parts[index - 1].field;
+      final separator = parts[index].text;
+      if (first?._isTimestamp != true ||
+          _horizontalSpace.stringMatch(separator) != separator ||
+          parts[index + 1].field?._isTimestamp != true) {
+        continue;
+      }
+      // The template allows either timestamp to be absent. When they share a
+      // line, use the timestamp formats to find where the two captures split.
+      final combined = values.getRange(index - 1, index + 2).join();
+      final split = _splitTimestamps(
+        combined,
+        header,
+        dateFirst: first == RuleField.transactionDate,
+      );
+      if (split != null) values.setAll(index - 1, split);
+    }
+    return values;
+  }
+
+  static List<String>? _splitTimestamps(
+    String text,
+    MailHeader header, {
+    required bool dateFirst,
+  }) {
+    final sentAt = header.date ?? DateTime.now();
+    bool valid(String value, {required bool date}) => date
+        ? isValidTransactionDate(
+            value,
+            sentAt: sentAt,
+            sentOffsetMinutes: header.sentOffsetMinutes,
+          )
+        : isValidTransactionTime(value.trim());
+
+    List<String>? firstSplit;
+    List<String>? partlyValid;
+    for (final space in _horizontalSpace.allMatches(text)) {
+      final left = text.substring(0, space.start);
+      final right = text.substring(space.end);
+      if (left.trim().isEmpty || right.trim().isEmpty) continue;
+      final split = [left, space[0]!, right];
+      final leftValid = valid(left, date: dateFirst);
+      final rightValid = valid(right, date: !dateFirst);
+      if (leftValid && rightValid) return split;
+      if (leftValid || rightValid) partlyValid ??= split;
+      firstSplit ??= split;
+    }
+    if (valid(text, date: dateFirst)) return [text, '', ''];
+    if (valid(text, date: !dateFirst)) return ['', '', text];
+    return partlyValid ?? firstSplit;
+  }
 
   static String _pattern(List<_RulePart> parts) {
     // Capture leading indentation and each part so older rules can recover
@@ -390,7 +450,7 @@ class MailRule {
       sample: RuleSample(sample, ordered),
       parts: blocks,
     );
-    final example = rule._captureValues(body, rule._blocks);
+    final example = rule._captureValues(sample, rule._blocks);
     if (example == null ||
         selections.entries.any((entry) => example[entry.key] != entry.value)) {
       throw const FormatException(
@@ -456,19 +516,19 @@ class MailRule {
 
   RuleValues? match(MailMessage message) {
     if (message.header.sender != sender) return null;
-    final primary = _matchValues(message.body, _blocks);
+    final primary = _matchValues(message, _blocks);
     if (primary != null) return primary;
     // Timestamp-only rows can be absent. Keep the other rows and their
     // required captures in the same order and try the complete template first.
     for (final blocks in _timestampFallbacks) {
-      final values = _matchValues(message.body, blocks);
+      final values = _matchValues(message, blocks);
       if (values != null) return values;
     }
     return null;
   }
 
-  RuleValues? _matchValues(String body, List<_RuleBlock> blocks) {
-    final values = _captureValues(body, blocks);
+  RuleValues? _matchValues(MailMessage message, List<_RuleBlock> blocks) {
+    final values = _captureValues(message, blocks);
     if (values == null) return null;
     final amount = values[RuleField.amount];
     final merchant = values[RuleField.merchant];
@@ -484,17 +544,22 @@ class MailRule {
     );
   }
 
-  Map<RuleField, String>? _captureValues(String body, List<_RuleBlock> blocks) {
-    final matches = _matchBlocks(body, blocks);
+  Map<RuleField, String>? _captureValues(
+    MailMessage message,
+    List<_RuleBlock> blocks,
+  ) {
+    final matches = _matchBlocks(message.body, blocks);
     if (matches == null) return null;
 
     final values = <RuleField, String>{};
     for (var block = 0; block < blocks.length; block++) {
-      final parts = blocks[block].parts;
+      final ruleBlock = blocks[block];
+      final captures = ruleBlock.captures(matches[block], message.header);
+      final parts = ruleBlock.parts;
       for (var index = 0; index < parts.length; index++) {
         final field = parts[index].field;
         if (field == null) continue;
-        final value = matches[block].group(index + 2)!.trim();
+        final value = captures[index].trim();
         if (value.isEmpty && !field._isTimestamp) return null;
         if (value.isNotEmpty) values[field] = value;
       }
@@ -514,9 +579,11 @@ class MailRule {
         marks.add(TextMark(previousEnd, match.start, RuleField.ignore));
       }
       var offset = match.start + match.group(1)!.length;
-      final parts = _blocks[block].parts;
+      final ruleBlock = _blocks[block];
+      final parts = ruleBlock.parts;
+      final captures = ruleBlock.captures(match, message.header);
       for (var index = 0; index < parts.length; index++) {
-        final text = match.group(index + 2)!;
+        final text = captures[index];
         if (parts[index].field case final field?) {
           final value = text.trim();
           if (value.isEmpty && !field._isTimestamp) return null;

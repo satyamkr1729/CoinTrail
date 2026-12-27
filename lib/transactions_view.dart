@@ -9,12 +9,14 @@ class TransactionsView extends StatelessWidget {
     required this.transactions,
     required this.selectedMonth,
     required this.onMonthSelected,
+    required this.onDeleteTransaction,
     this.storageError,
   });
 
   final List<SavedTransaction> transactions;
   final DateTime? selectedMonth;
   final ValueChanged<DateTime> onMonthSelected;
+  final ValueChanged<SavedTransaction>? onDeleteTransaction;
   final String? storageError;
 
   @override
@@ -85,7 +87,11 @@ class TransactionsView extends StatelessWidget {
             ),
           ),
         for (final day in byDay.entries)
-          _TransactionDay(day: day.key, transactions: day.value),
+          _TransactionDay(
+            day: day.key,
+            transactions: day.value,
+            onDeleteTransaction: onDeleteTransaction,
+          ),
       ],
     );
   }
@@ -97,10 +103,15 @@ class TransactionsView extends StatelessWidget {
 }
 
 class _TransactionDay extends StatelessWidget {
-  const _TransactionDay({required this.day, required this.transactions});
+  const _TransactionDay({
+    required this.day,
+    required this.transactions,
+    required this.onDeleteTransaction,
+  });
 
   final DateTime day;
   final List<SavedTransaction> transactions;
+  final ValueChanged<SavedTransaction>? onDeleteTransaction;
 
   @override
   Widget build(BuildContext context) {
@@ -177,9 +188,22 @@ class _TransactionDay extends StatelessWidget {
                         ),
                       ].join('\n'),
                     ),
-                    trailing: Text(
-                      transaction.values.amount,
-                      style: const TextStyle(fontWeight: FontWeight.w700),
+                    trailing: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Text(
+                          transaction.values.amount,
+                          style: const TextStyle(fontWeight: FontWeight.w700),
+                        ),
+                        IconButton(
+                          tooltip:
+                              'Delete transaction for ${transaction.values.merchant}',
+                          onPressed: onDeleteTransaction == null
+                              ? null
+                              : () => onDeleteTransaction!(transaction),
+                          icon: const Icon(Icons.delete_outline),
+                        ),
+                      ],
                     ),
                   ),
                 ],

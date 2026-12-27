@@ -49,6 +49,7 @@ void main() {
               transactions: transactions,
               selectedMonth: selectedMonth,
               onMonthSelected: (month) => setState(() => selectedMonth = month),
+              onDeleteTransaction: null,
             ),
           ),
         ),

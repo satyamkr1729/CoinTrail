@@ -149,6 +149,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   int _request = 0;
   bool _loading = true;
   bool _opening = false;
+  bool _deletingTransaction = false;
   bool _active = true;
   String? _inboxError;
   String? _storageError;
@@ -282,7 +283,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   }
 
   Future<void> _syncAccounts() {
-    if (_captureProgress != null) {
+    if (_captureProgress != null || _deletingTransaction) {
       _syncPending = true;
       return Future.value();
     }
@@ -457,6 +458,48 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   Future<void> _reloadTransactions() async {
     final transactions = await widget.store.transactions();
     if (mounted) setState(() => _transactions = transactions);
+  }
+
+  Future<void> _deleteTransaction(SavedTransaction transaction) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Delete transaction?'),
+        content: Text(
+          'Remove the ${transaction.values.amount} transaction for '
+          '${transaction.values.merchant}? You can capture it again from the email.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Delete'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    setState(() => _deletingTransaction = true);
+    try {
+      await _sync;
+      await widget.store.deleteTransaction(transaction.hash);
+      if (!mounted) return;
+      setState(() {
+        _transactions = _transactions
+            .where((item) => item.hash != transaction.hash)
+            .toList();
+      });
+    } catch (_) {
+      if (mounted) _notice('The transaction could not be deleted. Try again.');
+    } finally {
+      if (mounted) {
+        setState(() => _deletingTransaction = false);
+        if (_active && _syncPending) unawaited(_syncAccounts());
+      }
+    }
   }
 
   Future<void> _captureTransactions() async {
@@ -654,6 +697,9 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
               selectedMonth: _selectedTransactionMonth,
               onMonthSelected: (month) =>
                   setState(() => _selectedTransactionMonth = month),
+              onDeleteTransaction: _deletingTransaction
+                  ? null
+                  : _deleteTransaction,
               storageError: _storageError,
             ),
             _ => _inboxView(),
@@ -662,7 +708,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
       ),
       bottomNavigationBar: NavigationBar(
         selectedIndex: _tab,
-        onDestinationSelected: _opening
+        onDestinationSelected: _opening || _deletingTransaction
             ? null
             : (index) => setState(() {
                 _tab = index;

@@ -10,13 +10,13 @@ Standalone Flutter test app for turning bank and wallet emails into structured t
 
 Use **Rules → Edit** to reopen the original email and change its labels or ignored text. Rules created before the app saved email samples ask you to select the original message in the inbox once. Saving changes keeps the existing rule and stores the sample on the device.
 
-**Transaction date** and **Transaction time** are optional labels. An invalid selection shows a warning on its label and uses the corresponding part of the email's sent timestamp when saving a transaction. Cointrail reads ambiguous numeric dates as day-first and uses the email's original time zone unless the selected time includes an offset.
+**Transaction date** and **Transaction time** are optional labels. An invalid selection shows a warning on its label and uses the corresponding part of the email's sent timestamp when saving a transaction. Cointrail reads ambiguous numeric dates as day-first. A valid transaction time uses its explicit offset when supplied and the device's time zone otherwise.
 
 ## Capture and view transactions
 
 In **Inbox**, select a connected mailbox and choose **Capture transactions**. Pick an inclusive range of email sent dates. Cointrail searches the mailbox for that period and shows its progress while applying your rules. Rules can assign a different transaction date from the email body. Repeating a capture preserves existing entries and saves any missing matches.
 
-In **Transactions**, select a month and year to see entries grouped by device-local date. The total beside each date sums its debits. Credits remain visible in the list. Amounts are stored as exact hundredths and displayed to two decimal places.
+In **Transactions**, select a month and year to see entries grouped by device-local date. The total beside each date sums its debits. Credits remain visible in the list. Amounts are stored as exact hundredths and displayed to two decimal places. Use the delete button beside a transaction to remove its local record. You can capture it again from its email.
 
 ## Connect a mailbox
 
