@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:cointrail/imap.dart';
+import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
@@ -46,6 +47,10 @@ void main() {
   });
 
   test('returns a safe sign-in error when diagnostics end in braces', () async {
+    final logs = <String>[];
+    final previousDebugPrint = debugPrint;
+    debugPrint = (message, {wrapWidth}) => logs.add(message ?? '');
+    addTearDown(() => debugPrint = previousDebugPrint);
     final server = StreamController<Uint8List>();
     void reply(String line) {
       server.add(Uint8List.fromList(ascii.encode(line)));
@@ -70,6 +75,11 @@ void main() {
         ),
       ),
     );
+    expect(logs.single, contains('Cointrail ERROR imap.command_failed'));
+    expect(logs.single, contains('"operation":"LOGIN"'));
+    expect(logs.single, contains('ImapAuthenticationFailed'));
+    expect(logs.single, isNot(contains('private-app-password')));
+    expect(logs.single, isNot(contains('private-user@example.test')));
   });
 
   test(

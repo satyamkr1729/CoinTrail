@@ -5,6 +5,7 @@ import 'dart:isolate';
 import 'dart:math' as math;
 import 'dart:typed_data';
 
+import 'app_log.dart';
 import 'mail_content.dart';
 
 class MailboxAccount {
@@ -96,6 +97,9 @@ class ImapSession {
     caseSensitive: false,
   );
   static final _literalMarker = RegExp(r'\{(\d+)\+?\}$');
+  static final _commandName = RegExp(
+    r'^(?:UID (?:SEARCH|FETCH)|LOGIN|EXAMINE)\b',
+  );
 
   final _ImapReader _reader;
   final void Function(List<int>) _write;
@@ -132,15 +136,18 @@ class ImapSession {
           throw TimeoutException('Connecting to the IMAP server timed out.');
         },
       );
-    } on TlsException {
+    } on TlsException catch (error, stack) {
+      AppLog.error('imap.connect_failed', error, stack);
       throw const ImapException(
         'Could not establish a trusted TLS connection to this IMAP server.',
       );
-    } on SocketException {
+    } on SocketException catch (error, stack) {
+      AppLog.error('imap.connect_failed', error, stack);
       throw const ImapException(
         'Could not reach the IMAP server. Check your connection, server address, and TLS port.',
       );
-    } on TimeoutException {
+    } on TimeoutException catch (error, stack) {
+      AppLog.error('imap.connect_failed', error, stack);
       throw const ImapException('The IMAP connection timed out.');
     }
     return openTransport(
@@ -167,13 +174,16 @@ class ImapSession {
       await session
           ._openInbox(username, password, onProgress)
           .timeout(_signInTimeout);
+      AppLog.debug('imap.inbox_opened');
       return session;
-    } on TimeoutException {
+    } on TimeoutException catch (error, stack) {
+      AppLog.error('imap.open_inbox_failed', error, stack);
       session.close();
       throw const ImapException(
         'The IMAP server did not finish signing in and opening the inbox in time.',
       );
-    } on SocketException {
+    } on SocketException catch (error, stack) {
+      AppLog.error('imap.open_inbox_failed', error, stack);
       session.close();
       throw const ImapException('The IMAP connection was interrupted.');
     } catch (_) {
@@ -387,12 +397,19 @@ class ImapSession {
         failure,
         literalLimit,
       ).timeout(_commandTimeout);
-    } on TimeoutException {
-      close();
-      throw const ImapException('The IMAP server stopped responding.');
-    } on SocketException {
-      close();
-      throw const ImapException('The IMAP connection was interrupted.');
+    } catch (error, stack) {
+      AppLog.error('imap.command_failed', error, stack, {
+        'operation': _commandName.stringMatch(command) ?? 'unknown',
+      });
+      if (error is TimeoutException) {
+        close();
+        throw const ImapException('The IMAP server stopped responding.');
+      }
+      if (error is SocketException) {
+        close();
+        throw const ImapException('The IMAP connection was interrupted.');
+      }
+      rethrow;
     } finally {
       _commandRunning = false;
     }

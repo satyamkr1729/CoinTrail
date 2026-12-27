@@ -7,6 +7,7 @@ import android.database.sqlite.SQLiteOpenHelper
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import android.util.Base64
+import android.util.Log
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodCall
@@ -71,9 +72,11 @@ private class LocalStorage(context: Context) : SQLiteOpenHelper(context, "cointr
                 else -> return result.notImplemented()
             }
             result.success(response)
-        } catch (_: IllegalArgumentException) {
+        } catch (error: IllegalArgumentException) {
+            Log.e("CointrailStorage", "operation=${call.method} code=invalid_arguments type=${error.javaClass.simpleName}")
             result.error("invalid_arguments", "Invalid local storage arguments.", null)
-        } catch (_: Exception) {
+        } catch (error: Exception) {
+            Log.e("CointrailStorage", "operation=${call.method} code=storage_error type=${error.javaClass.simpleName}")
             result.error("storage_error", "Local storage could not complete this operation.", null)
         }
     }

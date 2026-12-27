@@ -1,5 +1,6 @@
 import 'package:material_ui/material_ui.dart';
 
+import 'app_log.dart';
 import 'mail_content.dart';
 import 'rules.dart';
 import 'transaction_timestamp.dart';
@@ -43,18 +44,17 @@ class _MessagePageState extends State<MessagePage> {
   }
 
   void _testRules() {
-    final rules =
-        {
-          for (final rule in [...widget.rules, ..._addedRules]) rule.id: rule,
-        }.values.where(
-          (rule) =>
-              rule.sender == widget.message.header.sender.trim().toLowerCase(),
-        );
+    final saved = {
+      for (final rule in [...widget.rules, ..._addedRules]) rule.id: rule,
+    }.values;
+    final sender = widget.message.header.sender.trim().toLowerCase();
+    final rules = saved.where((rule) => rule.sender == sender).toList();
     Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (context) => _RulePreviewPage(
           message: widget.message,
-          rules: rules.toList(),
+          rules: rules,
+          skippedSenders: saved.length - rules.length,
           onSave: widget.onSaveTransaction,
         ),
       ),
@@ -253,6 +253,7 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
         previous: widget.previous,
       );
     } on FormatException catch (error) {
+      AppLog.debug('rule.validation_failed', {'labels': _marks.length});
       setState(() => _error = error.message.toString());
       return;
     }
@@ -264,7 +265,8 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
     try {
       await widget.onSave(rule);
       if (mounted) Navigator.of(context).pop(rule);
-    } catch (_) {
+    } catch (error, stack) {
+      AppLog.error('rule.save_failed', error, stack);
       if (mounted) {
         setState(() {
           _saving = false;
@@ -472,11 +474,13 @@ class _RulePreviewPage extends StatefulWidget {
   const _RulePreviewPage({
     required this.message,
     required this.rules,
+    required this.skippedSenders,
     required this.onSave,
   });
 
   final MailMessage message;
   final List<MailRule> rules;
+  final int skippedSenders;
   final Future<bool> Function(MailRule rule, RuleValues values) onSave;
 
   @override
@@ -484,13 +488,50 @@ class _RulePreviewPage extends StatefulWidget {
 }
 
 class _RulePreviewPageState extends State<_RulePreviewPage> {
-  late final _results = [
-    for (final rule in widget.rules)
-      (rule: rule, values: rule.match(widget.message)),
-  ];
+  static int _nextRun = 0;
+  late final _results = _evaluateRules();
   String? _savingRule;
   bool _alreadySaved = false;
   String? _notice;
+
+  List<({MailRule rule, RuleValues? values})> _evaluateRules() {
+    final run = ++_nextRun;
+    final elapsed = Stopwatch()..start();
+    AppLog.info('rules.test_started', {
+      'run': run,
+      'candidates': widget.rules.length,
+      'skippedOtherSenders': widget.skippedSenders,
+    });
+    final results = <({MailRule rule, RuleValues? values})>[];
+    for (final (index, rule) in widget.rules.indexed) {
+      final position = index + 1;
+      final context = {'run': run, 'rule': position};
+      try {
+        final values = rule.match(
+          widget.message,
+          trace: AppLog.debugEnabled
+              ? (event, fields) =>
+                    AppLog.debug('rules.test_$event', {...context, ...fields})
+              : null,
+        );
+        AppLog.debug('rules.test_rule_completed', {
+          ...context,
+          'matched': values != null,
+        });
+        results.add((rule: rule, values: values));
+      } catch (error, stack) {
+        AppLog.error('rules.test_rule_failed', error, stack, context);
+        rethrow;
+      }
+    }
+    AppLog.info('rules.test_completed', {
+      'run': run,
+      'checked': results.length,
+      'matched': results.where((result) => result.values != null).length,
+      'elapsedMs': elapsed.elapsedMilliseconds,
+    });
+    return results;
+  }
 
   Future<void> _save(MailRule rule, RuleValues values) async {
     setState(() {
@@ -506,7 +547,8 @@ class _RulePreviewPageState extends State<_RulePreviewPage> {
             ? 'Transaction saved.'
             : 'This email already has a saved transaction.';
       });
-    } catch (_) {
+    } catch (error, stack) {
+      AppLog.error('transaction.manual_save_failed', error, stack);
       if (mounted) {
         setState(() => _notice = 'Couldn’t save the transaction. Try again.');
       }

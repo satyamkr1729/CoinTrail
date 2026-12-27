@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart' show ThemeMode;
 
+import 'app_log.dart';
 import 'imap.dart';
 import 'mail_content.dart';
 import 'rules.dart';
@@ -249,7 +250,8 @@ class MailWorkspace {
           secret,
           InboxCursor(session.uidValidity, lastUid),
         );
-      } on Exception {
+      } on Exception catch (error, stack) {
+        AppLog.error('mailbox.store_failed', error, stack);
         throw const FormatException(
           'Sign-in succeeded, but Cointrail could not save the mailbox on this device.',
         );
@@ -295,6 +297,7 @@ class MailWorkspace {
     try {
       showStage('Searching for emails…');
       final uids = await session.searchSentDateRange(start, end);
+      AppLog.debug('capture.search_completed', {'candidates': uids.length});
       var processed = 0;
       var saved = 0;
       var duplicates = 0;
@@ -334,6 +337,7 @@ class MailWorkspace {
 
   Future<void> syncAccount(MailboxAccount account, List<MailRule> rules) async {
     if (rules.isEmpty) return;
+    final elapsed = Stopwatch()..start();
     final bySender = _rulesBySender(rules);
     final session = await connect(account);
     try {
@@ -346,15 +350,30 @@ class MailWorkspace {
       if (!sameInbox) {
         await store.saveCursor(account.id, InboxCursor(session.uidValidity, 0));
       }
+      var saved = 0;
       await _scan(
         session,
         uids,
         bySender,
+        onOutcome: (outcome) {
+          if (outcome == _CaptureOutcome.saved) saved++;
+        },
         onBatch: (lastUid) => store.saveCursor(
           account.id,
           InboxCursor(session.uidValidity, lastUid),
         ),
       );
+      final stats = {
+        'candidates': uids.length,
+        'saved': saved,
+        'checkpointReset': !sameInbox,
+        'elapsedMs': elapsed.elapsedMilliseconds,
+      };
+      if (uids.isEmpty && sameInbox) {
+        AppLog.debug('sync.completed', stats);
+      } else {
+        AppLog.info('sync.completed', stats);
+      }
     } finally {
       session.close();
     }

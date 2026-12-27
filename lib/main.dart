@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:crypto/crypto.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'app_log.dart';
 import 'imap.dart';
 import 'mail_content.dart';
 import 'rule_editor.dart';
@@ -45,8 +46,9 @@ class _MyAppState extends State<MyApp> {
     var mode = ThemeMode.system;
     try {
       mode = await widget.store.themeMode();
-    } catch (_) {
+    } catch (error, stack) {
       // Follow the device appearance when the preference cannot be read.
+      AppLog.error('appearance.load_failed', error, stack);
     }
     if (!mounted) return;
     setState(() {
@@ -204,6 +206,11 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
         widget.store.rules(),
         widget.store.transactions(),
       ).wait;
+      AppLog.info('workspace.loaded', {
+        'mailboxes': accounts.length,
+        'rules': rules.length,
+        'transactions': transactions.length,
+      });
       if (!mounted) return;
       setState(() {
         _accounts = accounts;
@@ -216,7 +223,8 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
         _page = 0;
         _storageError = null;
       });
-    } catch (_) {
+    } catch (error, stack) {
+      AppLog.error('workspace.load_failed', error, stack);
       if (!mounted) return;
       setState(() => _storageError = 'Local storage could not be opened.');
     }
@@ -250,6 +258,11 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
       } finally {
         session.close();
       }
+      AppLog.debug('inbox.page_loaded', {
+        'page': page + 1,
+        'headers': headers.length,
+        'mailboxMessages': uids.length,
+      });
       if (!mounted || request != _request) return;
       setState(() {
         _headers = headers;
@@ -257,7 +270,8 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
         _uidValidity = validity;
         _page = page;
       });
-    } catch (error) {
+    } catch (error, stack) {
+      AppLog.error('inbox.load_failed', error, stack, {'page': page + 1});
       if (!mounted || request != _request) return;
       setState(() => _inboxError = _errorMessage(error));
     } finally {
@@ -308,12 +322,14 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
         if (!mounted) return;
         try {
           await _workspace.syncAccount(account, rules);
-        } catch (error) {
+        } catch (error, stack) {
+          AppLog.error('sync.mailbox_failed', error, stack);
           failure ??= '${account.username}: ${_errorMessage(error)}';
         }
       }
       if (mounted) await _reloadTransactions();
-    } catch (_) {
+    } catch (error, stack) {
+      AppLog.error('sync.transactions_reload_failed', error, stack);
       failure ??= 'Saved transactions could not be loaded.';
     } finally {
       _sync = null;
@@ -369,13 +385,19 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
                 rule,
                 values,
               );
+              AppLog.info('transaction.manual_save_completed', {
+                'inserted': inserted,
+                'dateCaptured': values.transactionDate != null,
+                'timeCaptured': values.transactionTime != null,
+              });
               await _reloadTransactions();
               return inserted;
             },
           ),
         ),
       );
-    } catch (error) {
+    } catch (error, stack) {
+      AppLog.error('inbox.message_open_failed', error, stack);
       if (mounted) _notice(_errorMessage(error));
     } finally {
       if (mounted) setState(() => _opening = false);
@@ -385,6 +407,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   Future<void> _saveRule(MailRule rule) async {
     await widget.store.saveRule(rule);
     final rules = await widget.store.rules();
+    AppLog.info('rule.saved', {'rules': rules.length});
     if (mounted) {
       setState(() => _rules = rules);
       final running = _sync;
@@ -449,8 +472,10 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     try {
       await widget.store.deleteRule(rule);
       final rules = await widget.store.rules();
+      AppLog.info('rule.deleted', {'rules': rules.length});
       if (mounted) setState(() => _rules = rules);
-    } catch (error) {
+    } catch (error, stack) {
+      AppLog.error('rule.delete_failed', error, stack);
       if (mounted) _notice(_errorMessage(error));
     }
   }
@@ -486,13 +511,15 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     try {
       await _sync;
       await widget.store.deleteTransaction(transaction.hash);
+      AppLog.info('transaction.deleted');
       if (!mounted) return;
       setState(() {
         _transactions = _transactions
             .where((item) => item.hash != transaction.hash)
             .toList();
       });
-    } catch (_) {
+    } catch (error, stack) {
+      AppLog.error('transaction.delete_failed', error, stack);
       if (mounted) _notice('The transaction could not be deleted. Try again.');
     } finally {
       if (mounted) {
@@ -520,12 +547,22 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     if (range == null || !mounted || _account != account) return;
 
     final rules = List.of(_rules);
+    final elapsed = Stopwatch()..start();
+    AppLog.info('capture.started', {'rules': rules.length});
     var progress = const CaptureProgress(stage: 'Waiting for mailbox sync…');
     setState(() {
       _captureProgress = progress;
       _captureSummary = null;
       _captureError = null;
     });
+    Map<String, Object> captureStats() => {
+      'candidates': ?progress.total,
+      'processed': progress.processed,
+      'saved': progress.saved,
+      'duplicates': progress.duplicates,
+      'skipped': progress.skipped,
+      'elapsedMs': elapsed.elapsedMilliseconds,
+    };
     String? failure;
     try {
       await _sync;
@@ -540,13 +577,16 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
           if (mounted) setState(() => _captureProgress = update);
         },
       );
-    } catch (error) {
+      AppLog.info('capture.completed', captureStats());
+    } catch (error, stack) {
+      AppLog.error('capture.failed', error, stack, captureStats());
       failure = _errorMessage(error);
     }
     if (!mounted) return;
     try {
       await _reloadTransactions();
-    } catch (_) {
+    } catch (error, stack) {
+      AppLog.error('capture.transactions_reload_failed', error, stack);
       failure ??= 'Saved transactions could not be loaded.';
     }
     if (!mounted) return;
@@ -571,6 +611,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
       ),
     );
     if (account == null || !mounted) return;
+    AppLog.info('mailbox.connected');
     setState(() => _accounts = [..._accounts, account]);
     _notice('Mailbox connected.');
     await _switchMailbox(account);
@@ -605,8 +646,10 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
       });
       await _sync;
       await widget.store.removeAccount(account);
+      AppLog.info('mailbox.disconnected');
       if (mounted) await _switchMailbox(_accounts.firstOrNull);
-    } catch (error) {
+    } catch (error, stack) {
+      AppLog.error('mailbox.disconnect_failed', error, stack);
       if (mounted) {
         _notice(_errorMessage(error));
         await _start();
@@ -665,7 +708,8 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
               onSelected: (mode) async {
                 try {
                   await widget.onThemeModeChanged?.call(mode);
-                } catch (_) {
+                } catch (error, stack) {
+                  AppLog.error('appearance.save_failed', error, stack);
                   if (mounted) {
                     _notice('Could not save the appearance setting.');
                   }
@@ -1170,7 +1214,8 @@ class _AddMailboxDialogState extends State<_AddMailboxDialog> {
         },
       );
       if (mounted) Navigator.pop(context, account);
-    } catch (error) {
+    } catch (error, stack) {
+      AppLog.error('mailbox.connect_failed', error, stack);
       if (!mounted) return;
       setState(() {
         _error = _errorMessage(error);

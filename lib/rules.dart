@@ -3,6 +3,11 @@ import 'package:uuid/uuid.dart';
 import 'mail_content.dart';
 import 'transaction_timestamp.dart';
 
+typedef RuleMatchTrace = void Function(
+  String event,
+  Map<String, Object> fields,
+);
+
 enum RuleField {
   amount('Amount'),
   merchant('Merchant / counterparty'),
@@ -230,13 +235,13 @@ class _RuleBlock {
     return partlyValid ?? firstSplit;
   }
 
-  static String _pattern(List<_RulePart> parts) {
+  static String _pattern(List<_RulePart> parts, {int? partCount}) {
     // Capture leading indentation and each part so older rules can recover
     // their field positions from an email that matches the saved template.
     final pattern = StringBuffer(
       parts.first.field != null ? r'^([ \t]*)' : '()',
     );
-    for (var index = 0; index < parts.length; index++) {
+    for (var index = 0; index < (partCount ?? parts.length); index++) {
       final part = parts[index];
       if (part.field case final field?) {
         final count = field._isTimestamp ? '*' : '+';
@@ -268,6 +273,48 @@ class _RuleBlock {
       pattern.write(')');
     }
     return pattern.toString();
+  }
+
+  Map<String, Object> locateMismatch(String body, int offset, int line) {
+    // Find the longest prefix the actual template can match from this offset.
+    // Prefixes retain the full template's whitespace and field-boundary rules.
+    var matchedParts = 0;
+    var failedParts = parts.length;
+    RegExpMatch? prefix;
+    while (matchedParts + 1 < failedParts) {
+      final count = (matchedParts + failedParts) ~/ 2;
+      final candidate = RegExp(
+        _pattern(parts, partCount: count),
+        multiLine: true,
+        unicode: true,
+      ).allMatches(body, offset).firstOrNull;
+      if (candidate == null) {
+        failedParts = count;
+      } else {
+        matchedParts = count;
+        prefix = candidate;
+      }
+    }
+    final before = parts
+        .take(matchedParts)
+        .map((part) => part.field)
+        .nonNulls
+        .lastOrNull;
+    final after = parts
+        .skip(matchedParts + 1)
+        .map((part) => part.field)
+        .nonNulls
+        .firstOrNull;
+    final expected = parts[matchedParts];
+    return {
+      'part': matchedParts + 1,
+      'expected': expected.field?.name ?? expected.text,
+      'searchFromLine': line,
+      if (prefix != null)
+        'prefixEndLine': _lineAt(body, offset, prefix.end, line),
+      if (before != null) 'afterField': before.name,
+      if (after != null) 'beforeField': after.name,
+    };
   }
 
   List<_RulePart>? omitTimestampRows(Set<RuleField> omitted) {
@@ -312,6 +359,14 @@ class _RuleBlock {
     _trimBlockEdges(result);
     return result;
   }
+}
+
+int _lineAt(String body, int offset, int end, int line) {
+  for (final newline in '\n'.allMatches(body, offset)) {
+    if (newline.start >= end) break;
+    line++;
+  }
+  return line;
 }
 
 void _trimBlockEdges(List<_RulePart> parts) {
@@ -468,13 +523,15 @@ class MailRule {
   final List<_RuleBlock> _blocks;
   late final _timestampFallbacks = _buildTimestampFallbacks();
 
-  List<List<_RuleBlock>> _buildTimestampFallbacks() {
+  List<({List<_RuleBlock> blocks, Set<RuleField> omitted})>
+  _buildTimestampFallbacks() {
     final fields = {
       for (final block in _blocks)
         for (final part in block.parts)
           if (part.field case final field? when field._isTimestamp) field,
     };
-    final alternatives = <List<_RuleBlock>>[];
+    final alternatives =
+        <({List<_RuleBlock> blocks, Set<RuleField> omitted})>[];
     for (final omitted in [
       for (final field in fields) {field},
       if (fields.length > 1) fields,
@@ -490,7 +547,7 @@ class MailRule {
           if (reduced.isNotEmpty) blocks.add(_RuleBlock(reduced));
         }
       }
-      if (changed) alternatives.add(blocks);
+      if (changed) alternatives.add((blocks: blocks, omitted: omitted));
     }
     return alternatives;
   }
@@ -514,27 +571,52 @@ class MailRule {
     ],
   };
 
-  RuleValues? match(MailMessage message) {
-    if (message.header.sender != sender) return null;
-    final primary = _matchValues(message, _blocks);
+  RuleValues? match(MailMessage message, {RuleMatchTrace? trace}) {
+    final sameSender = message.header.sender == sender;
+    trace?.call('sender_checked', {'matched': sameSender});
+    if (!sameSender) return null;
+    trace?.call('template_started', {'blocks': _blocks.length});
+    final primary = _matchValues(message, _blocks, trace: trace);
     if (primary != null) return primary;
     // Timestamp-only rows can be absent. Keep the other rows and their
     // required captures in the same order and try the complete template first.
-    for (final blocks in _timestampFallbacks) {
-      final values = _matchValues(message, blocks);
+    for (final (:blocks, :omitted) in _timestampFallbacks) {
+      trace?.call('timestamp_fallback_started', {
+        'omitTimestampRowsFor': [for (final field in omitted) field.name],
+        'blocks': blocks.length,
+      });
+      final values = _matchValues(message, blocks, trace: trace);
       if (values != null) return values;
     }
     return null;
   }
 
-  RuleValues? _matchValues(MailMessage message, List<_RuleBlock> blocks) {
-    final values = _captureValues(message, blocks);
+  RuleValues? _matchValues(
+    MailMessage message,
+    List<_RuleBlock> blocks, {
+    RuleMatchTrace? trace,
+  }) {
+    final values = _captureValues(message, blocks, trace: trace);
     if (values == null) return null;
     final amount = values[RuleField.amount];
     final merchant = values[RuleField.merchant];
-    if (amount == null || merchant == null) return null;
+    if (amount == null || merchant == null) {
+      trace?.call('field_rejected', {
+        'field': amount == null
+            ? RuleField.amount.name
+            : RuleField.merchant.name,
+        'reason': 'required_field_missing',
+      });
+      return null;
+    }
     final amountMinor = parseAmountMinor(amount);
-    if (amountMinor == null) return null;
+    if (amountMinor == null) {
+      trace?.call('field_rejected', {
+        'field': RuleField.amount.name,
+        'reason': 'invalid_amount',
+      });
+      return null;
+    }
     return RuleValues(
       amountMinor: amountMinor,
       merchant: merchant,
@@ -546,9 +628,10 @@ class MailRule {
 
   Map<RuleField, String>? _captureValues(
     MailMessage message,
-    List<_RuleBlock> blocks,
-  ) {
-    final matches = _matchBlocks(message.body, blocks);
+    List<_RuleBlock> blocks, {
+    RuleMatchTrace? trace,
+  }) {
+    final matches = _matchBlocks(message.body, blocks, trace: trace);
     if (matches == null) return null;
 
     final values = <RuleField, String>{};
@@ -560,8 +643,40 @@ class MailRule {
         final field = parts[index].field;
         if (field == null) continue;
         final value = captures[index].trim();
-        if (value.isEmpty && !field._isTimestamp) return null;
+        if (value.isEmpty && !field._isTimestamp) {
+          trace?.call('field_rejected', {
+            'block': block + 1,
+            'field': field.name,
+            'reason': 'empty_capture',
+          });
+          return null;
+        }
         if (value.isNotEmpty) values[field] = value;
+        if (trace != null && field._isTimestamp) {
+          final result = switch (field) {
+            _ when value.isEmpty => 'missing',
+            RuleField.transactionDate
+                when !isValidTransactionDate(
+                  value,
+                  sentAt: message.header.date ?? DateTime.now(),
+                  sentOffsetMinutes: message.header.sentOffsetMinutes,
+                ) =>
+              'invalid_format',
+            RuleField.transactionTime when !isValidTransactionTime(value) =>
+              'invalid_format',
+            _ => 'valid',
+          };
+          trace('timestamp_checked', {
+            'block': block + 1,
+            'field': field.name,
+            'result': result,
+          });
+        } else {
+          trace?.call('field_captured', {
+            'block': block + 1,
+            'field': field.name,
+          });
+        }
       }
     }
     return values;
@@ -602,13 +717,33 @@ class MailRule {
     return marks;
   }
 
-  List<RegExpMatch>? _matchBlocks(String body, List<_RuleBlock> blocks) {
+  List<RegExpMatch>? _matchBlocks(
+    String body,
+    List<_RuleBlock> blocks, {
+    RuleMatchTrace? trace,
+  }) {
     final matches = <RegExpMatch>[];
     var offset = 0;
-    for (final block in blocks) {
+    var line = 1;
+    for (final (index, block) in blocks.indexed) {
       final candidates = block.pattern.allMatches(body, offset).iterator;
-      if (!candidates.moveNext()) return null;
+      if (!candidates.moveNext()) {
+        trace?.call('block_failed', {
+          'block': index + 1,
+          ...block.locateMismatch(body, offset, line),
+        });
+        return null;
+      }
       final match = candidates.current;
+      if (trace != null) {
+        final fromLine = _lineAt(body, offset, match.start, line);
+        line = _lineAt(body, match.start, match.end, fromLine);
+        trace('block_matched', {
+          'block': index + 1,
+          'fromLine': fromLine,
+          'toLine': line,
+        });
+      }
       matches.add(match);
       offset = match.end;
     }

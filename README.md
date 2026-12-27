@@ -93,3 +93,15 @@ flutter run -d <device-id>
 ```
 
 During `flutter run`, press `r` for hot reload, `R` for hot restart, or `q` to quit. In a second terminal, use `flutter logs -d <device-id>` to view device logs.
+
+### App diagnostics
+
+Look for lines beginning with `Cointrail DEBUG`, `Cointrail INFO`, or `Cointrail ERROR`. Debug builds include extra detail and short stack traces. Info and error events are also available in other builds. Capture and sync events include aggregate counts and timings. Native storage failures use the `CointrailStorage` tag on Android and the `CointrailStorage` category in macOS Console for iOS. Diagnostics use the platform log stream, with no separate app log file.
+
+```sh
+adb -s <device-id> logcat -s flutter:I CointrailStorage:E
+```
+
+Cointrail's routine diagnostic events omit mailbox identities, credentials, email content, and individual transaction details.
+
+In a debug build, tap **Test rules** and filter for `rules.test_`. Each test run gets a `run` number. The `rule` number is the rule card's position in the preview, starting at 1. A failed template block reports the expected literal text from the saved rule or the expected field name, nearby field labels, and the email line reached by the matching prefix. The trace also reports rejected fields, invalid timestamps, timestamp fallbacks, and the final result for each rule.

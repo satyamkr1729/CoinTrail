@@ -6,6 +6,7 @@ import 'package:cointrail/imap.dart';
 import 'package:cointrail/main.dart';
 import 'package:cointrail/rules.dart';
 import 'package:cointrail/workspace.dart';
+import 'package:flutter/services.dart' show PlatformException;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -15,6 +16,10 @@ void main() {
   testWidgets('Deletes a confirmed transaction and updates the daily total', (
     tester,
   ) async {
+    final logs = <String>[];
+    final previousDebugPrint = debugPrint;
+    debugPrint = (message, {wrapWidth}) => logs.add(message ?? '');
+    addTearDown(() => debugPrint = previousDebugPrint);
     final now = DateTime.now();
     final date = DateTime(now.year, now.month, now.day, 12).toUtc();
     String receipt(String hash, String merchant, int amount) => jsonEncode(
@@ -32,6 +37,7 @@ void main() {
       'receipt-to-delete': receipt('receipt-to-delete', 'Bookshop', 8000),
       'other-receipt': receipt('other-receipt', 'Grocer', 4000),
     };
+    var failDelete = true;
     final messenger =
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
     messenger.setMockMethodCallHandler(CointrailStore.channel, (call) async {
@@ -41,6 +47,12 @@ void main() {
         case 'listTransactions':
           return transactions.values.toList();
         case 'deleteTransaction':
+          if (failDelete) {
+            throw PlatformException(
+              code: 'storage_error',
+              message: 'Private transaction information',
+            );
+          }
           transactions.remove(call.arguments['hash'] as String);
           return null;
         default:
@@ -68,7 +80,23 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('Delete'));
     await tester.pumpAndSettle();
+    final failureLog = logs.singleWhere(
+      (line) => line.startsWith('Cointrail ERROR transaction.delete_failed'),
+    );
+    expect(failureLog, contains('PlatformException'));
+    expect(failureLog, contains('"code":"storage_error"'));
+    expect(failureLog, isNot(contains('Private transaction information')));
+    expect(logs.join('\n'), isNot(contains('receipt-to-delete')));
+    expect(transactions, hasLength(2));
+    expect(find.text('Bookshop'), findsOneWidget);
+
+    failDelete = false;
+    await tester.tap(delete);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Delete'));
+    await tester.pumpAndSettle();
     expect(transactions.keys, ['other-receipt']);
+    expect(logs, contains(startsWith('Cointrail INFO transaction.deleted')));
     expect(find.text('Bookshop'), findsNothing);
     expect(find.text('Grocer'), findsOneWidget);
     expect(find.text('120.00'), findsNothing);

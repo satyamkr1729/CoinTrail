@@ -72,6 +72,90 @@ Future<void> _labelWord(
 }
 
 void main() {
+  testWidgets('Traces expected template text without logging captured values', (
+    tester,
+  ) async {
+    final logs = <String>[];
+    final previousDebugPrint = debugPrint;
+    debugPrint = (message, {wrapWidth}) => logs.add(message ?? '');
+    addTearDown(() => debugPrint = previousDebugPrint);
+
+    MailRule makeRule(String name, String sender, String body, {String? date}) {
+      TextMark mark(String value, RuleField field) {
+        final start = body.indexOf(value);
+        return TextMark(start, start + value.length, field);
+      }
+
+      return MailRule.fromSample(
+        name: name,
+        sample: MailMessage(
+          header: MailHeader(uid: 4, sender: sender, subject: 'Private sample'),
+          body: body,
+          hash: name,
+        ),
+        marks: [
+          mark('50', RuleField.amount),
+          mark('Acme', RuleField.merchant),
+          mark('abc', RuleField.ignore),
+          if (date != null) mark(date, RuleField.transactionDate),
+        ],
+      );
+    }
+
+    final rules = [
+      makeRule(
+        'Private fallback rule',
+        'bank@example.com',
+        '${_sample.body}\nDate: 2026-12-11',
+        date: '2026-12-11',
+      ),
+      makeRule(
+        'Private mismatching rule',
+        'bank@example.com',
+        _sample.body.replaceFirst('Paid to:', 'Merchant account:'),
+      ),
+      makeRule('Private skipped rule', 'other@example.com', _sample.body),
+    ];
+    await tester.pumpWidget(
+      MaterialApp(
+        home: MessagePage(
+          message: _secondMessage,
+          rules: rules,
+          onSaveRule: (_) async {},
+          onSaveTransaction: (_, _) async => false,
+        ),
+      ),
+    );
+    await tester.tap(find.text('Test rules'));
+    await tester.pumpAndSettle();
+
+    String entry(String event, {int? rule}) => logs.singleWhere(
+      (line) =>
+          line.contains('rules.test_$event ') &&
+          (rule == null || line.contains('"rule":$rule,')),
+    );
+    expect(entry('started'), contains('"skippedOtherSenders":1'));
+    expect(entry('block_failed', rule: 1), contains('"block":2'));
+    expect(
+      entry('timestamp_fallback_started', rule: 1),
+      contains('transactionDate'),
+    );
+    final mismatch = entry('block_failed', rule: 2);
+    expect(mismatch, contains(r'"expected":"\nMerchant account: "'));
+    expect(mismatch, contains('"afterField":"amount"'));
+    expect(mismatch, contains('"beforeField":"merchant"'));
+    expect(entry('rule_completed', rule: 1), contains('"matched":true'));
+    expect(entry('rule_completed', rule: 2), contains('"matched":false'));
+    expect(entry('completed'), contains('"matched":1'));
+    expect(find.text('Save transaction'), findsOneWidget);
+    expect(
+      logs.join('\n'),
+      isNot(
+        matches(RegExp(r'Private|bank@example\.com|Cafe|Amount: 120|120\.00')),
+      ),
+    );
+  });
+
   testWidgets(
     'uses distinct field colors and readable orange Merchant labels',
     (tester) async {

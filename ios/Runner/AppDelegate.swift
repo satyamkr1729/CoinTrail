@@ -1,4 +1,5 @@
 import Flutter
+import OSLog
 import Security
 import SQLite3
 import UIKit
@@ -31,6 +32,7 @@ private final class CointrailStorage {
   }
 
   private let queue = DispatchQueue(label: "cointrail.storage")
+  private let log = Logger(subsystem: Bundle.main.bundleIdentifier ?? "cointrail", category: "CointrailStorage")
   private let keychainService = "cointrail.imap.credentials"
   private var database: OpaquePointer?
 
@@ -44,9 +46,13 @@ private final class CointrailStorage {
       do {
         response = try self.run(call)
       } catch Failure.invalidArguments {
+        self.log.error("operation=\(call.method, privacy: .public) code=invalid_arguments")
         response = FlutterError(
           code: "invalid_arguments", message: "Invalid local storage arguments.", details: nil)
       } catch {
+        let kind = (error as? Failure).map { String(describing: $0) }
+          ?? String(describing: type(of: error))
+        self.log.error("operation=\(call.method, privacy: .public) code=storage_error type=\(kind, privacy: .public)")
         response = FlutterError(
           code: "storage_error", message: "Local storage could not complete this operation.", details: nil)
       }
