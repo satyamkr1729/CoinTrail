@@ -13,7 +13,7 @@ import 'package:material_ui/material_ui.dart';
 import 'fixtures/sample_mail.dart';
 
 void main() {
-  testWidgets('Deletes a confirmed transaction and updates the daily total', (
+  testWidgets('Edits transaction details and deletes a confirmed transaction', (
     tester,
   ) async {
     final logs = <String>[];
@@ -22,22 +22,27 @@ void main() {
     addTearDown(() => debugPrint = previousDebugPrint);
     final now = DateTime.now();
     final date = DateTime(now.year, now.month, now.day, 12).toUtc();
-    String receipt(String hash, String merchant, int amount) => jsonEncode(
-      SavedTransaction(
-        hash: hash,
-        subject: 'Receipt',
-        sender: 'bank@example.test',
-        ruleName: 'Card payment',
-        values: RuleValues(amountMinor: amount, merchant: merchant),
-        date: date,
-      ).toJson(),
-    );
+    Map<String, Object?> receipt(String hash, String merchant, int amount) => {
+      'hash': hash,
+      'merchant': merchant,
+      'amountMinor': amount,
+      'occurredAtUtcUs': date.microsecondsSinceEpoch,
+      'direction': 'debit',
+      'description': '',
+      'captureMetadata': jsonEncode({
+        'subject': 'Receipt',
+        'sender': 'bank@example.test',
+        'ruleName': 'Card payment',
+        'ruleId': 'rule-1',
+      }),
+    };
 
     final transactions = {
       'receipt-to-delete': receipt('receipt-to-delete', 'Bookshop', 8000),
       'other-receipt': receipt('other-receipt', 'Grocer', 4000),
     };
     var failDelete = true;
+    var bodyReads = 0;
     final messenger =
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
     messenger.setMockMethodCallHandler(CointrailStore.channel, (call) async {
@@ -46,14 +51,31 @@ void main() {
           return <String>[];
         case 'listTransactions':
           return transactions.values.toList();
-        case 'deleteTransaction':
+        case 'readTransactionEmailBody':
+          bodyReads++;
+          return switch (call.arguments['hash']) {
+            'receipt-to-delete' => 'Amount paid from your bank account.',
+            'other-receipt' => null,
+            _ => throw StateError('Unexpected receipt'),
+          };
+        case 'updateTransaction':
+          final fields = (call.arguments as Map).cast<String, Object?>();
+          final stored = transactions[fields['hash']]!;
+          expect(fields, isNot(contains('captureMetadata')));
+          expect(fields, isNot(contains('emailBody')));
+          stored.addAll(fields);
+          return null;
+        case 'deleteTransactions':
           if (failDelete) {
             throw PlatformException(
               code: 'storage_error',
               message: 'Private transaction information',
             );
           }
-          transactions.remove(call.arguments['hash'] as String);
+          final hashes = (call.arguments['hashes'] as List).cast<String>();
+          for (final hash in hashes) {
+            transactions.remove(hash);
+          }
           return null;
         default:
           throw StateError('Unexpected storage request: ${call.method}');
@@ -68,8 +90,95 @@ void main() {
     await tester.tap(find.text('Transactions'));
     await tester.pumpAndSettle();
     expect(find.text('120.00'), findsOneWidget);
+    await tester.longPress(find.text('Bookshop'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Grocer'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Delete'));
+    await tester.pumpAndSettle();
+    expect(find.text('Delete 2 transactions?'), findsOneWidget);
+    await tester.tap(
+      find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.text('Cancel'),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('2 selected'), findsOneWidget);
+    expect(transactions, hasLength(2));
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
 
-    final delete = find.byTooltip('Delete transaction for Bookshop');
+    await tester.tap(find.text('Bookshop'));
+    await tester.pumpAndSettle();
+    final originalEmail = find.text('Original Email');
+    final sender = find.text('Sender: bank@example.test');
+    final subject = find.text('Subject: Receipt');
+    final bodyLabel = find.text('Message Body:');
+    final body = find.text('Amount paid from your bank account.');
+    await tester.scrollUntilVisible(
+      originalEmail,
+      120,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.pumpAndSettle();
+    final disclosure = tester.widget<ExpansionTile>(find.byType(ExpansionTile));
+    final emailSurface = Theme.of(tester.element(originalEmail)).colorScheme;
+    expect(disclosure.collapsedBackgroundColor, emailSurface.surfaceContainer);
+    expect(disclosure.backgroundColor, emailSurface.surfaceContainer);
+    expect(bodyReads, 0);
+    expect(sender, findsNothing);
+    expect(body, findsNothing);
+    await tester.tap(originalEmail);
+    await tester.pumpAndSettle();
+    await tester.scrollUntilVisible(
+      body,
+      120,
+      scrollable: find.byType(Scrollable).first,
+    );
+    expect(bodyReads, 1);
+    expect(body, findsOneWidget);
+    expect(
+      tester.getTopLeft(sender).dy,
+      lessThan(tester.getTopLeft(subject).dy),
+    );
+    expect(
+      tester.getTopLeft(bodyLabel).dy - tester.getBottomLeft(subject).dy,
+      greaterThan(
+        tester.getTopLeft(subject).dy - tester.getBottomLeft(sender).dy,
+      ),
+    );
+    expect(
+      tester.getTopLeft(body).dy - tester.getBottomLeft(bodyLabel).dy,
+      greaterThan(0),
+    );
+    expect(find.text('Card payment'), findsNothing);
+    await tester.ensureVisible(originalEmail);
+    await tester.pumpAndSettle();
+    await tester.tap(originalEmail);
+    await tester.pumpAndSettle();
+    expect(body, findsNothing);
+    await tester.ensureVisible(originalEmail);
+    await tester.pumpAndSettle();
+    await tester.tap(originalEmail);
+    await tester.pumpAndSettle();
+    expect(bodyReads, 1);
+    expect(body, findsOneWidget);
+    await tester.drag(find.byType(ListView), const Offset(0, 550));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextFormField).first, 'Books for class');
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+    expect(
+      transactions['receipt-to-delete']?['description'],
+      'Books for class',
+    );
+    expect(find.text('Books for class'), findsOneWidget);
+    await tester.tap(find.text('Books for class'));
+    await tester.pumpAndSettle();
+    expect(body, findsNothing);
+    expect(bodyReads, 1);
+    final delete = find.text('Delete transaction');
     await tester.tap(delete);
     await tester.pumpAndSettle();
     await tester.tap(find.text('Cancel'));
@@ -88,7 +197,7 @@ void main() {
     expect(failureLog, isNot(contains('Private transaction information')));
     expect(logs.join('\n'), isNot(contains('receipt-to-delete')));
     expect(transactions, hasLength(2));
-    expect(find.text('Bookshop'), findsOneWidget);
+    expect(find.text('Transaction details'), findsOneWidget);
 
     failDelete = false;
     await tester.tap(delete);
@@ -97,10 +206,26 @@ void main() {
     await tester.pumpAndSettle();
     expect(transactions.keys, ['other-receipt']);
     expect(logs, contains(startsWith('Cointrail INFO transaction.deleted')));
-    expect(find.text('Bookshop'), findsNothing);
+    expect(find.text('Books for class'), findsNothing);
     expect(find.text('Grocer'), findsOneWidget);
     expect(find.text('120.00'), findsNothing);
     expect(find.text('40.00'), findsNWidgets(2));
+
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Grocer'));
+    await tester.pumpAndSettle();
+    await tester.scrollUntilVisible(
+      originalEmail,
+      120,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.pumpAndSettle();
+    expect(bodyReads, 1);
+    await tester.tap(originalEmail);
+    await tester.pumpAndSettle();
+    expect(bodyReads, 2);
+    expect(find.text('Email body unavailable.'), findsOneWidget);
   });
 
   testWidgets('Shows Gmail sign-in progress, errors, and the connected inbox', (

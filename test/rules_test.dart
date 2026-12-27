@@ -138,12 +138,13 @@ void main() {
       expect(values!.transactionDate, date);
       expect(values.transactionTime, time);
       await workspace.saveMatch(message, restored, values);
-      final saved = SavedTransaction.fromJson(
-        jsonDecode(jsonEncode(store.saved!.toJson())) as Map<String, dynamic>,
-      );
+      final saved = store.saved!;
       expect(saved.date, expected);
       expect(saved.values.transactionDate, date);
       expect(saved.values.transactionTime, time);
+      expect(saved.ruleId, restored.id);
+      expect(saved.ruleName, restored.name);
+      expect(saved.emailBody, message.body);
     }
     expect(
       restored.match(

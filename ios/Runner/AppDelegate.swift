@@ -1,4 +1,5 @@
 import Flutter
+import Foundation
 import OSLog
 import Security
 import SQLite3
@@ -29,6 +30,12 @@ private final class CointrailStorage {
     case invalidArguments
     case database
     case keychain
+  }
+
+  private enum Binding {
+    case text(String)
+    case integer(Int64)
+    case null
   }
 
   private let queue = DispatchQueue(label: "cointrail.storage")
@@ -66,20 +73,34 @@ private final class CointrailStorage {
       guard let value = arguments?[name] as? String else { throw Failure.invalidArguments }
       return value
     }
+    func optional(_ name: String) throws -> Binding {
+      guard let value = arguments?[name], !(value is NSNull) else { return .null }
+      guard let string = value as? String else { throw Failure.invalidArguments }
+      return .text(string)
+    }
+    func editableTransactionFields() throws -> [Binding] {
+      guard let amount = arguments?["amountMinor"] as? Int64,
+        let timestamp = arguments?["occurredAtUtcUs"] as? Int64
+      else { throw Failure.invalidArguments }
+      return try [
+        .integer(amount), .integer(timestamp), .text(required("direction")),
+        .text(required("merchant")), optional("paymentInstrument"), .text(required("description")),
+      ]
+    }
 
     switch call.method {
     case "listValues":
       let prefix = try required("prefix")
       return try query(
         "SELECT value FROM app_values WHERE instr(key, ?) = 1 OR ? = '' ORDER BY key",
-        bindings: [prefix, prefix])
+        bindings: [.text(prefix), .text(prefix)])
     case "writeValue":
       try execute(
         "INSERT OR REPLACE INTO app_values (key, value) VALUES (?, ?)",
-        bindings: [required("key"), required("value")])
+        bindings: [.text(required("key")), .text(required("value"))])
       return nil
     case "deleteValue":
-      try execute("DELETE FROM app_values WHERE key = ?", bindings: [required("key")])
+      try execute("DELETE FROM app_values WHERE key = ?", bindings: [.text(required("key"))])
       return nil
     case "inboxCacheDirectory":
       let manager = FileManager.default
@@ -93,14 +114,46 @@ private final class CointrailStorage {
       try directory.setResourceValues(resources)
       return directory.path
     case "listTransactions":
-      return try query("SELECT value FROM transactions ORDER BY rowid DESC")
+      return try listTransactions()
     case "insertTransaction":
       try execute(
-        "INSERT OR IGNORE INTO transactions (hash, value) VALUES (?, ?)",
-        bindings: [required("hash"), required("value")])
+        """
+        INSERT INTO transactions (
+          hash, amount_minor, occurred_at_utc_us, direction, merchant, payment_instrument,
+          description, capture_metadata, email_body
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(hash) DO NOTHING
+        """,
+        bindings: [.text(required("hash"))] + editableTransactionFields()
+          + [.text(required("captureMetadata")), optional("emailBody")])
       return sqlite3_changes(try openDatabase()) == 1
-    case "deleteTransaction":
-      try execute("DELETE FROM transactions WHERE hash = ?", bindings: [required("hash")])
+    case "updateTransaction":
+      try execute(
+        """
+        UPDATE transactions SET
+          amount_minor = ?, occurred_at_utc_us = ?, direction = ?, merchant = ?,
+          payment_instrument = ?, description = ?
+        WHERE hash = ?
+        """,
+        bindings: editableTransactionFields() + [.text(required("hash"))])
+      guard sqlite3_changes(try openDatabase()) == 1 else { throw Failure.database }
+      return nil
+    case "readTransactionEmailBody":
+      return try withStatement(
+        "SELECT email_body FROM transactions WHERE hash = ?", bindings: [.text(required("hash"))]
+      ) { statement -> String? in
+        switch sqlite3_step(statement) {
+        case SQLITE_ROW: return readText(statement, 0)
+        case SQLITE_DONE: return nil
+        default: throw Failure.database
+        }
+      }
+    case "deleteTransactions":
+      guard let hashes = arguments?["hashes"] as? [String] else { throw Failure.invalidArguments }
+      try inTransaction {
+        for hash in hashes {
+          try execute("DELETE FROM transactions WHERE hash = ?", bindings: [.text(hash)])
+        }
+      }
       return nil
     case "readSecret":
       return try readSecret(required("id"))
@@ -135,20 +188,92 @@ private final class CointrailStorage {
       if let connection { sqlite3_close(connection) }
       throw Failure.database
     }
-    let schema = """
-      CREATE TABLE IF NOT EXISTS app_values (key TEXT NOT NULL PRIMARY KEY, value TEXT NOT NULL);
-      CREATE TABLE IF NOT EXISTS transactions (hash TEXT NOT NULL PRIMARY KEY, value TEXT NOT NULL);
-      """
-    guard sqlite3_exec(connection, schema, nil, nil, nil) == SQLITE_OK else {
-      sqlite3_close(connection)
-      throw Failure.database
-    }
     database = connection
+    do {
+      try initializeDatabase()
+    } catch {
+      database = nil
+      sqlite3_close(connection)
+      throw error
+    }
     return connection
   }
 
+  private func initializeDatabase() throws {
+    try inTransaction {
+      let version = try withStatement("PRAGMA user_version") { statement in
+        guard sqlite3_step(statement) == SQLITE_ROW else { throw Failure.database }
+        return sqlite3_column_int(statement, 0)
+      }
+      if version == 2 { return }
+      guard version == 0 else { throw Failure.database }
+
+      try execute("CREATE TABLE app_values (key TEXT NOT NULL PRIMARY KEY, value TEXT NOT NULL)")
+      try execute(
+        """
+        CREATE TABLE transactions (
+          hash TEXT NOT NULL PRIMARY KEY,
+          amount_minor INTEGER NOT NULL,
+          occurred_at_utc_us INTEGER NOT NULL,
+          direction TEXT NOT NULL CHECK (direction IN ('debit', 'credit')),
+          merchant TEXT NOT NULL,
+          payment_instrument TEXT,
+          description TEXT NOT NULL DEFAULT '',
+          email_body TEXT,
+          capture_metadata TEXT NOT NULL
+        )
+        """)
+      try execute(
+        "CREATE INDEX transactions_spending_idx ON transactions (direction, occurred_at_utc_us, amount_minor)")
+      try execute("PRAGMA user_version = 2")
+    }
+  }
+
+  private func listTransactions() throws -> [[String: Any]] {
+    try withStatement(
+      """
+      SELECT hash, amount_minor, occurred_at_utc_us, direction, merchant, payment_instrument,
+        description, capture_metadata
+      FROM transactions ORDER BY rowid DESC
+      """
+    ) { statement in
+      var rows: [[String: Any]] = []
+      var status = sqlite3_step(statement)
+      while status == SQLITE_ROW {
+        guard let hash = readText(statement, 0), let direction = readText(statement, 3),
+          let merchant = readText(statement, 4), let description = readText(statement, 6),
+          let metadata = readText(statement, 7)
+        else { throw Failure.database }
+        rows.append([
+          "hash": hash,
+          "amountMinor": sqlite3_column_int64(statement, 1),
+          "occurredAtUtcUs": sqlite3_column_int64(statement, 2),
+          "direction": direction,
+          "merchant": merchant,
+          "paymentInstrument": readText(statement, 5) as Any? ?? NSNull(),
+          "description": description,
+          "captureMetadata": metadata,
+        ])
+        status = sqlite3_step(statement)
+      }
+      guard status == SQLITE_DONE else { throw Failure.database }
+      return rows
+    }
+  }
+
+  private func inTransaction(_ body: () throws -> Void) throws {
+    try execute("BEGIN IMMEDIATE")
+    do {
+      try body()
+      try execute("COMMIT")
+    } catch {
+      try? execute("ROLLBACK")
+      throw error
+    }
+  }
+
   private func withStatement<T>(
-    _ sql: String, bindings: [String], body: (OpaquePointer) throws -> T
+    _ sql: String, bindings: [Binding] = [], body: (OpaquePointer) throws -> T
   ) throws -> T {
     var statement: OpaquePointer?
     let status = sqlite3_prepare_v2(try openDatabase(), sql, -1, &statement, nil)
@@ -156,32 +281,47 @@ private final class CointrailStorage {
     defer { sqlite3_finalize(statement) }
     let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
     for (index, value) in bindings.enumerated() {
-      guard sqlite3_bind_text(statement, Int32(index + 1), value, -1, sqliteTransient) == SQLITE_OK else {
-        throw Failure.database
+      let position = Int32(index + 1)
+      let result: Int32
+      switch value {
+      case .text(let string):
+        result = string.utf8CString.withUnsafeBufferPointer { bytes in
+          sqlite3_bind_text(statement, position, bytes.baseAddress, Int32(bytes.count - 1), sqliteTransient)
+        }
+      case .integer(let number):
+        result = sqlite3_bind_int64(statement, position, number)
+      case .null:
+        result = sqlite3_bind_null(statement, position)
       }
+      guard result == SQLITE_OK else { throw Failure.database }
     }
     return try body(statement)
   }
 
-  private func execute(_ sql: String, bindings: [String]) throws {
+  private func execute(_ sql: String, bindings: [Binding] = []) throws {
     try withStatement(sql, bindings: bindings) { statement in
       guard sqlite3_step(statement) == SQLITE_DONE else { throw Failure.database }
     }
   }
 
-  private func query(_ sql: String, bindings: [String] = []) throws -> [String] {
+  private func query(_ sql: String, bindings: [Binding] = []) throws -> [String] {
     try withStatement(sql, bindings: bindings) { statement in
       var values: [String] = []
       var status = sqlite3_step(statement)
       while status == SQLITE_ROW {
-        guard let text = sqlite3_column_text(statement, 0) else { throw Failure.database }
-        let bytes = UnsafeBufferPointer(start: text, count: Int(sqlite3_column_bytes(statement, 0)))
-        values.append(String(decoding: bytes, as: UTF8.self))
+        guard let text = readText(statement, 0) else { throw Failure.database }
+        values.append(text)
         status = sqlite3_step(statement)
       }
       guard status == SQLITE_DONE else { throw Failure.database }
       return values
     }
+  }
+
+  private func readText(_ statement: OpaquePointer, _ column: Int32) -> String? {
+    guard let text = sqlite3_column_text(statement, column) else { return nil }
+    let bytes = UnsafeBufferPointer(start: text, count: Int(sqlite3_column_bytes(statement, column)))
+    return String(decoding: bytes, as: UTF8.self)
   }
 
   private func keychainQuery(for id: String) -> [String: Any] {

@@ -3,6 +3,7 @@ package com.example.cointrail
 import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
+import android.database.sqlite.SQLiteException
 import android.database.sqlite.SQLiteOpenHelper
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
@@ -42,17 +43,36 @@ class MainActivity : FlutterActivity() {
     }
 }
 
-private class LocalStorage(context: Context) : SQLiteOpenHelper(context, "cointrail.db", null, 1) {
+private class LocalStorage(context: Context) : SQLiteOpenHelper(context, "cointrail.db", null, 2) {
     private val inboxCacheDirectory = File(context.noBackupFilesDir, "inbox-cache")
     private val credentials = context.getSharedPreferences("cointrail_credentials", Context.MODE_PRIVATE)
     private val keystore = KeyStore.getInstance("AndroidKeyStore")
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL("CREATE TABLE app_values (key TEXT NOT NULL PRIMARY KEY, value TEXT NOT NULL)")
-        db.execSQL("CREATE TABLE transactions (hash TEXT NOT NULL PRIMARY KEY, value TEXT NOT NULL)")
+        db.execSQL(
+            """
+            CREATE TABLE transactions (
+                hash TEXT NOT NULL PRIMARY KEY,
+                amount_minor INTEGER NOT NULL,
+                occurred_at_utc_us INTEGER NOT NULL,
+                direction TEXT NOT NULL CHECK (direction IN ('debit', 'credit')),
+                merchant TEXT NOT NULL,
+                payment_instrument TEXT,
+                description TEXT NOT NULL DEFAULT '',
+                email_body TEXT,
+                capture_metadata TEXT NOT NULL
+            )
+            """.trimIndent(),
+        )
+        db.execSQL(
+            "CREATE INDEX transactions_spending_idx ON transactions (direction, occurred_at_utc_us, amount_minor)",
+        )
     }
 
-    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) = Unit
+    override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        throw SQLiteException("Unsupported database upgrade from version $oldVersion to $newVersion.")
+    }
 
     fun handle(call: MethodCall, result: MethodChannel.Result) {
         fun required(name: String): String = requireNotNull(call.argument<String>(name))
@@ -64,9 +84,14 @@ private class LocalStorage(context: Context) : SQLiteOpenHelper(context, "cointr
                 "deleteValue" -> deleteValue(required("key"))
                 "inboxCacheDirectory" -> inboxCacheDirectory.path
                 "listTransactions" -> listTransactions()
-                "insertTransaction" -> insertTransaction(required("hash"), required("value"))
-                "deleteTransaction" -> {
-                    writableDatabase.delete("transactions", "hash = ?", arrayOf(required("hash")))
+                "insertTransaction" -> insertTransaction(call, required("hash"), required("captureMetadata"))
+                "updateTransaction" -> {
+                    updateTransaction(required("hash"), transactionValues(call))
+                    null
+                }
+                "readTransactionEmailBody" -> readTransactionEmailBody(required("hash"))
+                "deleteTransactions" -> {
+                    deleteTransactions(requireNotNull(call.argument<List<String>>("hashes")))
                     null
                 }
                 "readSecret" -> readSecret(required("id"))
@@ -116,19 +141,104 @@ private class LocalStorage(context: Context) : SQLiteOpenHelper(context, "cointr
         return null
     }
 
-    private fun listTransactions(): List<String> = readableDatabase.rawQuery(
-        "SELECT value FROM transactions ORDER BY rowid DESC",
+    private fun listTransactions(): List<Map<String, Any?>> = readableDatabase.rawQuery(
+        """
+        SELECT hash, amount_minor, occurred_at_utc_us, direction, merchant,
+               payment_instrument, description, capture_metadata
+        FROM transactions ORDER BY rowid DESC
+        """.trimIndent(),
         null,
     ).use { cursor ->
-        buildList { while (cursor.moveToNext()) add(cursor.getString(0)) }
+        buildList {
+            while (cursor.moveToNext()) {
+                add(
+                    mapOf(
+                        "hash" to cursor.getString(0),
+                        "amountMinor" to cursor.getLong(1),
+                        "occurredAtUtcUs" to cursor.getLong(2),
+                        "direction" to cursor.getString(3),
+                        "merchant" to cursor.getString(4),
+                        "paymentInstrument" to cursor.getString(5),
+                        "description" to cursor.getString(6),
+                        "captureMetadata" to cursor.getString(7),
+                    ),
+                )
+            }
+        }
     }
 
-    private fun insertTransaction(hash: String, value: String): Boolean {
-        val values = ContentValues().apply {
+    private fun transactionValues(call: MethodCall) = ContentValues().apply {
+        put("amount_minor", requireNotNull(call.argument<Number>("amountMinor")).toLong())
+        put("occurred_at_utc_us", requireNotNull(call.argument<Number>("occurredAtUtcUs")).toLong())
+        put("direction", requireNotNull(call.argument<String>("direction")))
+        put("merchant", requireNotNull(call.argument<String>("merchant")))
+        put("payment_instrument", call.argument<String>("paymentInstrument"))
+        put("description", requireNotNull(call.argument<String>("description")))
+    }
+
+    private fun insertTransaction(call: MethodCall, hash: String, metadata: String): Boolean {
+        val values = transactionValues(call).apply {
             put("hash", hash)
-            put("value", value)
+            put("email_body", call.argument<String>("emailBody"))
+            put("capture_metadata", metadata)
         }
-        return writableDatabase.insertWithOnConflict("transactions", null, values, SQLiteDatabase.CONFLICT_IGNORE) != -1L
+        val db = writableDatabase
+        db.beginTransactionNonExclusive()
+        try {
+            val exists = db.rawQuery("SELECT 1 FROM transactions WHERE hash = ?", arrayOf(hash))
+                .use { it.moveToFirst() }
+            if (!exists) db.insertOrThrow("transactions", null, values)
+            db.setTransactionSuccessful()
+            return !exists
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    private fun updateTransaction(hash: String, values: ContentValues) {
+        check(writableDatabase.update("transactions", values, "hash = ?", arrayOf(hash)) == 1)
+    }
+
+    private fun readTransactionEmailBody(hash: String): String? {
+        val db = readableDatabase
+        val size = db.rawQuery(
+            "SELECT length(CAST(email_body AS BLOB)) FROM transactions WHERE hash = ?",
+            arrayOf(hash),
+        ).use { cursor ->
+            if (!cursor.moveToFirst() || cursor.isNull(0)) return null
+            cursor.getInt(0)
+        }
+        val body = ByteArray(size)
+        val chunkSize = 64 * 1024
+        for (offset in 0 until size step chunkSize) {
+            val byteCount = minOf(chunkSize, size - offset)
+            db.rawQuery(
+                "SELECT substr(CAST(email_body AS BLOB), ?, ?) FROM transactions WHERE hash = ?",
+                arrayOf((offset + 1).toString(), byteCount.toString(), hash),
+            ).use { cursor ->
+                check(cursor.moveToFirst() && !cursor.isNull(0))
+                val chunk = cursor.getBlob(0)
+                check(chunk.size == byteCount)
+                chunk.copyInto(body, destinationOffset = offset)
+            }
+        }
+        return body.toString(Charsets.UTF_8)
+    }
+
+    private fun deleteTransactions(hashes: List<String>) {
+        val db = writableDatabase
+        db.beginTransactionNonExclusive()
+        try {
+            db.compileStatement("DELETE FROM transactions WHERE hash = ?").use { statement ->
+                for (hash in hashes) {
+                    statement.bindString(1, hash)
+                    statement.executeUpdateDelete()
+                }
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
     }
 
     private fun writeSecret(id: String, password: String): Nothing? {

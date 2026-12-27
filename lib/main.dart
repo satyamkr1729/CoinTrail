@@ -12,6 +12,7 @@ import 'inbox_search.dart';
 import 'mail_content.dart';
 import 'rule_editor.dart';
 import 'rules.dart';
+import 'transaction_details_page.dart';
 import 'transactions_view.dart';
 import 'workspace.dart';
 
@@ -157,7 +158,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   int _request = 0;
   bool _loading = true;
   bool _opening = false;
-  bool _deletingTransaction = false;
+  bool _writingTransactions = false;
   bool _active = true;
   bool _inboxLoadFailed = false;
   String? _storageError;
@@ -326,7 +327,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   }
 
   Future<void> _syncAccounts() {
-    if (_captureProgress != null || _deletingTransaction) {
+    if (_captureProgress != null || _writingTransactions) {
       _syncPending = true;
       return Future.value();
     }
@@ -524,14 +525,46 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     if (mounted) setState(() => _transactions = transactions);
   }
 
-  Future<void> _deleteTransaction(SavedTransaction transaction) async {
+  void _openTransaction(SavedTransaction transaction) {
+    Navigator.of(context).push<void>(
+      MaterialPageRoute(
+        builder: (_) => TransactionDetailsPage(
+          transaction: transaction,
+          readEmailBody: () =>
+              widget.store.readTransactionEmailBody(transaction.hash),
+          onSave: _saveTransactionEdits,
+          onDelete: () => _deleteTransactions([transaction]),
+        ),
+      ),
+    );
+  }
+
+  Future<bool> _saveTransactionEdits(SavedTransaction transaction) =>
+      _writeTransactions(
+        operation: 'update',
+        successEvent: 'transaction.updated',
+        write: () => widget.store.updateTransaction(transaction),
+        apply: () => _transactions = [
+          for (final item in _transactions)
+            item.hash == transaction.hash ? transaction : item,
+        ],
+      );
+
+  Future<bool> _deleteTransactions(List<SavedTransaction> transactions) async {
+    final count = transactions.length;
+    if (count == 0 || _writingTransactions) return false;
+    final transaction = transactions.first;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
-        title: const Text('Delete transaction?'),
+        title: Text(
+          count == 1 ? 'Delete transaction?' : 'Delete $count transactions?',
+        ),
         content: Text(
-          'Remove the ${transaction.values.amount} transaction for '
-          '${transaction.values.merchant}? You can capture it again from the email.',
+          count == 1
+              ? 'Remove the ${transaction.values.amount} transaction for '
+                    '${transaction.values.merchant}? You can capture it again from the email.'
+              : 'Remove the selected transactions? You can capture them again from their emails.',
         ),
         actions: [
           TextButton(
@@ -545,24 +578,43 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
         ],
       ),
     );
-    if (confirmed != true || !mounted) return;
-    setState(() => _deletingTransaction = true);
+    if (confirmed != true || !mounted) return false;
+    final hashes = transactions.map((item) => item.hash).toSet();
+    return _writeTransactions(
+      operation: 'delete',
+      successEvent: 'transaction.deleted',
+      write: () => widget.store.deleteTransactions(hashes),
+      apply: () => _transactions = _transactions
+          .where((item) => !hashes.contains(item.hash))
+          .toList(),
+      errorMessage: count == 1
+          ? 'The transaction could not be deleted. Try again.'
+          : 'The selected transactions could not be deleted. Try again.',
+    );
+  }
+
+  Future<bool> _writeTransactions({
+    required String operation,
+    required String successEvent,
+    required Future<void> Function() write,
+    required VoidCallback apply,
+    String? errorMessage,
+  }) async {
+    if (_writingTransactions || _captureProgress != null) return false;
+    setState(() => _writingTransactions = true);
     try {
       await _sync;
-      await widget.store.deleteTransaction(transaction.hash);
-      AppLog.info('transaction.deleted');
-      if (!mounted) return;
-      setState(() {
-        _transactions = _transactions
-            .where((item) => item.hash != transaction.hash)
-            .toList();
-      });
+      await write();
+      AppLog.info(successEvent);
+      if (mounted) setState(apply);
+      return true;
     } catch (error, stack) {
-      AppLog.error('transaction.delete_failed', error, stack);
-      if (mounted) _notice('The transaction could not be deleted. Try again.');
+      AppLog.error('transaction.${operation}_failed', error, stack);
+      if (mounted && errorMessage != null) _notice(errorMessage, error: true);
+      return false;
     } finally {
       if (mounted) {
-        setState(() => _deletingTransaction = false);
+        setState(() => _writingTransactions = false);
         if (_active && _syncPending) unawaited(_syncAccounts());
       }
     }
@@ -790,9 +842,9 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
               selectedMonth: _selectedTransactionMonth,
               onMonthSelected: (month) =>
                   setState(() => _selectedTransactionMonth = month),
-              onDeleteTransaction: _deletingTransaction
-                  ? null
-                  : _deleteTransaction,
+              onOpenTransaction: _openTransaction,
+              onDeleteTransactions: _deleteTransactions,
+              busy: _writingTransactions,
               storageError: _storageError,
             ),
             _ => _inboxView(),
@@ -801,7 +853,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
       ),
       bottomNavigationBar: NavigationBar(
         selectedIndex: _tab,
-        onDestinationSelected: _opening || _deletingTransaction
+        onDestinationSelected: _opening || _writingTransactions
             ? null
             : (index) => setState(() {
                 _tab = index;

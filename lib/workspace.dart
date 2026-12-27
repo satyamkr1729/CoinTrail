@@ -30,18 +30,10 @@ class SavedTransaction {
     required this.values,
     required this.date,
     this.direction = TransactionDirection.debit,
+    this.description = '',
+    this.ruleId,
+    this.emailBody,
   });
-
-  factory SavedTransaction.fromJson(Map<String, dynamic> json) =>
-      SavedTransaction(
-        hash: json['hash'] as String,
-        subject: json['subject'] as String,
-        sender: json['sender'] as String,
-        ruleName: json['ruleName'] as String,
-        values: RuleValues.fromJson(json['values'] as Map<String, dynamic>),
-        date: DateTime.parse(json['date'] as String),
-        direction: TransactionDirection.fromJson(json['direction'] as String?),
-      );
 
   final String hash;
   final String subject;
@@ -50,15 +42,36 @@ class SavedTransaction {
   final RuleValues values;
   final DateTime date;
   final TransactionDirection direction;
+  final String description;
+  final String? ruleId;
+  final String? emailBody;
 
-  Map<String, dynamic> toJson() => {
+  SavedTransaction copyWith({
+    RuleValues? values,
+    DateTime? date,
+    TransactionDirection? direction,
+    String? description,
+  }) => SavedTransaction(
+    hash: hash,
+    subject: subject,
+    sender: sender,
+    ruleName: ruleName,
+    ruleId: ruleId,
+    values: values ?? this.values,
+    date: date ?? this.date,
+    direction: direction ?? this.direction,
+    description: description ?? this.description,
+    emailBody: emailBody,
+  );
+
+  Map<String, Object?> _editableFields() => {
     'hash': hash,
-    'subject': subject,
-    'sender': sender,
-    'ruleName': ruleName,
-    'values': values.toJson(),
-    'date': date.toIso8601String(),
+    'amountMinor': values.amountMinor,
+    'occurredAtUtcUs': date.microsecondsSinceEpoch,
     'direction': direction.name,
+    'merchant': values.merchant,
+    'paymentInstrument': values.instrument,
+    'description': description,
   };
 }
 
@@ -183,22 +196,58 @@ class CointrailStore {
       channel.invokeMethod<String>('readSecret', {'id': id});
 
   Future<List<SavedTransaction>> transactions() async {
-    final rows = await channel.invokeListMethod<String>('listTransactions');
-    return [
-      for (final row in (rows ?? <String>[]).map(_json))
-        if (row['demo'] != true) SavedTransaction.fromJson(row),
-    ];
+    final rows = await channel.invokeListMethod<Map<Object?, Object?>>(
+      'listTransactions',
+    );
+    final transactions = <SavedTransaction>[];
+    for (final row in rows ?? const []) {
+      final metadata = _json(row['captureMetadata'] as String);
+      if (metadata['demo'] == true) continue;
+      transactions.add(
+        SavedTransaction(
+          hash: row['hash'] as String,
+          subject: metadata['subject'] as String,
+          sender: metadata['sender'] as String,
+          ruleName: metadata['ruleName'] as String,
+          ruleId: metadata['ruleId'] as String?,
+          values: RuleValues(
+            amountMinor: row['amountMinor'] as int,
+            merchant: row['merchant'] as String,
+            instrument: row['paymentInstrument'] as String?,
+          ),
+          date: DateTime.fromMicrosecondsSinceEpoch(
+            row['occurredAtUtcUs'] as int,
+            isUtc: true,
+          ),
+          direction: TransactionDirection.fromJson(row['direction'] as String),
+          description: row['description'] as String,
+        ),
+      );
+    }
+    return transactions;
   }
 
   Future<bool> saveTransaction(SavedTransaction transaction) async =>
       await channel.invokeMethod<bool>('insertTransaction', {
-        'hash': transaction.hash,
-        'value': jsonEncode(transaction.toJson()),
+        ...transaction._editableFields(),
+        'captureMetadata': jsonEncode({
+          'subject': transaction.subject,
+          'sender': transaction.sender,
+          'ruleName': transaction.ruleName,
+          'ruleId': transaction.ruleId,
+        }),
+        'emailBody': transaction.emailBody,
       }) ??
       false;
 
-  Future<void> deleteTransaction(String hash) =>
-      channel.invokeMethod<void>('deleteTransaction', {'hash': hash});
+  Future<void> updateTransaction(SavedTransaction transaction) => channel
+      .invokeMethod<void>('updateTransaction', transaction._editableFields());
+
+  Future<String?> readTransactionEmailBody(String hash) =>
+      channel.invokeMethod<String>('readTransactionEmailBody', {'hash': hash});
+
+  Future<void> deleteTransactions(Iterable<String> hashes) => channel
+      .invokeMethod<void>('deleteTransactions', {'hashes': hashes.toList()});
 
   Map<String, dynamic> _json(String value) =>
       jsonDecode(value) as Map<String, dynamic>;
@@ -290,6 +339,8 @@ class MailWorkspace {
       subject: message.header.subject,
       sender: message.header.sender,
       ruleName: rule.name,
+      ruleId: rule.id,
+      emailBody: message.body,
       values: values,
       date: resolveTransactionTimestamp(
         sentAt: message.header.date ?? DateTime.now(),
