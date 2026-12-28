@@ -60,7 +60,11 @@ class AndroidMailSync {
       const store = CointrailStore();
       const workspace = MailWorkspace(store);
       final cache = InboxCache(store, shared: true);
-      final (accounts, rules) = await (store.accounts(), store.rules()).wait;
+      final (accounts, rules, categorySettings) = await (
+        store.accounts(),
+        store.rules(),
+        store.categoryRuleSettings(),
+      ).wait;
       mailboxCount = accounts.length;
       for (final account in accounts) {
         try {
@@ -76,6 +80,7 @@ class AndroidMailSync {
             await workspace.syncAccount(
               account,
               rules,
+              categorySettings: categorySettings,
               cache: cache,
               onTransactionSaved: notifyTransactions
                   ? _notifyTransactionSaved

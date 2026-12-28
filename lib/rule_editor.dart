@@ -1,16 +1,15 @@
-import 'package:flutter/semantics.dart' show CustomSemanticsAction;
 import 'package:material_ui/material_ui.dart';
 
 import 'app_log.dart';
 import 'mail_content.dart';
 import 'rules.dart';
-import 'transaction_category.dart';
 import 'transaction_timestamp.dart';
 
 class MessagePage extends StatefulWidget {
   const MessagePage({
     required this.message,
     required this.rules,
+    required this.categorySettings,
     required this.onSaveRule,
     required this.onSaveTransaction,
     super.key,
@@ -18,8 +17,13 @@ class MessagePage extends StatefulWidget {
 
   final MailMessage message;
   final List<MailRule> rules;
+  final CategoryRuleSettings categorySettings;
   final Future<void> Function(MailRule rule) onSaveRule;
-  final Future<bool> Function(MailRule rule, RuleValues values)
+  final Future<bool> Function(
+    MailRule rule,
+    RuleValues values,
+    CategoryMatch categoryMatch,
+  )
   onSaveTransaction;
 
   @override
@@ -56,6 +60,7 @@ class _MessagePageState extends State<MessagePage> {
         builder: (context) => _RulePreviewPage(
           message: widget.message,
           rules: rules,
+          categorySettings: widget.categorySettings,
           skippedSenders: saved.length - rules.length,
           onSave: widget.onSaveTransaction,
         ),
@@ -152,26 +157,14 @@ class RuleEditorPage extends StatefulWidget {
 
 class _RuleEditorPageState extends State<RuleEditorPage> {
   late final _marks = [...widget.initialMarks];
-  late final _categoryRules = [
-    for (final rule in widget.previous?.categoryRules ?? const <CategoryRule>[])
-      _CategoryRuleDraft.fromRule(rule),
-  ];
   late var _direction =
       widget.previous?.direction ?? TransactionDirection.debit;
   late final _sentAt = widget.message.header.date ?? DateTime.now();
   late final _name = TextEditingController(
     text: widget.previous?.name ?? widget.message.header.subject,
   );
-  bool _categoryRulesExpanded = false;
   bool _saving = false;
   String? _error;
-
-  List<RuleField> get _conditionFields => [
-    for (final field in RuleField.values)
-      if (field != RuleField.ignore &&
-          _marks.any((mark) => mark.field == field))
-        field,
-  ];
 
   @override
   void dispose() {
@@ -258,16 +251,13 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
   Future<void> _save() async {
     FocusScope.of(context).unfocus();
     final name = _name.text.trim();
-    final categoryError = _validateCategoryRules();
     final MailRule rule;
     try {
-      if (categoryError != null) throw FormatException(categoryError);
       rule = MailRule.fromSample(
         name: name,
         sample: widget.message,
         marks: _marks,
         direction: _direction,
-        categoryRules: [for (final draft in _categoryRules) draft.toRule()],
         previous: widget.previous,
       );
     } on FormatException catch (error) {
@@ -275,12 +265,8 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
         if (widget.previous case final previous?) 'ruleId': previous.id,
         if (name.isNotEmpty) 'ruleName': name,
         'labels': _marks.length,
-        'categoryRules': _categoryRules.length,
       });
-      setState(() {
-        if (categoryError != null) _categoryRulesExpanded = true;
-        _error = error.message.toString();
-      });
+      setState(() => _error = error.message.toString());
       return;
     }
 
@@ -295,7 +281,6 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
       AppLog.error('rule.save_failed', error, stack, {
         'ruleId': rule.id,
         'ruleName': rule.name,
-        ...rule.categoryRuleLogFields,
       });
       if (mounted) {
         setState(() {
@@ -305,336 +290,6 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
       }
     }
   }
-
-  String? _validateCategoryRules() {
-    final categories = TransactionCategory.forDirection(_direction);
-    final fields = _conditionFields;
-    for (final (index, draft) in _categoryRules.indexed) {
-      final rule = 'Category rule ${index + 1}';
-      if (!categories.contains(draft.category)) {
-        return '$rule needs a category for ${_direction.label.toLowerCase()} '
-            'transactions.';
-      }
-      if (draft.conditions.isEmpty) {
-        return '$rule needs a condition or Always.';
-      }
-      for (final (index, condition) in draft.conditions.indexed) {
-        if (condition.operator == CategoryOperator.always) continue;
-        if (index != 0 && condition.connector == null) {
-          return '$rule needs AND or OR between its conditions.';
-        }
-        if (!fields.contains(condition.field)) {
-          return '$rule needs a labeled field for each condition.';
-        }
-        if (condition.operator == null || condition.value.trim().isEmpty) {
-          return '$rule needs an operator and value for each condition.';
-        }
-        if (condition.field == RuleField.amount &&
-            parseAmountMinor(condition.value) == null) {
-          return '$rule needs a valid amount, for example 1,250.50.';
-        }
-      }
-    }
-    return null;
-  }
-
-  void _updateCategoryRules(VoidCallback update) {
-    setState(() {
-      update();
-      _error = null;
-    });
-  }
-
-  void _moveCategoryRule(int from, int to) {
-    _updateCategoryRules(() {
-      final draft = _categoryRules.removeAt(from);
-      _categoryRules.insert(to, draft);
-    });
-  }
-
-  void _removeCategoryCondition(
-    _CategoryRuleDraft draft,
-    _CategoryConditionDraft condition,
-  ) {
-    _updateCategoryRules(() {
-      draft.conditions.remove(condition);
-      if (draft.conditions.isNotEmpty) draft.conditions.first.connector = null;
-    });
-  }
-
-  Widget _categoryRulesPanel(ColorScheme colors) {
-    final categories = TransactionCategory.forDirection(_direction);
-    final fields = _conditionFields;
-    return Container(
-      padding: const EdgeInsets.all(12),
-      decoration: BoxDecoration(
-        border: Border.all(color: colors.outlineVariant),
-        borderRadius: BorderRadius.circular(12),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          const Text('The first matching rule assigns the category.'),
-          for (final (index, draft) in _categoryRules.indexed)
-            _categoryRuleCard(draft, index, categories, fields, colors),
-          const SizedBox(height: 8),
-          OutlinedButton.icon(
-            onPressed: _saving
-                ? null
-                : () => _updateCategoryRules(
-                    () => _categoryRules.add(_CategoryRuleDraft()),
-                  ),
-            icon: const Icon(Icons.add),
-            label: const Text('Add category rule'),
-          ),
-        ],
-      ),
-    );
-  }
-
-  Widget _categoryRuleCard(
-    _CategoryRuleDraft draft,
-    int index,
-    List<TransactionCategory> categories,
-    List<RuleField> fields,
-    ColorScheme colors,
-  ) {
-    final category = draft.category;
-    final validCategory = categories.contains(category);
-    final hasAlways =
-        draft.conditions.firstOrNull?.operator == CategoryOperator.always;
-    Widget card(VoidCallback? onLongPress) => Material(
-      color: colors.surfaceContainerHigh,
-      borderRadius: BorderRadius.circular(8),
-      clipBehavior: Clip.antiAlias,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          _CategoryDeleteTarget.longPressTarget(
-            onLongPress: onLongPress,
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(12, 4, 4, 0),
-              child: Row(
-                children: [
-                  Expanded(child: Text('Category rule ${index + 1}')),
-                  IconButton(
-                    tooltip: 'Move category rule up',
-                    onPressed: _saving || index == 0
-                        ? null
-                        : () => _moveCategoryRule(index, index - 1),
-                    icon: const Icon(Icons.keyboard_arrow_up),
-                  ),
-                  IconButton(
-                    tooltip: 'Move category rule down',
-                    onPressed: _saving || index + 1 == _categoryRules.length
-                        ? null
-                        : () => _moveCategoryRule(index, index + 1),
-                    icon: const Icon(Icons.keyboard_arrow_down),
-                  ),
-                ],
-              ),
-            ),
-          ),
-          Padding(
-            padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
-            child: _conditionDropdown<TransactionCategory>(
-              label: 'Category',
-              value: validCategory ? category : null,
-              hint: category?.label,
-              error: category != null && !validCategory
-                  ? 'Choose a category for ${_direction.label.toLowerCase()} transactions.'
-                  : null,
-              options: categories,
-              optionLabel: (category) => category.label,
-              onChanged: (value) =>
-                  _updateCategoryRules(() => draft.category = value),
-            ),
-          ),
-          for (final condition in draft.conditions)
-            _conditionRow(draft, condition, fields),
-          if (category != null && !hasAlways)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
-              child: Wrap(
-                spacing: 8,
-                children: [
-                  Tooltip(
-                    message: 'Add condition',
-                    child: OutlinedButton(
-                      style: OutlinedButton.styleFrom(
-                        minimumSize: const Size(48, 40),
-                        padding: EdgeInsets.zero,
-                      ),
-                      onPressed: _saving || fields.isEmpty
-                          ? null
-                          : () => _updateCategoryRules(
-                              () => draft.conditions.add(
-                                _CategoryConditionDraft(),
-                              ),
-                            ),
-                      child: const Icon(Icons.add),
-                    ),
-                  ),
-                  if (draft.conditions.isEmpty)
-                    OutlinedButton(
-                      onPressed: _saving
-                          ? null
-                          : () => _updateCategoryRules(() {
-                              draft.conditions.add(
-                                _CategoryConditionDraft(
-                                  operator: CategoryOperator.always,
-                                ),
-                              );
-                            }),
-                      child: const Text('Always'),
-                    ),
-                ],
-              ),
-            ),
-        ],
-      ),
-    );
-    return Padding(
-      key: ObjectKey(draft),
-      padding: const EdgeInsets.only(top: 12),
-      child: _CategoryDeleteTarget(
-        key: ObjectKey(draft),
-        label: 'Delete category rule',
-        onDelete: _saving
-            ? null
-            : () => _updateCategoryRules(() => _categoryRules.remove(draft)),
-        builder: card,
-      ),
-    );
-  }
-
-  Widget _conditionRow(
-    _CategoryRuleDraft draft,
-    _CategoryConditionDraft condition,
-    List<RuleField> fields,
-  ) {
-    final field = condition.field;
-    final validField = fields.contains(field);
-    final operators = field != null && validField
-        ? CategoryOperator.forField(field)
-        : const <CategoryOperator>[];
-    final contents = Padding(
-      key: const ValueKey('category-condition-row'),
-      padding: const EdgeInsets.fromLTRB(12, 6, 12, 8),
-      child: condition.operator == CategoryOperator.always
-          ? ConstrainedBox(
-              constraints: const BoxConstraints(
-                minWidth: double.infinity,
-                minHeight: kMinInteractiveDimension,
-              ),
-              child: const Align(
-                alignment: AlignmentDirectional.centerStart,
-                child: Text('Always'),
-              ),
-            )
-          : Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                if (condition != draft.conditions.first) ...[
-                  _conditionDropdown<CategoryConnector>(
-                    label: 'Join',
-                    value: condition.connector,
-                    options: CategoryConnector.values,
-                    optionLabel: (connector) => connector.label,
-                    onChanged: (value) =>
-                        _updateCategoryRules(() => condition.connector = value),
-                  ),
-                  const SizedBox(height: 8),
-                ],
-                _conditionDropdown<RuleField>(
-                  label: 'Field',
-                  value: validField ? field : null,
-                  hint: field?.label,
-                  error: field != null && !validField
-                      ? 'Label this field in the email sample or choose another.'
-                      : null,
-                  options: fields,
-                  optionLabel: (field) => field.label,
-                  onChanged: (value) => _updateCategoryRules(() {
-                    condition.field = value;
-                    if (value != null &&
-                        !CategoryOperator.forField(value)
-                            .contains(condition.operator)) {
-                      condition.operator = null;
-                    }
-                  }),
-                ),
-                const SizedBox(height: 8),
-                _conditionDropdown<CategoryOperator>(
-                  label: 'Operator',
-                  value: operators.contains(condition.operator)
-                      ? condition.operator
-                      : null,
-                  hint: condition.operator?.label,
-                  options: operators,
-                  optionLabel: (operator) => operator.label,
-                  onChanged: (value) =>
-                      _updateCategoryRules(() => condition.operator = value),
-                ),
-                const SizedBox(height: 8),
-                TextFormField(
-                  initialValue: condition.value,
-                  enabled: !_saving,
-                  keyboardType: field == RuleField.amount
-                      ? const TextInputType.numberWithOptions(decimal: true)
-                      : TextInputType.text,
-                  decoration: const InputDecoration(
-                    border: OutlineInputBorder(),
-                    labelText: 'Value',
-                  ),
-                  onChanged: (value) {
-                    condition.value = value;
-                    if (_error != null) setState(() => _error = null);
-                  },
-                ),
-              ],
-            ),
-    );
-    return _CategoryDeleteTarget(
-      key: ObjectKey(condition),
-      label: 'Delete condition',
-      onDelete: _saving
-          ? null
-          : () => _removeCategoryCondition(draft, condition),
-      builder: (onLongPress) => _CategoryDeleteTarget.longPressTarget(
-        onLongPress: onLongPress,
-        child: contents,
-      ),
-    );
-  }
-
-  Widget _conditionDropdown<T>({
-    required String label,
-    required T? value,
-    required Iterable<T> options,
-    required String Function(T) optionLabel,
-    required ValueChanged<T?> onChanged,
-    String? hint,
-    String? error,
-  }) => DropdownButtonFormField<T>(
-    initialValue: value,
-    isExpanded: true,
-    hint: hint == null ? null : Text(hint, overflow: TextOverflow.ellipsis),
-    decoration: InputDecoration(
-      border: const OutlineInputBorder(),
-      labelText: label,
-      errorText: error,
-      errorMaxLines: 2,
-    ),
-    items: [
-      for (final option in options)
-        DropdownMenuItem<T>(
-          value: option,
-          child: Text(optionLabel(option), overflow: TextOverflow.ellipsis),
-        ),
-    ],
-    onChanged: _saving || options.isEmpty ? null : onChanged,
-  );
 
   TextSpan _highlightedBody() {
     final body = widget.message.body;
@@ -762,47 +417,23 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
               ),
             ],
             const SizedBox(height: 18),
-            Row(
-              children: [
-                Expanded(
-                  child: Align(
-                    alignment: AlignmentDirectional.centerStart,
-                    child: Semantics(
-                      expanded: _categoryRulesExpanded,
-                      child: OutlinedButton(
-                        onPressed: _saving
-                            ? null
-                            : () => setState(
-                                () => _categoryRulesExpanded =
-                                    !_categoryRulesExpanded,
-                              ),
-                        child: const Text('Category rules'),
-                      ),
+            Align(
+              alignment: AlignmentDirectional.centerEnd,
+              child: SegmentedButton<TransactionDirection>(
+                segments: [
+                  for (final direction in TransactionDirection.values)
+                    ButtonSegment(
+                      value: direction,
+                      label: Text(direction.label),
                     ),
-                  ),
-                ),
-                const SizedBox(width: 8),
-                SegmentedButton<TransactionDirection>(
-                  segments: [
-                    for (final direction in TransactionDirection.values)
-                      ButtonSegment(
-                        value: direction,
-                        label: Text(direction.label),
-                      ),
-                  ],
-                  selected: {_direction},
-                  onSelectionChanged: _saving
-                      ? null
-                      : (selection) => _updateCategoryRules(
-                          () => _direction = selection.single,
-                        ),
-                ),
-              ],
+                ],
+                selected: {_direction},
+                onSelectionChanged: _saving
+                    ? null
+                    : (selection) =>
+                          setState(() => _direction = selection.single),
+              ),
             ),
-            if (_categoryRulesExpanded) ...[
-              const SizedBox(height: 8),
-              _categoryRulesPanel(theme.colorScheme),
-            ],
             const SizedBox(height: 18),
             Text('Email sample', style: theme.textTheme.titleLarge),
             const SizedBox(height: 8),
@@ -901,136 +532,25 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
   }
 }
 
-class _CategoryRuleDraft {
-  _CategoryRuleDraft() : conditions = [];
-
-  _CategoryRuleDraft.fromRule(CategoryRule rule)
-    : category = rule.category,
-      conditions = [
-        for (final condition in rule.conditions)
-          _CategoryConditionDraft(
-            operator: condition.operator,
-            field: condition.field,
-            value: condition.value ?? '',
-            connector: condition.connector,
-          ),
-      ];
-
-  TransactionCategory? category;
-  final List<_CategoryConditionDraft> conditions;
-
-  CategoryRule toRule() => CategoryRule(
-    category: category!,
-    conditions: [
-      for (final condition in conditions)
-        CategoryCondition(
-          operator: condition.operator!,
-          field: condition.field,
-          value: condition.operator == CategoryOperator.always
-              ? null
-              : condition.value.trim(),
-          connector: condition.connector,
-        ),
-    ],
-  );
-}
-
-class _CategoryConditionDraft {
-  _CategoryConditionDraft({
-    this.operator,
-    this.field,
-    this.value = '',
-    this.connector,
-  });
-
-  CategoryOperator? operator;
-  RuleField? field;
-  String value;
-  CategoryConnector? connector;
-}
-
-class _CategoryDeleteTarget extends StatelessWidget {
-  const _CategoryDeleteTarget({
-    required super.key,
-    required this.label,
-    required this.onDelete,
-    required this.builder,
-  });
-
-  final String label;
-  final VoidCallback? onDelete;
-  final Widget Function(VoidCallback? onLongPress) builder;
-
-  static Widget longPressTarget({
-    required VoidCallback? onLongPress,
-    required Widget child,
-  }) => GestureDetector(
-    behavior: HitTestBehavior.opaque,
-    excludeFromSemantics: true,
-    onLongPress: onLongPress,
-    child: child,
-  );
-
-  Future<bool> _showDelete(BuildContext context) async {
-    return await showModalBottomSheet<bool>(
-          context: context,
-          builder: (context) => SafeArea(
-            child: ListTile(
-              leading: const Icon(Icons.delete_outline),
-              title: Text(label),
-              onTap: () => Navigator.of(context).pop(true),
-            ),
-          ),
-        ) ??
-        false;
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final delete = onDelete;
-    if (delete == null) return builder(null);
-
-    void deleteConfirmed(String interaction) {
-      delete();
-      AppLog.debug('rule.category_delete_confirmed', {
-        'label': label,
-        'interaction': interaction,
-      });
-    }
-
-    Future<void> openDelete() async {
-      if (await _showDelete(context) && context.mounted) {
-        deleteConfirmed('context_action');
-      }
-    }
-
-    return Semantics(
-      container: true,
-      customSemanticsActions: {CustomSemanticsAction(label: label): openDelete},
-      child: Dismissible(
-        key: key!,
-        direction: DismissDirection.endToStart,
-        resizeDuration: null,
-        confirmDismiss: (_) => _showDelete(context),
-        onDismissed: (_) => deleteConfirmed('swipe'),
-        child: builder(openDelete),
-      ),
-    );
-  }
-}
-
 class _RulePreviewPage extends StatefulWidget {
   const _RulePreviewPage({
     required this.message,
     required this.rules,
+    required this.categorySettings,
     required this.skippedSenders,
     required this.onSave,
   });
 
   final MailMessage message;
   final List<MailRule> rules;
+  final CategoryRuleSettings categorySettings;
   final int skippedSenders;
-  final Future<bool> Function(MailRule rule, RuleValues values) onSave;
+  final Future<bool> Function(
+    MailRule rule,
+    RuleValues values,
+    CategoryMatch categoryMatch,
+  )
+  onSave;
 
   @override
   State<_RulePreviewPage> createState() => _RulePreviewPageState();
@@ -1064,7 +584,9 @@ class _RulePreviewPageState extends State<_RulePreviewPage> {
                     AppLog.debug('rules.test_$event', {...context, ...fields})
               : null,
         );
-        final category = values == null ? null : rule.resolveCategory(values);
+        final category = values == null
+            ? null
+            : widget.categorySettings.resolve(values, rule.direction);
         AppLog.debug('rules.test_rule_completed', {
           ...context,
           'matched': values != null,
@@ -1085,13 +607,17 @@ class _RulePreviewPageState extends State<_RulePreviewPage> {
     return results;
   }
 
-  Future<void> _save(MailRule rule, RuleValues values) async {
+  Future<void> _save(
+    MailRule rule,
+    RuleValues values,
+    CategoryMatch categoryMatch,
+  ) async {
     setState(() {
       _savingRule = rule.id;
       _notice = null;
     });
     try {
-      final inserted = await widget.onSave(rule, values);
+      final inserted = await widget.onSave(rule, values, categoryMatch);
       if (!mounted) return;
       setState(() {
         _alreadySaved = true;
@@ -1186,7 +712,7 @@ class _RulePreviewPageState extends State<_RulePreviewPage> {
                         FilledButton.tonal(
                           onPressed: _alreadySaved || _savingRule != null
                               ? null
-                              : () => _save(result.rule, values),
+                              : () => _save(result.rule, values, category),
                           child: Text(
                             _savingRule == result.rule.id
                                 ? 'Saving…'

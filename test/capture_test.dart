@@ -34,24 +34,21 @@ void main() {
       2,
       Uint8List.fromList(utf8.encode(receipt)),
     );
-    final rule = _receiptRule(
-      receipt,
-      'First shop',
-      '30.25',
-      categoryRules: [
-        CategoryRule(
-          category: TransactionCategory.shopping,
-          conditions: const [
-            CategoryCondition(operator: CategoryOperator.always),
-          ],
-        ),
-      ],
-    );
+    final rule = _receiptRule(receipt, 'First shop', '30.25');
+    final values = rule.match(message)!;
+    final categoryMatch = CategoryRuleSettings(
+      debitDefault: TransactionCategory.shopping,
+    ).resolve(values, rule.direction);
     final store = _CaptureStore();
     final workspace = MailWorkspace(store);
 
     expect(
-      await workspace.saveMatch(message, rule, rule.match(message)!),
+      await workspace.saveMatch(
+        message,
+        rule,
+        values,
+        categoryMatch: categoryMatch,
+      ),
       isTrue,
     );
     expect(store.saved.values.single.category, TransactionCategory.shopping);
@@ -78,8 +75,13 @@ void main() {
         select('First shop', RuleField.merchant),
         select('29/11/2026', RuleField.transactionDate),
       ],
-      categoryRules: [
+    );
+    final categorySettings = CategoryRuleSettings(
+      debitDefault: TransactionCategory.billsAndUtilities,
+      rules: [
         CategoryRule(
+          id: 'first-shop-rule',
+          name: 'First shop',
           category: TransactionCategory.shopping,
           conditions: const [
             CategoryCondition(
@@ -112,6 +114,7 @@ void main() {
     Future<void> capture() => workspace.captureAccount(
       _account,
       [rule],
+      categorySettings: categorySettings,
       start: DateTime(2026, 12, 31),
       end: DateTime(2026, 12, 31),
       onProgress: progress.add,
@@ -146,9 +149,15 @@ void main() {
     expect(progress.last.skipped, 19);
     expect(store.saved, hasLength(2));
     expect(store.saved[first.hash]?.category, TransactionCategory.groceries);
-    expect(store.saved.values.last.category, TransactionCategory.others);
+    expect(
+      store.saved.values.last.category,
+      TransactionCategory.billsAndUtilities,
+    );
     final fallback = _captureEntries(logs, 'rule_evaluated').last;
-    expect(fallback, containsPair('categoryId', TransactionCategory.others.id));
+    expect(
+      fallback,
+      containsPair('categoryId', TransactionCategory.billsAndUtilities.id),
+    );
     expect(fallback, containsPair('categoryFallback', true));
     expect(fallback, isNot(contains('categoryRulePosition')));
     expect(store.cursorAccesses, 0);
@@ -173,11 +182,7 @@ void main() {
   test('logs per-email capture decisions with safe rule diagnostics', () async {
     final logs = _recordDebugLogs();
     final receipt = _receipt('Private shop', '97.25');
-    MailRule makeRule(
-      String name,
-      String source, {
-      List<CategoryRule> categoryRules = const [],
-    }) {
+    MailRule makeRule(String name, String source) {
       final message = MailMessage.parse(
         1,
         Uint8List.fromList(utf8.encode(source)),
@@ -194,15 +199,15 @@ void main() {
           mark('97.25', RuleField.amount),
           mark('Private shop', RuleField.merchant),
         ],
-        categoryRules: categoryRules,
       );
     }
 
-    final rule = makeRule(
-      'Purchases',
-      receipt,
-      categoryRules: [
+    final rule = makeRule('Purchases', receipt);
+    final categorySettings = CategoryRuleSettings(
+      rules: [
         CategoryRule(
+          id: 'groceries-rule',
+          name: 'Private category rule name',
           category: TransactionCategory.groceries,
           conditions: const [
             CategoryCondition(
@@ -213,6 +218,8 @@ void main() {
           ],
         ),
         CategoryRule(
+          id: 'shopping-rule',
+          name: 'Private fallback rule name',
           category: TransactionCategory.shopping,
           conditions: const [
             CategoryCondition(operator: CategoryOperator.always),
@@ -246,6 +253,7 @@ void main() {
     Future<void> capture() => workspace.captureAccount(
       _account,
       rules,
+      categorySettings: categorySettings,
       start: DateTime(2026, 12, 31),
       end: DateTime(2026, 12, 31),
       onProgress: progress.add,
@@ -300,6 +308,7 @@ void main() {
       containsPair('categoryId', TransactionCategory.shopping.id),
     );
     expect(attempts[1], containsPair('categoryRulePosition', 2));
+    expect(attempts[1], containsPair('categoryRuleId', 'shopping-rule'));
     expect(attempts[1], isNot(contains('categoryFallback')));
     expect(attempts.last, containsPair('reason', 'invalid_amount'));
     expect(attempts.last, containsPair('field', 'amount'));
@@ -309,7 +318,8 @@ void main() {
         matches(
           RegExp(
             r'Private shop|Private template literal|Private different label|'
-            r'Private invalid value|Private rule operand|97\.25|Receipt ends\.|test-password',
+            r'Private invalid value|Private rule operand|Private category rule name|'
+            r'Private fallback rule name|97\.25|Receipt ends\.|test-password',
           ),
         ),
       ),
@@ -323,7 +333,11 @@ void main() {
     expect(progress.last.duplicates, 1);
 
     logs.clear();
-    await workspace.syncAccount(_account, rules);
+    await workspace.syncAccount(
+      _account,
+      rules,
+      categorySettings: categorySettings,
+    );
     expect(_captureEntries(logs, 'message_outcome'), isEmpty);
     expect(_captureEntries(logs, 'rule_evaluated'), isEmpty);
     expect(logs.join('\n'), isNot(contains('bank@example.test')));
@@ -337,6 +351,10 @@ void main() {
         'Second shop',
         '900.25',
       ).replaceFirst('Amount:', 'Refund total:');
+      final thirdReceipt = _receipt(
+        'Third shop',
+        '8.10',
+      ).replaceFirst('Amount:', 'Card charge:');
       final rules = [
         _receiptRule(firstReceipt, 'First shop', '1,280.15'),
         _receiptRule(
@@ -344,16 +362,29 @@ void main() {
           'Second shop',
           '900.25',
           direction: TransactionDirection.credit,
-          categoryRules: [
-            CategoryRule(
-              category: TransactionCategory.refunds,
-              conditions: const [
-                CategoryCondition(operator: CategoryOperator.always),
-              ],
-            ),
-          ],
         ),
+        _receiptRule(thirdReceipt, 'Third shop', '8.10'),
       ];
+      final categorySettings = CategoryRuleSettings(
+        rules: [
+          CategoryRule(
+            id: 'refund-rule',
+            name: 'Refunds',
+            category: TransactionCategory.refunds,
+            conditions: const [
+              CategoryCondition(operator: CategoryOperator.always),
+            ],
+          ),
+          CategoryRule(
+            id: 'shopping-rule',
+            name: 'Shopping',
+            category: TransactionCategory.shopping,
+            conditions: const [
+              CategoryCondition(operator: CategoryOperator.always),
+            ],
+          ),
+        ],
+      );
       final store = _CaptureStore(initialCursor: const InboxCursor(9, 1));
       final reported = <SavedTransaction>[];
       final committedBeforeReporting = <bool>[];
@@ -375,7 +406,7 @@ void main() {
             2: firstReceipt,
             22: secondReceipt,
             23: firstReceipt,
-            24: _receipt('Third shop', '8.10'),
+            24: thirdReceipt,
           },
           searchUids: '1:$lastUid',
           onClose: () {},
@@ -401,6 +432,7 @@ void main() {
       await workspace.syncAccount(
         _account,
         [],
+        categorySettings: categorySettings,
         cache: cache,
         onTransactionSaved: report,
       );
@@ -432,6 +464,7 @@ void main() {
         workspace.syncAccount(
           _account,
           rules,
+          categorySettings: categorySettings,
           cache: cache,
           onTransactionSaved: report,
         ),
@@ -450,6 +483,7 @@ void main() {
       await workspace.syncAccount(
         _account,
         rules,
+        categorySettings: categorySettings,
         cache: cache,
         onTransactionSaved: report,
       );
@@ -464,10 +498,11 @@ void main() {
       ]);
       expect(committedBeforeReporting, [true, true, true]);
       expect(reported.map((txn) => txn.hash), store.saved.keys);
+      expect(reported.map((txn) => txn.ruleId), rules.map((rule) => rule.id));
       expect(reported.map((txn) => txn.category), [
-        TransactionCategory.others,
+        TransactionCategory.shopping,
         TransactionCategory.refunds,
-        TransactionCategory.others,
+        TransactionCategory.shopping,
       ]);
       expect(
         reported.map(
@@ -514,6 +549,9 @@ void main() {
     await workspace.syncAccount(
       _account,
       [_receiptRule(receipt, 'First shop', '1,280.15')],
+      categorySettings: CategoryRuleSettings(
+        debitDefault: TransactionCategory.shopping,
+      ),
       onTransactionSaved: (transaction) async {
         reported.add(transaction.values.merchant);
         if (transaction.values.merchant == 'First shop') {
@@ -524,6 +562,10 @@ void main() {
 
     expect(reported, ['First shop', 'Third shop']);
     expect(store.saved, hasLength(2));
+    expect(
+      store.saved.values.map((txn) => txn.category),
+      everyElement(TransactionCategory.shopping),
+    );
     expect(store.currentCursor.lastUid, 3);
     expect(
       logs.where(
@@ -553,11 +595,22 @@ void main() {
         ),
       );
 
-      await workspace.syncAccount(_account, [], cache: cache);
+      final categorySettings = CategoryRuleSettings();
+      await workspace.syncAccount(
+        _account,
+        [],
+        categorySettings: categorySettings,
+        cache: cache,
+      );
       expect((await cache.index(_account.id))?.uids, [3, 2]);
 
       validity++;
-      await workspace.syncAccount(_account, [], cache: cache);
+      await workspace.syncAccount(
+        _account,
+        [],
+        categorySettings: categorySettings,
+        cache: cache,
+      );
       final current = await cache.index(_account.id);
       expect(current?.validity, 10);
       expect(current?.uids, [for (var uid = 20; uid >= 1; uid--) uid]);
@@ -575,7 +628,6 @@ MailRule _receiptRule(
   String merchant,
   String amount, {
   TransactionDirection direction = TransactionDirection.debit,
-  List<CategoryRule> categoryRules = const [],
 }) {
   final sample = MailMessage.parse(2, Uint8List.fromList(utf8.encode(receipt)));
   TextMark select(String value, RuleField field) {
@@ -591,7 +643,6 @@ MailRule _receiptRule(
       select(amount, RuleField.amount),
       select(merchant, RuleField.merchant),
     ],
-    categoryRules: categoryRules,
   );
 }
 

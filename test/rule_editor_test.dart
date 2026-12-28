@@ -1,3 +1,4 @@
+import 'package:cointrail/category_rule_pages.dart';
 import 'package:cointrail/mail_content.dart';
 import 'package:cointrail/rule_editor.dart';
 import 'package:cointrail/rules.dart';
@@ -128,8 +129,9 @@ void main() {
         home: MessagePage(
           message: _secondMessage,
           rules: rules,
+          categorySettings: CategoryRuleSettings(),
           onSaveRule: (_) async {},
-          onSaveTransaction: (_, _) async =>
+          onSaveTransaction: (_, _, _) async =>
               throw StateError('Private transaction failure'),
         ),
       ),
@@ -286,8 +288,9 @@ void main() {
           home: MessagePage(
             message: _sample,
             rules: const [],
+            categorySettings: CategoryRuleSettings(),
             onSaveRule: (rule) async => saved = rule,
-            onSaveTransaction: (rule, values) async => false,
+            onSaveTransaction: (rule, values, category) async => false,
           ),
         ),
       );
@@ -362,8 +365,9 @@ void main() {
         home: MessagePage(
           message: message,
           rules: const [],
+          categorySettings: CategoryRuleSettings(),
           onSaveRule: (rule) async => saved = rule,
-          onSaveTransaction: (_, _) async => false,
+          onSaveTransaction: (_, _, _) async => false,
         ),
       ),
     );
@@ -411,8 +415,9 @@ void main() {
         home: MessagePage(
           message: message,
           rules: const [],
+          categorySettings: CategoryRuleSettings(),
           onSaveRule: (rule) async => saved = rule,
-          onSaveTransaction: (_, _) async => false,
+          onSaveTransaction: (_, _, _) async => false,
         ),
       ),
     );
@@ -464,64 +469,218 @@ void main() {
     expect(find.text('Invalid time format'), findsNothing);
   });
 
-  testWidgets('adds an explicit Always category to a new mail rule', (
+  testWidgets('creates a named standalone rule with an explicit Always', (
     tester,
   ) async {
-    MailRule? saved;
+    final initial = CategoryRuleSettings();
+    CategoryRuleSettings? saved;
     await tester.pumpWidget(
       MaterialApp(
-        home: RuleEditorPage(
-          message: _sample,
-          initialMarks: _categoryRuleMarks,
-          onSave: (rule) async => saved = rule,
+        home: CategoryRulesPage(
+          settings: initial,
+          onSave: (settings) async => saved = settings,
         ),
       ),
     );
 
-    await tester.tap(find.text('Category rules'));
+    await tester.tap(find.text('Create new +'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Add category rule'));
-    await tester.pumpAndSettle();
+    expect(find.text('Email sample'), findsNothing);
+    await tester.enterText(
+      find.widgetWithText(TextFormField, 'Rule name'),
+      '  Salary payments  ',
+    );
     await tester.tap(find.byType(DropdownButtonFormField<TransactionCategory>));
     await tester.pumpAndSettle();
-    final groceries = find.text('Groceries').last;
-    await tester.ensureVisible(groceries);
-    await tester.tap(groceries);
+    final salaryOptions = find.text('Salary');
+    if (salaryOptions.evaluate().isEmpty) {
+      await tester.scrollUntilVisible(
+        salaryOptions,
+        160,
+        scrollable: find.byType(Scrollable).last,
+      );
+    }
+    final salary = salaryOptions.last;
+    await tester.ensureVisible(salary);
+    await tester.tap(salary);
     await tester.pumpAndSettle();
-    final addCondition = find.descendant(
-      of: find.byTooltip('Add condition'),
-      matching: find.byType(OutlinedButton),
-    );
-    final always = find.widgetWithText(OutlinedButton, 'Always');
-    expect(addCondition, findsOneWidget);
-    expect(always, findsOneWidget);
-    expect(
-      tester.getRect(addCondition).overlaps(tester.getRect(always)),
-      isFalse,
-    );
-    await tester.tap(always);
+
+    await tester.tap(find.text('Save rule'));
     await tester.pumpAndSettle();
+    expect(saved, isNull);
+    expect(find.text('Add a condition or choose Always.'), findsOneWidget);
+
+    await tester.tap(find.widgetWithText(OutlinedButton, 'Always'));
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('Add condition'), findsNothing);
     await tester.tap(find.text('Save rule'));
     await tester.pumpAndSettle();
 
-    final categoryRule = saved!.categoryRules.single;
-    expect(categoryRule.category, TransactionCategory.groceries);
-    expect(categoryRule.conditions.single.operator, CategoryOperator.always);
+    final rule = saved!.rules.single;
+    expect(rule.name, 'Salary payments');
+    expect(rule.category, TransactionCategory.salary);
+    expect(rule.conditions.single.operator, CategoryOperator.always);
+    expect(find.text(rule.name), findsOneWidget);
+    expect(initial.rules, isEmpty);
   });
 
   testWidgets(
-    'preserves incompatible drafts and deletes only the selected item',
+    'saves direction defaults and restores the saved value on failure',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(360, 800);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+      final initial = CategoryRuleSettings();
+      CategoryRuleSettings? saved;
+      var reject = false;
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData.dark(),
+          home: CategoryRulesPage(
+            settings: initial,
+            onSave: (settings) async {
+              if (reject) throw StateError('Storage failure');
+              saved = settings;
+            },
+          ),
+        ),
+      );
+
+      final defaults = find.byType(DropdownButton<TransactionCategory>);
+      final debit = defaults.first;
+      final credit = defaults.last;
+      expect(
+        tester.widget<DropdownButton<TransactionCategory>>(debit).value,
+        TransactionCategory.others,
+      );
+      expect(
+        tester.widget<DropdownButton<TransactionCategory>>(credit).value,
+        TransactionCategory.others,
+      );
+
+      await tester.tap(debit);
+      await tester.pumpAndSettle();
+      expect(find.text('Salary'), findsNothing);
+      await tester.tap(find.text('Groceries').last);
+      await tester.pumpAndSettle();
+      expect(saved?.debitDefault, TransactionCategory.groceries);
+      expect(saved?.creditDefault, TransactionCategory.others);
+
+      reject = true;
+      await tester.tap(credit);
+      await tester.pumpAndSettle();
+      expect(find.text('Salary'), findsOneWidget);
+      await tester.tap(find.text('Salary'));
+      await tester.pumpAndSettle();
+      expect(
+        find.text('Couldn’t save category rules. Try again.'),
+        findsOneWidget,
+      );
+      expect(
+        tester.widget<DropdownButton<TransactionCategory>>(credit).value,
+        TransactionCategory.others,
+      );
+      expect(saved?.creditDefault, TransactionCategory.others);
+    },
+  );
+
+  testWidgets('filters category rules by name without changing priority', (
+    tester,
+  ) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(360, 800);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPhysicalSize);
+    final settings = CategoryRuleSettings(
+      rules: [
+        for (final name in ['Local Market', 'Weekly shop', 'MARKET delivery'])
+          CategoryRule(
+            id: name,
+            name: name,
+            category: TransactionCategory.groceries,
+            conditions: const [
+              CategoryCondition(operator: CategoryOperator.always),
+            ],
+          ),
+      ],
+    );
+    final saves = <CategoryRuleSettings>[];
+    await tester.pumpWidget(
+      MaterialApp(
+        home: CategoryRulesPage(
+          settings: settings,
+          onSave: (next) async => saves.add(next),
+        ),
+      ),
+    );
+
+    final search = find.byWidgetPredicate(
+      (widget) =>
+          widget is TextField &&
+          (widget.decoration?.labelText == 'Search by name' ||
+              widget.decoration?.hintText == 'Search by name'),
+    );
+    final create = find.widgetWithText(FilledButton, 'Create new +');
+    final first = find.text('Local Market');
+    final middle = find.text('Weekly shop');
+    final last = find.text('MARKET delivery');
+    final noResults = find.text('No category rules match your search.');
+    final createBounds = tester.getRect(create);
+    final searchBounds = tester.getRect(search);
+    expect(createBounds.right, lessThan(searchBounds.left));
+    expect(searchBounds.height, closeTo(createBounds.height, 8));
+    final decoration = tester.widget<TextField>(search).decoration!;
+    expect(
+      decoration.enabledBorder ?? decoration.border,
+      isA<OutlineInputBorder>().having(
+        (border) => border.borderRadius.topLeft.x,
+        'corner radius',
+        greaterThanOrEqualTo(20),
+      ),
+    );
+    expect(noResults, findsNothing);
+
+    await tester.enterText(search, '  mArKeT  ');
+    await tester.pumpAndSettle();
+    expect(tester.getSize(search).height, closeTo(searchBounds.height, 1));
+    expect(first, findsOneWidget);
+    expect(middle, findsNothing);
+    expect(last, findsOneWidget);
+    expect(tester.getTopLeft(first).dy, lessThan(tester.getTopLeft(last).dy));
+    expect(create, findsOneWidget);
+    expect(find.text('Default debit category'), findsOneWidget);
+    expect(find.text('Default credit category'), findsOneWidget);
+
+    await tester.enterText(search, 'Groceries');
+    await tester.pumpAndSettle();
+    expect(noResults, findsOneWidget);
+    expect(find.byType(ListTile), findsNothing);
+
+    await tester.enterText(search, '');
+    await tester.pumpAndSettle();
+    expect(noResults, findsNothing);
+    expect(tester.getTopLeft(first).dy, lessThan(tester.getTopLeft(middle).dy));
+    expect(tester.getTopLeft(middle).dy, lessThan(tester.getTopLeft(last).dy));
+    expect(saves, isEmpty);
+
+    tester.view.physicalSize = const Size(900, 800);
+    await tester.pumpAndSettle();
+    expect(tester.getSize(search).width, lessThanOrEqualTo(224));
+  });
+
+  testWidgets(
+    'edits conditions and deletes the selected rule from the ordered list',
     (tester) async {
       tester.view.devicePixelRatio = 1;
       tester.view.physicalSize = const Size(600, 1200);
       addTearDown(tester.view.resetDevicePixelRatio);
       addTearDown(tester.view.resetPhysicalSize);
-      final previous = MailRule.fromSample(
-        name: 'Card payment',
-        sample: _sample,
-        marks: _categoryRuleMarks,
-        categoryRules: [
+      final original = CategoryRuleSettings(
+        rules: [
           CategoryRule(
+            id: 'groceries',
+            name: 'Groceries over 30',
             category: TransactionCategory.groceries,
             conditions: const [
               CategoryCondition(
@@ -538,6 +697,8 @@ void main() {
             ],
           ),
           CategoryRule(
+            id: 'other',
+            name: 'Everything else',
             category: TransactionCategory.others,
             conditions: const [
               CategoryCondition(operator: CategoryOperator.always),
@@ -545,164 +706,92 @@ void main() {
           ),
         ],
       );
-      MailRule? saved;
+      CategoryRuleSettings? saved;
       await tester.pumpWidget(
         MaterialApp(
-          home: RuleEditorPage(
-            message: _sample,
-            previous: previous,
-            initialMarks: _categoryRuleMarks,
-            onSave: (rule) async => saved = rule,
+          home: CategoryRulesPage(
+            settings: original,
+            onSave: (settings) async => saved = settings,
           ),
         ),
       );
-
-      final conditionRows = find.byKey(
-        const ValueKey('category-condition-row'),
-      );
-      final joins = find.byType(DropdownButtonFormField<CategoryConnector>);
-      final save = find.text('Save changes');
       Future<void> tap(Finder finder) async {
         await tester.tap(finder);
         await tester.pumpAndSettle();
       }
 
-      await tap(find.text('Category rules'));
-      expect(conditionRows, findsNWidgets(3));
+      await tap(find.text('Groceries over 30'));
+      final rows = find.byKey(const ValueKey('category-condition-row'));
+      final joins = find.byType(DropdownButtonFormField<CategoryConnector>);
+      expect(rows, findsNWidgets(2));
       expect(joins, findsOneWidget);
-      expect(find.text('Delete category rule'), findsNothing);
       expect(find.text('Delete condition'), findsNothing);
-      await tap(find.text('Credit'));
-      expect(
-        find.text('Choose a category for credit transactions.'),
-        findsOneWidget,
-      );
-      await tap(save);
-      expect(saved, isNull);
-      await tap(find.text('Debit'));
-      expect(
-        find.text('Choose a category for credit transactions.'),
-        findsNothing,
-      );
 
-      final firstRow = tester.getRect(conditionRows.first);
+      final firstRow = tester.getRect(rows.first);
       await tester.longPressAt(firstRow.topLeft + const Offset(6, 8));
       await tester.pumpAndSettle();
-      expect(conditionRows, findsNWidgets(3));
       await tap(find.text('Delete condition'));
+      expect(rows, findsOneWidget);
       expect(joins, findsNothing);
-      expect(conditionRows, findsNWidgets(2));
 
-      final remainingRow = tester.getRect(conditionRows.first);
+      final secondRow = tester.getRect(rows);
       await tester.dragFrom(
-        remainingRow.topRight + const Offset(-8, 6),
-        const Offset(-260, 0),
+        secondRow.topRight + const Offset(-12, 9),
+        const Offset(-320, 0),
       );
       await tester.pumpAndSettle();
       await tap(find.text('Delete condition'));
-      await tap(save);
+      await tap(find.text('Save changes'));
       expect(saved, isNull);
-      expect(
-        find.text('Category rule 1 needs a condition or Always.'),
-        findsOneWidget,
-      );
+      expect(find.text('Add a condition or choose Always.'), findsOneWidget);
       await tap(find.widgetWithText(OutlinedButton, 'Always'));
 
-      await tap(find.byTooltip('Move category rule down').first);
-      expect(
-        tester
-            .widgetList<DropdownButtonFormField<TransactionCategory>>(
-              find.byType(DropdownButtonFormField<TransactionCategory>),
-            )
-            .map((dropdown) => dropdown.initialValue),
-        [TransactionCategory.others, TransactionCategory.groceries],
+      final always = tester.getRect(rows);
+      await tester.dragFrom(
+        always.centerRight - const Offset(14, 0),
+        const Offset(-320, 0),
       );
-      await tester.drag(find.text('Category rule 1'), const Offset(-260, 0));
       await tester.pumpAndSettle();
-      await tap(find.text('Delete category rule'));
-      await tap(save);
+      expect(find.text('Delete category rule'), findsNothing);
+      await tap(find.text('Delete condition'));
+      expect(rows, findsNothing);
+      await tap(find.widgetWithText(OutlinedButton, 'Always'));
+      await tap(find.text('Save changes'));
+      expect(saved?.rules.first.id, 'groceries');
       expect(
-        saved?.categoryRules.single.category,
-        TransactionCategory.groceries,
-      );
-      expect(
-        saved?.categoryRules.single.conditions.single.operator,
+        saved?.rules.first.conditions.single.operator,
         CategoryOperator.always,
       );
-      expect(previous.categoryRules, hasLength(2));
-      expect(previous.categoryRules.first.conditions, hasLength(2));
+
+      await tap(find.byTooltip('Move category rule down').first);
+      expect(saved?.rules.map((rule) => rule.id), ['other', 'groceries']);
+      expect(find.text('Delete category rule'), findsNothing);
+
+      final firstRule = find.text('Everything else');
+      final subtitle = find.text('Others').last;
+      final firstRuleLeft = tester.getTopLeft(firstRule).dx;
+      final subtitleLeft = tester.getTopLeft(subtitle).dx;
+      final swipe = await tester.startGesture(tester.getCenter(firstRule));
+      await swipe.moveBy(const Offset(-24, 0));
+      await swipe.moveBy(const Offset(-80, 0));
+      await tester.pump();
+      final nameDelta = tester.getTopLeft(firstRule).dx - firstRuleLeft;
+      expect(nameDelta, lessThan(-40));
+      expect(
+        tester.getTopLeft(subtitle).dx - subtitleLeft,
+        closeTo(nameDelta, 1),
+      );
+      await swipe.cancel();
+      await tester.pumpAndSettle();
+
+      await tester.drag(firstRule, const Offset(-320, 0));
+      await tester.pumpAndSettle();
+      await tap(find.text('Delete category rule'));
+      expect(saved?.rules.single.id, 'groceries');
+      expect(original.rules, hasLength(2));
+      expect(original.rules.first.conditions, hasLength(2));
     },
   );
-
-  testWidgets('swipes the category card and Always condition independently', (
-    tester,
-  ) async {
-    final previous = MailRule.fromSample(
-      name: 'Card payment',
-      sample: _sample,
-      marks: _categoryRuleMarks,
-      categoryRules: [
-        CategoryRule(
-          category: TransactionCategory.groceries,
-          conditions: const [
-            CategoryCondition(operator: CategoryOperator.always),
-          ],
-        ),
-      ],
-    );
-    await tester.pumpWidget(
-      MaterialApp(
-        home: RuleEditorPage(
-          message: _sample,
-          previous: previous,
-          initialMarks: _categoryRuleMarks,
-          onSave: (_) async {},
-        ),
-      ),
-    );
-    await tester.tap(find.text('Category rules'));
-    await tester.pumpAndSettle();
-
-    final header = find.text('Category rule 1');
-    final category = find.byType(DropdownButtonFormField<TransactionCategory>);
-    final row = find.byKey(const ValueKey('category-condition-row'));
-    final categoryLeft = tester.getTopLeft(category).dx;
-    final rowLeft = tester.getTopLeft(row).dx;
-
-    final headerDrag = await tester.startGesture(tester.getCenter(header));
-    await headerDrag.moveBy(const Offset(-24, 0));
-    await headerDrag.moveBy(const Offset(-80, 0));
-    await tester.pump();
-    final categoryOffset = tester.getTopLeft(category).dx - categoryLeft;
-    final rowOffset = tester.getTopLeft(row).dx - rowLeft;
-    expect(categoryOffset, lessThan(-40));
-    expect(rowOffset, closeTo(categoryOffset, 1));
-    await headerDrag.cancel();
-    await tester.pumpAndSettle();
-
-    final rowRect = tester.getRect(row);
-    final start = Offset(
-      tester.getRect(category).right - 20,
-      rowRect.center.dy,
-    );
-    expect(start.dx, greaterThan(rowRect.center.dx));
-    await tester.dragFrom(start, const Offset(-360, 0));
-    await tester.pumpAndSettle();
-    expect(find.text('Delete category rule'), findsNothing);
-    expect(find.text('Delete condition'), findsOneWidget);
-    await tester.tap(find.text('Delete condition'));
-    await tester.pumpAndSettle();
-
-    expect(row, findsNothing);
-    expect(header, findsOneWidget);
-    expect(
-      tester
-          .widget<DropdownButtonFormField<TransactionCategory>>(category)
-          .initialValue,
-      TransactionCategory.groceries,
-    );
-    expect(find.widgetWithText(OutlinedButton, 'Always'), findsOneWidget);
-  });
 
   testWidgets(
     'previews an existing match and writes only after explicit save',
@@ -715,8 +804,12 @@ void main() {
         name: 'Card payment',
         sample: _sample,
         marks: _categoryRuleMarks,
-        categoryRules: [
+      );
+      final categorySettings = CategoryRuleSettings(
+        rules: [
           CategoryRule(
+            id: 'groceries',
+            name: 'Market',
             category: TransactionCategory.groceries,
             conditions: const [
               CategoryCondition(
@@ -727,6 +820,8 @@ void main() {
             ],
           ),
           CategoryRule(
+            id: 'dining',
+            name: 'Dining',
             category: TransactionCategory.foodAndDining,
             conditions: const [
               CategoryCondition(operator: CategoryOperator.always),
@@ -735,14 +830,17 @@ void main() {
         ],
       );
       RuleValues? transaction;
+      CategoryMatch? savedCategory;
       await tester.pumpWidget(
         MaterialApp(
           home: MessagePage(
             message: _secondMessage,
             rules: [rule],
+            categorySettings: categorySettings,
             onSaveRule: (_) async {},
-            onSaveTransaction: (_, values) async {
+            onSaveTransaction: (_, values, category) async {
               transaction = values;
+              savedCategory = category;
               return true;
             },
           ),
@@ -763,6 +861,8 @@ void main() {
       await tester.tap(find.text('Save transaction'));
       await tester.pumpAndSettle();
       expect(transaction?.merchant, 'Cafe');
+      expect(savedCategory?.ruleId, 'dining');
+      expect(savedCategory?.category, TransactionCategory.foodAndDining);
       expect(find.text('Transaction saved.'), findsOneWidget);
     },
   );

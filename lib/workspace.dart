@@ -107,6 +107,7 @@ class CointrailStore {
 
   static const channel = MethodChannel('cointrail/storage');
   static const _themeKey = 'settings/theme';
+  static const _categoryRulesKey = 'settings/categoryRules';
 
   Future<List<Map<String, dynamic>>> _values(String prefix) async {
     final rows = await channel.invokeListMethod<String>('listValues', {
@@ -132,6 +133,22 @@ class CointrailStore {
 
   Future<void> setThemeMode(ThemeMode mode) =>
       _write(_themeKey, {'mode': mode.name});
+
+  Future<CategoryRuleSettings> categoryRuleSettings() async {
+    final stored = (await _values(_categoryRulesKey)).singleOrNull;
+    return stored == null
+        ? CategoryRuleSettings()
+        : CategoryRuleSettings.fromJson(stored);
+  }
+
+  Future<void> saveCategoryRuleSettings(CategoryRuleSettings settings) async {
+    await _write(_categoryRulesKey, settings.toJson());
+    AppLog.info('category_rules.saved', {
+      'rules': settings.rules.length,
+      'debitDefault': settings.debitDefault.id,
+      'creditDefault': settings.creditDefault.id,
+    });
+  }
 
   Future<List<MailboxAccount>> accounts() async => [
     for (final value in await _values('account/'))
@@ -360,20 +377,7 @@ class MailWorkspace {
     MailMessage message,
     MailRule rule,
     RuleValues values, {
-    Future<void> Function(SavedTransaction transaction)? onTransactionSaved,
-  }) async => _saveMatch(
-    message,
-    rule,
-    values,
-    rule.resolveCategory(values).category,
-    onTransactionSaved: onTransactionSaved,
-  );
-
-  Future<bool> _saveMatch(
-    MailMessage message,
-    MailRule rule,
-    RuleValues values,
-    TransactionCategory category, {
+    required CategoryMatch categoryMatch,
     Future<void> Function(SavedTransaction transaction)? onTransactionSaved,
   }) async {
     final transaction = SavedTransaction(
@@ -391,7 +395,7 @@ class MailWorkspace {
         time: values.transactionTime,
       ),
       direction: rule.direction,
-      category: category,
+      category: categoryMatch.category,
     );
     final inserted = await store.saveTransaction(transaction);
     if (inserted && onTransactionSaved != null) {
@@ -407,6 +411,7 @@ class MailWorkspace {
   Future<void> captureAccount(
     MailboxAccount account,
     List<MailRule> rules, {
+    required CategoryRuleSettings categorySettings,
     required DateTime start,
     required DateTime end,
     required void Function(CaptureProgress) onProgress,
@@ -439,6 +444,7 @@ class MailWorkspace {
         session,
         uids,
         bySender,
+        categorySettings,
         logMessages: AppLog.debugEnabled,
         onOutcome: (outcome) {
           processed++;
@@ -461,6 +467,7 @@ class MailWorkspace {
   Future<void> syncAccount(
     MailboxAccount account,
     List<MailRule> rules, {
+    required CategoryRuleSettings categorySettings,
     InboxCache? cache,
     Future<void> Function(SavedTransaction transaction)? onTransactionSaved,
   }) async {
@@ -478,6 +485,7 @@ class MailWorkspace {
           session,
           cache,
           bySender,
+          categorySettings,
           previousUid: previousUid,
           checkpointReset: !sameInbox,
           elapsed: elapsed,
@@ -496,6 +504,7 @@ class MailWorkspace {
         session,
         uids,
         bySender,
+        categorySettings,
         onTransactionSaved: onTransactionSaved,
         onOutcome: (outcome) {
           if (outcome == _CaptureOutcome.saved) saved++;
@@ -515,7 +524,8 @@ class MailWorkspace {
     String accountId,
     ImapSession session,
     InboxCache cache,
-    Map<String, List<MailRule>> bySender, {
+    Map<String, List<MailRule>> bySender,
+    CategoryRuleSettings categorySettings, {
     required int previousUid,
     required bool checkpointReset,
     required Stopwatch elapsed,
@@ -572,6 +582,7 @@ class MailWorkspace {
           capture,
           headers,
           bySender,
+          categorySettings,
           onTransactionSaved: onTransactionSaved,
           onOutcome: (outcome) {
             if (outcome == _CaptureOutcome.saved) saved++;
@@ -680,7 +691,8 @@ class MailWorkspace {
   Future<void> _scan(
     ImapSession session,
     List<int> uids,
-    Map<String, List<MailRule>> bySender, {
+    Map<String, List<MailRule>> bySender,
+    CategoryRuleSettings categorySettings, {
     bool logMessages = false,
     void Function(_CaptureOutcome)? onOutcome,
     Future<void> Function(int)? onBatch,
@@ -696,6 +708,7 @@ class MailWorkspace {
         batch,
         headers,
         bySender,
+        categorySettings,
         logMessages: logMessages,
         offset: index,
         onOutcome: onOutcome,
@@ -709,7 +722,8 @@ class MailWorkspace {
     ImapSession session,
     List<int> batch,
     Map<int, MailHeader> headers,
-    Map<String, List<MailRule>> bySender, {
+    Map<String, List<MailRule>> bySender,
+    CategoryRuleSettings categorySettings, {
     bool logMessages = false,
     int offset = 0,
     void Function(_CaptureOutcome)? onOutcome,
@@ -740,6 +754,7 @@ class MailWorkspace {
           session,
           uid,
           candidates,
+          categorySettings,
           email: email,
           onTransactionSaved: onTransactionSaved,
         );
@@ -751,7 +766,8 @@ class MailWorkspace {
   Future<_CaptureOutcome> _captureMessage(
     ImapSession session,
     int uid,
-    List<MailRule> rules, {
+    List<MailRule> rules,
+    CategoryRuleSettings categorySettings, {
     Map<String, Object>? email,
     Future<void> Function(SavedTransaction transaction)? onTransactionSaved,
   }) async {
@@ -772,7 +788,7 @@ class MailWorkspace {
     for (final rule in rules) {
       final ({RuleValues values, CategoryMatch categoryMatch})? match;
       try {
-        match = _matchCaptureRule(message, rule, email);
+        match = _matchCaptureRule(message, rule, categorySettings, email);
       } catch (error, stack) {
         AppLog.error('capture.rule_evaluation_failed', error, stack, {
           'ruleId': rule.id,
@@ -787,11 +803,11 @@ class MailWorkspace {
       }
       if (match == null) continue;
       try {
-        final inserted = await _saveMatch(
+        final inserted = await saveMatch(
           message,
           rule,
           match.values,
-          match.categoryMatch.category,
+          categoryMatch: match.categoryMatch,
           onTransactionSaved: onTransactionSaved,
         );
         final outcome = inserted
@@ -802,6 +818,7 @@ class MailWorkspace {
       } catch (error, stack) {
         AppLog.error('capture.transaction_save_failed', error, stack, {
           'ruleId': rule.id,
+          ...match.categoryMatch.logFields,
         });
         _logCaptureOutcome(email, 'failed', reason: 'save_failed', rule: rule);
         rethrow;
@@ -814,6 +831,7 @@ class MailWorkspace {
   ({RuleValues values, CategoryMatch categoryMatch})? _matchCaptureRule(
     MailMessage message,
     MailRule rule,
+    CategoryRuleSettings categorySettings,
     Map<String, Object>? email,
   ) {
     Map<String, Object>? rejection;
@@ -841,7 +859,10 @@ class MailWorkspace {
     final values = rule.match(message, trace: email == null ? null : trace);
     final match = values == null
         ? null
-        : (values: values, categoryMatch: rule.resolveCategory(values));
+        : (
+            values: values,
+            categoryMatch: categorySettings.resolve(values, rule.direction),
+          );
     if (email != null) {
       AppLog.debug('capture.rule_evaluated', {
         ...email,

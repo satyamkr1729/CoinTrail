@@ -236,11 +236,24 @@ class CategoryCondition {
 
 class CategoryRule {
   CategoryRule({
+    required this.id,
+    required String name,
     required this.category,
     required List<CategoryCondition> conditions,
-  }) : conditions = List.unmodifiable(conditions);
+  }) : name = name.trim(),
+       conditions = List.unmodifiable(conditions) {
+    if (id.trim().isEmpty) {
+      throw const FormatException('A category rule needs an ID.');
+    }
+    if (this.name.isEmpty) {
+      throw const FormatException('Enter a category rule name.');
+    }
+    _validateConditions();
+  }
 
   factory CategoryRule.fromJson(Map<String, dynamic> json) => CategoryRule(
+    id: json['id'] as String,
+    name: json['name'] as String,
     category: TransactionCategory.fromId(json['category'] as String),
     conditions: [
       for (final condition in json['conditions'] as List)
@@ -248,27 +261,21 @@ class CategoryRule {
     ],
   );
 
+  final String id;
+  final String name;
   final TransactionCategory category;
   final List<CategoryCondition> conditions;
 
   Map<String, dynamic> toJson() => {
+    'id': id,
+    'name': name,
     'category': category.id,
     'conditions': [for (final condition in conditions) condition.toJson()],
   };
 
-  void _validate(
-    TransactionDirection direction,
-    Set<RuleField> fields,
-    int position,
-  ) {
-    final label = 'Category rule $position';
-    if (!category.supportsDirection(direction)) {
-      throw FormatException('$label needs a ${direction.label} category.');
-    }
+  void _validateConditions() {
     if (conditions.isEmpty) {
-      throw FormatException(
-        '$label needs a condition. Choose Always to match every email.',
-      );
+      throw const FormatException('Add a condition or choose Always.');
     }
     for (final (index, condition) in conditions.indexed) {
       final CategoryCondition(:operator, :field, :value, :connector) =
@@ -278,31 +285,25 @@ class CategoryRule {
             field != null ||
             value != null ||
             connector != null) {
-          throw FormatException('$label must use Always on its own.');
+          throw const FormatException('Use Always on its own.');
         }
         continue;
       }
       if ((index == 0) != (connector == null)) {
-        throw FormatException('$label needs AND or OR between conditions.');
+        throw const FormatException('Use AND or OR between conditions.');
       }
-      if (field == null || !fields.contains(field)) {
-        throw FormatException(
-          '$label needs a labeled transaction field for each condition.',
-        );
+      if (field == null || field == RuleField.ignore) {
+        throw const FormatException('Choose a field for each condition.');
       }
       if (!CategoryOperator.forField(field).contains(operator)) {
-        throw FormatException(
-          '$label needs a valid operator for ${field.label}.',
-        );
+        throw FormatException('Choose a valid operator for ${field.label}.');
       }
       if (value == null || value.trim().isEmpty) {
-        throw FormatException(
-          '$label needs a comparison value for ${field.label}.',
-        );
+        throw FormatException('Enter a comparison value for ${field.label}.');
       }
       if (field == RuleField.amount && parseAmountMinor(value) == null) {
-        throw FormatException(
-          '$label needs a valid amount, for example 1,250.50.',
+        throw const FormatException(
+          'Enter a valid amount, for example 1,250.50.',
         );
       }
     }
@@ -321,10 +322,79 @@ class CategoryRule {
 }
 
 class CategoryMatch {
-  const CategoryMatch({required this.category, this.rulePosition});
+  const CategoryMatch({required this.category, this.ruleId, this.rulePosition});
 
   final TransactionCategory category;
+  final String? ruleId;
   final int? rulePosition;
+}
+
+class CategoryRuleSettings {
+  CategoryRuleSettings({
+    List<CategoryRule> rules = const [],
+    this.debitDefault = TransactionCategory.others,
+    this.creditDefault = TransactionCategory.others,
+  }) : rules = List.unmodifiable(rules) {
+    if (!debitDefault.supportsDirection(TransactionDirection.debit) ||
+        !creditDefault.supportsDirection(TransactionDirection.credit)) {
+      throw const FormatException(
+        'Choose a compatible category for each default.',
+      );
+    }
+    if (this.rules.map((rule) => rule.id).toSet().length != this.rules.length) {
+      throw const FormatException('Category rule IDs must be unique.');
+    }
+  }
+
+  factory CategoryRuleSettings.fromJson(Map<String, dynamic> json) {
+    final defaults = json['defaults'] as Map<String, dynamic>;
+    return CategoryRuleSettings(
+      debitDefault: TransactionCategory.fromId(defaults['debit'] as String),
+      creditDefault: TransactionCategory.fromId(defaults['credit'] as String),
+      rules: [
+        for (final rule in json['rules'] as List)
+          CategoryRule.fromJson(rule as Map<String, dynamic>),
+      ],
+    );
+  }
+
+  final TransactionCategory debitDefault;
+  final TransactionCategory creditDefault;
+  final List<CategoryRule> rules;
+
+  CategoryRuleSettings copyWith({
+    List<CategoryRule>? rules,
+    TransactionCategory? debitDefault,
+    TransactionCategory? creditDefault,
+  }) => CategoryRuleSettings(
+    rules: rules ?? this.rules,
+    debitDefault: debitDefault ?? this.debitDefault,
+    creditDefault: creditDefault ?? this.creditDefault,
+  );
+
+  Map<String, dynamic> toJson() => {
+    'defaults': {'debit': debitDefault.id, 'credit': creditDefault.id},
+    'rules': [for (final rule in rules) rule.toJson()],
+  };
+
+  TransactionCategory defaultForDirection(TransactionDirection direction) =>
+      switch (direction) {
+        TransactionDirection.debit => debitDefault,
+        TransactionDirection.credit => creditDefault,
+      };
+
+  CategoryMatch resolve(RuleValues values, TransactionDirection direction) {
+    for (final (index, rule) in rules.indexed) {
+      if (rule.category.supportsDirection(direction) && rule._matches(values)) {
+        return CategoryMatch(
+          category: rule.category,
+          ruleId: rule.id,
+          rulePosition: index + 1,
+        );
+      }
+    }
+    return CategoryMatch(category: defaultForDirection(direction));
+  }
 }
 
 class _RulePart {
@@ -564,18 +634,7 @@ class MailRule {
     required this.direction,
     required this.sample,
     required List<List<_RulePart>> parts,
-    required List<CategoryRule> categoryRules,
-  }) : _blocks = parts.map(_RuleBlock.new).toList(),
-       categoryRules = List.unmodifiable(categoryRules) {
-    if (categoryRules.isEmpty) return;
-    final fields = {
-      for (final block in parts)
-        for (final part in block) ?part.field,
-    };
-    for (final (index, rule) in categoryRules.indexed) {
-      rule._validate(direction, fields, index + 1);
-    }
-  }
+  }) : _blocks = parts.map(_RuleBlock.new).toList();
 
   factory MailRule.fromJson(Map<String, dynamic> json) {
     final sender = json['sender'] as String;
@@ -586,10 +645,6 @@ class MailRule {
       sender: sender,
       direction: TransactionDirection.fromJson(json['direction'] as String?),
       sample: sample == null ? null : RuleSample.fromJson(sample, sender),
-      categoryRules: [
-        for (final rule in json['categoryRules'] as List? ?? const [])
-          CategoryRule.fromJson(rule as Map<String, dynamic>),
-      ],
       parts: (json['blocks'] as List).map((block) {
         return (block as List).map((part) {
           return _RulePart.fromJson(Map<String, dynamic>.from(part as Map));
@@ -604,7 +659,6 @@ class MailRule {
     required List<TextMark> marks,
     TransactionDirection? direction,
     MailRule? previous,
-    List<CategoryRule>? categoryRules,
   }) {
     final sender = sample.header.sender;
     if (sender.isEmpty) {
@@ -696,7 +750,6 @@ class MailRule {
       direction: direction ?? previous?.direction ?? TransactionDirection.debit,
       sample: RuleSample(sample, ordered),
       parts: blocks,
-      categoryRules: categoryRules ?? previous?.categoryRules ?? const [],
     );
     final example = rule._captureValues(sample, rule._blocks);
     if (example == null ||
@@ -713,7 +766,6 @@ class MailRule {
   final String sender;
   final TransactionDirection direction;
   final RuleSample? sample;
-  final List<CategoryRule> categoryRules;
   final List<_RuleBlock> _blocks;
   late final _timestampFallbacks = _buildTimestampFallbacks();
 
@@ -759,22 +811,11 @@ class MailRule {
     'sender': sender,
     'direction': direction.name,
     if (sample case final source?) 'sample': source.toJson(),
-    if (categoryRules.isNotEmpty)
-      'categoryRules': [for (final rule in categoryRules) rule.toJson()],
     'blocks': [
       for (final block in _blocks)
         [for (final part in block.parts) part.toJson()],
     ],
   };
-
-  CategoryMatch resolveCategory(RuleValues values) {
-    for (final (index, rule) in categoryRules.indexed) {
-      if (rule._matches(values)) {
-        return CategoryMatch(category: rule.category, rulePosition: index + 1);
-      }
-    }
-    return const CategoryMatch(category: TransactionCategory.others);
-  }
 
   RuleValues? match(MailMessage message, {RuleMatchTrace? trace}) {
     final sameSender = message.header.sender == sender;

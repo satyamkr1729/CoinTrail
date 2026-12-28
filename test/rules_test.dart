@@ -138,7 +138,15 @@ void main() {
       expect(values, isNotNull, reason: candidate);
       expect(values!.transactionDate, date);
       expect(values.transactionTime, time);
-      await workspace.saveMatch(message, restored, values);
+      await workspace.saveMatch(
+        message,
+        restored,
+        values,
+        categoryMatch: CategoryRuleSettings().resolve(
+          values,
+          restored.direction,
+        ),
+      );
       final saved = store.saved!;
       expect(saved.date, expected);
       expect(saved.values.transactionDate, date);
@@ -340,27 +348,6 @@ void main() {
   });
 
   group('Category rules', () {
-    const sample = MailMessage(
-      header: MailHeader(
-        uid: 1,
-        sender: 'bank@example.test',
-        subject: 'Payment',
-      ),
-      body:
-          'Amount: 12.01\nMerchant: Cafe\nCard: Visa\n'
-          'Date: 2026-12-28\nTime: 6:40 PM',
-      hash: 'category-example',
-    );
-    late List<TextMark> marks;
-    setUp(() {
-      marks = [
-        mark(sample.body, '12.01', RuleField.amount),
-        mark(sample.body, 'Cafe', RuleField.merchant),
-        mark(sample.body, 'Visa', RuleField.instrument),
-        mark(sample.body, '2026-12-28', RuleField.transactionDate),
-        mark(sample.body, '6:40 PM', RuleField.transactionTime),
-      ];
-    });
     const always = CategoryCondition(operator: CategoryOperator.always);
     const cafe = CategoryCondition(
       field: RuleField.merchant,
@@ -368,70 +355,98 @@ void main() {
       value: ' cafe ',
     );
     final cafeRule = CategoryRule(
+      id: 'cafe',
+      name: 'Lunch',
       category: TransactionCategory.foodAndDining,
       conditions: [cafe],
     );
     final catchAll = CategoryRule(
+      id: 'fallback',
+      name: 'Catch all',
       category: TransactionCategory.others,
       conditions: [always],
     );
+    const cafeValues = RuleValues(amountMinor: 1201, merchant: 'CafE');
 
-    MailRule mailRule(
-      List<CategoryRule>? categoryRules, {
-      TransactionDirection? direction,
-      List<TextMark>? labels,
-      MailRule? previous,
-    }) => MailRule.fromSample(
-      sample: sample,
-      name: 'Payment',
-      marks: labels ?? marks,
-      direction: direction,
-      categoryRules: categoryRules,
-      previous: previous,
-    );
+    CategoryMatch resolve(CategoryRuleSettings settings, RuleValues values) =>
+        settings.resolve(values, TransactionDirection.debit);
 
     test('keeps category priority and explicit Always through storage', () {
       const otherValues = RuleValues(amountMinor: 1201, merchant: 'Market');
-      final original = mailRule([cafeRule, catchAll]);
+      final original = CategoryRuleSettings(
+        rules: [cafeRule, catchAll],
+        debitDefault: TransactionCategory.groceries,
+        creditDefault: TransactionCategory.salary,
+      );
       final encoded = jsonDecode(jsonEncode(original)) as Map<String, dynamic>;
-      expect(encoded['categoryRules'], [
-        {
-          'category': 'food_and_dining',
-          'conditions': [
-            {'operator': 'equals', 'field': 'merchant', 'value': ' cafe '},
-          ],
-        },
-        {
-          'category': 'others',
-          'conditions': [
-            {'operator': 'always'},
-          ],
-        },
-      ]);
-      final restored = MailRule.fromJson(encoded);
-      final sampleValues = restored.match(sample)!;
-      expect(
-        restored.resolveCategory(sampleValues).category,
-        cafeRule.category,
-      );
-      expect(restored.resolveCategory(sampleValues).rulePosition, 1);
-      expect(restored.resolveCategory(otherValues).category, catchAll.category);
-      expect(restored.resolveCategory(otherValues).rulePosition, 2);
+      expect(encoded, {
+        'defaults': {'debit': 'groceries', 'credit': 'salary'},
+        'rules': [
+          {
+            'id': 'cafe',
+            'name': 'Lunch',
+            'category': 'food_and_dining',
+            'conditions': [
+              {'operator': 'equals', 'field': 'merchant', 'value': ' cafe '},
+            ],
+          },
+          {
+            'id': 'fallback',
+            'name': 'Catch all',
+            'category': 'others',
+            'conditions': [
+              {'operator': 'always'},
+            ],
+          },
+        ],
+      });
+      final restored = CategoryRuleSettings.fromJson(encoded);
+      final cafeMatch = resolve(restored, cafeValues);
+      expect(cafeMatch.category, cafeRule.category);
+      expect(cafeMatch.ruleId, cafeRule.id);
+      expect(cafeMatch.rulePosition, 1);
+      final otherMatch = resolve(restored, otherValues);
+      expect(otherMatch.category, catchAll.category);
+      expect(otherMatch.ruleId, catchAll.id);
+      expect(otherMatch.rulePosition, 2);
 
-      final reversed = mailRule([catchAll, cafeRule]);
-      expect(
-        reversed.resolveCategory(sampleValues).category,
-        catchAll.category,
-      );
-      expect(reversed.resolveCategory(sampleValues).rulePosition, 1);
+      final reversed = restored.copyWith(rules: [catchAll, cafeRule]);
+      expect(resolve(reversed, cafeValues).ruleId, catchAll.id);
+      expect(resolve(reversed, cafeValues).rulePosition, 1);
+      expect(reversed.debitDefault, TransactionCategory.groceries);
+      expect(reversed.creditDefault, TransactionCategory.salary);
+    });
 
-      final legacy = MailRule.fromJson(encoded..remove('categoryRules'));
-      final fallback = legacy.resolveCategory(sampleValues);
-      expect(legacy.categoryRules, isEmpty);
-      expect(fallback.category, TransactionCategory.others);
-      expect(fallback.rulePosition, isNull);
-      expect(mailRule(null, previous: restored).categoryRules, hasLength(2));
-      expect(mailRule([], previous: restored).categoryRules, isEmpty);
+    test('skips incompatible rules and uses direction-specific defaults', () {
+      final rules = CategoryRuleSettings(
+        rules: [cafeRule, catchAll],
+        debitDefault: TransactionCategory.travel,
+        creditDefault: TransactionCategory.salary,
+      );
+      final credit = rules.resolve(cafeValues, TransactionDirection.credit);
+      expect(credit.category, TransactionCategory.others);
+      expect(credit.ruleId, catchAll.id);
+      expect(credit.rulePosition, 2);
+
+      final defaults = rules.copyWith(rules: []);
+      expect(
+        resolve(defaults, cafeValues).category,
+        TransactionCategory.travel,
+      );
+      final creditFallback = defaults.resolve(
+        cafeValues,
+        TransactionDirection.credit,
+      );
+      expect(creditFallback.category, TransactionCategory.salary);
+      expect(creditFallback.ruleId, isNull);
+      expect(creditFallback.rulePosition, isNull);
+      final empty = CategoryRuleSettings();
+      for (final direction in TransactionDirection.values) {
+        expect(
+          empty.resolve(cafeValues, direction).category,
+          TransactionCategory.others,
+        );
+      }
     });
 
     test(
@@ -476,19 +491,23 @@ void main() {
           (RuleField.instrument, CategoryOperator.contains, 'Visa', false),
           (RuleField.instrument, CategoryOperator.notEquals, 'Visa', false),
         ]) {
-          final rule = mailRule([
-            CategoryRule(
-              category: cafeRule.category,
-              conditions: [
-                CategoryCondition(
-                  field: field,
-                  operator: operator,
-                  value: operand,
-                ),
-              ],
-            ),
-          ]);
-          final result = rule.resolveCategory(values);
+          final settings = CategoryRuleSettings(
+            rules: [
+              CategoryRule(
+                id: 'comparison',
+                name: 'Comparison',
+                category: cafeRule.category,
+                conditions: [
+                  CategoryCondition(
+                    field: field,
+                    operator: operator,
+                    value: operand,
+                  ),
+                ],
+              ),
+            ],
+          );
+          final result = resolve(settings, values);
           expect(result.rulePosition, matches ? 1 : isNull);
           expect(
             result.category,
@@ -500,38 +519,44 @@ void main() {
     );
 
     test('folds mixed connectors left to right', () {
-      final rule = mailRule([
-        CategoryRule(
-          category: cafeRule.category,
-          conditions: [
-            cafe,
-            const CategoryCondition(
-              field: RuleField.amount,
-              operator: CategoryOperator.greaterThan,
-              value: '10',
-              connector: CategoryConnector.and,
-            ),
-            const CategoryCondition(
-              field: RuleField.instrument,
-              operator: CategoryOperator.contains,
-              value: 'visa',
-              connector: CategoryConnector.or,
-            ),
-            const CategoryCondition(
-              field: RuleField.transactionTime,
-              operator: CategoryOperator.contains,
-              value: 'PM',
-              connector: CategoryConnector.and,
-            ),
-          ],
-        ),
-      ]);
-      final restored = MailRule.fromJson(rule.toJson());
-      final missingTime = restored.resolveCategory(
+      final settings = CategoryRuleSettings(
+        rules: [
+          CategoryRule(
+            id: 'mixed',
+            name: 'Mixed conditions',
+            category: cafeRule.category,
+            conditions: [
+              cafe,
+              const CategoryCondition(
+                field: RuleField.amount,
+                operator: CategoryOperator.greaterThan,
+                value: '10',
+                connector: CategoryConnector.and,
+              ),
+              const CategoryCondition(
+                field: RuleField.instrument,
+                operator: CategoryOperator.contains,
+                value: 'visa',
+                connector: CategoryConnector.or,
+              ),
+              const CategoryCondition(
+                field: RuleField.transactionTime,
+                operator: CategoryOperator.contains,
+                value: 'PM',
+                connector: CategoryConnector.and,
+              ),
+            ],
+          ),
+        ],
+      );
+      final restored = CategoryRuleSettings.fromJson(settings.toJson());
+      final missingTime = resolve(
+        restored,
         const RuleValues(amountMinor: 1201, merchant: 'Cafe'),
       );
       expect(missingTime.rulePosition, isNull);
-      final rescuedByOr = restored.resolveCategory(
+      final rescuedByOr = resolve(
+        restored,
         const RuleValues(
           amountMinor: 1201,
           merchant: 'Market',
@@ -562,51 +587,60 @@ void main() {
           ),
         ],
       ]) {
-        final invalid = CategoryRule(
-          category: cafeRule.category,
-          conditions: conditions,
-        );
-        expect(() => mailRule([invalid]), throwsFormatException);
         expect(
-          () => MailRule.fromJson({
-            ...mailRule(null).toJson(),
-            'categoryRules': [invalid.toJson()],
+          () => CategoryRule(
+            id: 'invalid',
+            name: 'Invalid',
+            category: cafeRule.category,
+            conditions: conditions,
+          ),
+          throwsFormatException,
+        );
+        expect(
+          () => CategoryRuleSettings.fromJson({
+            ...CategoryRuleSettings().toJson(),
+            'rules': [
+              {
+                ...cafeRule.toJson(),
+                'conditions': [
+                  for (final condition in conditions) condition.toJson(),
+                ],
+              },
+            ],
           }),
           throwsFormatException,
         );
       }
     });
 
-    test('checks the direction and labeled fields of category rules', () {
+    test('validates compatible defaults and stable unique rule IDs', () {
       expect(
-        () => mailRule([cafeRule], direction: TransactionDirection.credit),
+        () => CategoryRuleSettings(debitDefault: TransactionCategory.salary),
         throwsFormatException,
       );
       expect(
-        mailRule([
-          catchAll,
-        ], direction: TransactionDirection.credit).categoryRules,
-        hasLength(1),
+        () => CategoryRuleSettings(rules: [cafeRule, cafeRule]),
+        throwsFormatException,
       );
       expect(
-        () => mailRule(
-          [
-            CategoryRule(
-              category: cafeRule.category,
-              conditions: [
-                const CategoryCondition(
-                  operator: CategoryOperator.equals,
-                  field: RuleField.instrument,
-                  value: 'Visa',
-                ),
-              ],
-            ),
-          ],
-          labels: marks
-              .where((mark) => mark.field != RuleField.instrument)
-              .toList(),
+        () => CategoryRule(
+          id: 'empty-name',
+          name: ' ',
+          category: cafeRule.category,
+          conditions: [always],
         ),
         throwsFormatException,
+      );
+      final duplicateName = CategoryRule(
+        id: 'second-cafe',
+        name: ' Lunch ',
+        category: cafeRule.category,
+        conditions: [cafe],
+      );
+      expect(duplicateName.name, cafeRule.name);
+      expect(
+        CategoryRuleSettings(rules: [cafeRule, duplicateName]).rules,
+        hasLength(2),
       );
     });
   });

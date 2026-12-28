@@ -584,6 +584,8 @@ void main() {
   testWidgets('Edits a saved rule in place using its original email', (
     tester,
   ) async {
+    tester.view.padding = const FakeViewPadding(top: 24, bottom: 16);
+    addTearDown(tester.view.resetPadding);
     final logs = <String>[];
     final previousDebugPrint = debugPrint;
     debugPrint = (message, {wrapWidth}) => logs.add(message ?? '');
@@ -605,8 +607,14 @@ void main() {
         select('HB-10494', RuleField.ignore),
       ],
     );
-    final stored = rule.toJson();
-    final rows = {'rule/${rule.id}': jsonEncode(stored)};
+    final legacy = rule.toJson()
+      ..['id'] = 'legacy-rule'
+      ..['name'] = 'Legacy payments'
+      ..remove('sample');
+    final rows = {
+      'rule/${rule.id}': jsonEncode(rule),
+      'rule/legacy-rule': jsonEncode(legacy),
+    };
     final messenger =
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
     messenger.setMockMethodCallHandler(CointrailStore.channel, (call) async {
@@ -633,8 +641,53 @@ void main() {
 
     await tester.pumpWidget(const MyApp());
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Rules'));
+    expect(find.text('Rules'), findsNothing);
+    await tester.tap(find.text('Transactions'));
     await tester.pumpAndSettle();
+    final appMenu = find.byTooltip('App menu');
+    await tester.tap(appMenu);
+    await tester.pumpAndSettle();
+    final drawer = find.byType(Drawer);
+    expect(drawer, findsOneWidget);
+    final drawerBounds = tester.getRect(drawer);
+    final header = tester.getRect(find.byType(AppBar));
+    expect(drawerBounds.left, header.left);
+    expect(drawerBounds.top, header.bottom);
+    expect(
+      drawerBounds.bottom,
+      tester.view.physicalSize.height / tester.view.devicePixelRatio,
+    );
+    expect(find.text('Cointrail'), findsOneWidget);
+    expect(appMenu.hitTestable(), findsOneWidget);
+    await tester.tap(appMenu);
+    await tester.pumpAndSettle();
+    expect(drawer, findsNothing);
+    await tester.tap(appMenu);
+    await tester.pumpAndSettle();
+    expect(drawer, findsOneWidget);
+
+    Finder drawerItem(String label, IconData icon) {
+      final item = find.descendant(
+        of: drawer,
+        matching: find.widgetWithText(ListTile, label),
+      );
+      final tile = tester.widget<ListTile>(item);
+      expect(
+        tile.leading,
+        isA<Icon>().having((icon) => icon.icon, 'icon', icon),
+      );
+      expect(
+        tile.trailing,
+        isA<Icon>().having((icon) => icon.icon, 'icon', Icons.chevron_right),
+      );
+      return item;
+    }
+
+    final emailRules = drawerItem('Email rules', Icons.rule_outlined);
+    final categoryRules = drawerItem('Category rules', Icons.category_outlined);
+    await tester.tap(emailRules);
+    await tester.pumpAndSettle();
+    expect(drawer, findsNothing);
     expect(find.textContaining(rule.id), findsNothing);
     await tester.tap(find.byTooltip('Edit Card payments'));
     await tester.pumpAndSettle();
@@ -688,9 +741,9 @@ void main() {
 
     expect(find.text('Updated card payments'), findsOneWidget);
     expect(find.textContaining(rule.id), findsNothing);
-    expect(rows.keys, ['rule/${rule.id}']);
+    expect(rows.keys, ['rule/${rule.id}', 'rule/legacy-rule']);
     final edited = MailRule.fromJson(
-      jsonDecode(rows.values.single) as Map<String, dynamic>,
+      jsonDecode(rows['rule/${rule.id}']!) as Map<String, dynamic>,
     );
     expect(edited.id, rule.id);
     final saveLog = logs.singleWhere(
@@ -703,6 +756,54 @@ void main() {
       edited.sample?.marks.any((mark) => mark.field == RuleField.ignore),
       isTrue,
     );
+
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    expect(drawer, findsNothing);
+    expect(
+      tester.widget<NavigationBar>(find.byType(NavigationBar)).selectedIndex,
+      1,
+    );
+
+    await tester.tap(find.byTooltip('App menu'));
+    await tester.pumpAndSettle();
+    await tester.tap(categoryRules);
+    await tester.pumpAndSettle();
+    expect(drawer, findsNothing);
+    expect(find.text('Create new +'), findsOneWidget);
+    expect(find.text('Default debit category'), findsOneWidget);
+    expect(find.text('Default credit category'), findsOneWidget);
+    await tester.tap(find.byType(DropdownButton<TransactionCategory>).last);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Refunds').last);
+    await tester.pumpAndSettle();
+    final categorySettings = await const CointrailStore()
+        .categoryRuleSettings();
+    expect(categorySettings.debitDefault, TransactionCategory.others);
+    expect(categorySettings.creditDefault, TransactionCategory.refunds);
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    expect(drawer, findsNothing);
+    expect(
+      tester.widget<NavigationBar>(find.byType(NavigationBar)).selectedIndex,
+      1,
+    );
+
+    await tester.tap(find.byTooltip('App menu'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Email rules'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Edit Legacy payments'));
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<NavigationBar>(find.byType(NavigationBar)).selectedIndex,
+      0,
+    );
+    expect(find.textContaining('Select the original email'), findsOneWidget);
+    await tester.tap(find.text('Cancel email selection'));
+    await tester.pumpAndSettle();
+    expect(find.text('Email rules'), findsOneWidget);
+    expect(find.text('Legacy payments'), findsOneWidget);
   });
 }
 
