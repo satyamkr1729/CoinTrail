@@ -352,9 +352,10 @@ class MailWorkspace {
   Future<bool> saveMatch(
     MailMessage message,
     MailRule rule,
-    RuleValues values,
-  ) => store.saveTransaction(
-    SavedTransaction(
+    RuleValues values, {
+    Future<void> Function(SavedTransaction transaction)? onTransactionSaved,
+  }) async {
+    final transaction = SavedTransaction(
       hash: message.hash,
       subject: message.header.subject,
       sender: message.header.sender,
@@ -369,8 +370,17 @@ class MailWorkspace {
         time: values.transactionTime,
       ),
       direction: rule.direction,
-    ),
-  );
+    );
+    final inserted = await store.saveTransaction(transaction);
+    if (inserted && onTransactionSaved != null) {
+      try {
+        await onTransactionSaved(transaction);
+      } catch (error, stack) {
+        AppLog.error('sync.transaction_notification_failed', error, stack);
+      }
+    }
+    return inserted;
+  }
 
   Future<void> captureAccount(
     MailboxAccount account,
@@ -430,6 +440,7 @@ class MailWorkspace {
     MailboxAccount account,
     List<MailRule> rules, {
     InboxCache? cache,
+    Future<void> Function(SavedTransaction transaction)? onTransactionSaved,
   }) async {
     if (rules.isEmpty && cache == null) return;
     final elapsed = Stopwatch()..start();
@@ -448,6 +459,7 @@ class MailWorkspace {
           previousUid: previousUid,
           checkpointReset: !sameInbox,
           elapsed: elapsed,
+          onTransactionSaved: onTransactionSaved,
         );
         return;
       }
@@ -462,6 +474,7 @@ class MailWorkspace {
         session,
         uids,
         bySender,
+        onTransactionSaved: onTransactionSaved,
         onOutcome: (outcome) {
           if (outcome == _CaptureOutcome.saved) saved++;
         },
@@ -484,6 +497,7 @@ class MailWorkspace {
     required int previousUid,
     required bool checkpointReset,
     required Stopwatch elapsed,
+    Future<void> Function(SavedTransaction transaction)? onTransactionSaved,
   }) async {
     final validity = session.uidValidity;
     final index = await cache.index(accountId, allowExpired: true);
@@ -536,6 +550,7 @@ class MailWorkspace {
           capture,
           headers,
           bySender,
+          onTransactionSaved: onTransactionSaved,
           onOutcome: (outcome) {
             if (outcome == _CaptureOutcome.saved) saved++;
           },
@@ -647,6 +662,7 @@ class MailWorkspace {
     bool logMessages = false,
     void Function(_CaptureOutcome)? onOutcome,
     Future<void> Function(int)? onBatch,
+    Future<void> Function(SavedTransaction transaction)? onTransactionSaved,
   }) async {
     for (var index = 0; index < uids.length; index += _scanBatchSize) {
       final batch = uids.skip(index).take(_scanBatchSize).toList();
@@ -661,6 +677,7 @@ class MailWorkspace {
         logMessages: logMessages,
         offset: index,
         onOutcome: onOutcome,
+        onTransactionSaved: onTransactionSaved,
       );
       if (onBatch != null) await onBatch(batch.last);
     }
@@ -674,6 +691,7 @@ class MailWorkspace {
     bool logMessages = false,
     int offset = 0,
     void Function(_CaptureOutcome)? onOutcome,
+    Future<void> Function(SavedTransaction transaction)? onTransactionSaved,
   }) async {
     for (final (index, uid) in batch.indexed) {
       final header = headers[uid];
@@ -701,6 +719,7 @@ class MailWorkspace {
           uid,
           candidates,
           email: email,
+          onTransactionSaved: onTransactionSaved,
         );
         onOutcome?.call(outcome);
       }
@@ -712,6 +731,7 @@ class MailWorkspace {
     int uid,
     List<MailRule> rules, {
     Map<String, Object>? email,
+    Future<void> Function(SavedTransaction transaction)? onTransactionSaved,
   }) async {
     final MailMessage? message;
     try {
@@ -742,7 +762,12 @@ class MailWorkspace {
       }
       if (values == null) continue;
       try {
-        final inserted = await saveMatch(message, rule, values);
+        final inserted = await saveMatch(
+          message,
+          rule,
+          values,
+          onTransactionSaved: onTransactionSaved,
+        );
         final outcome = inserted
             ? _CaptureOutcome.saved
             : _CaptureOutcome.duplicate;

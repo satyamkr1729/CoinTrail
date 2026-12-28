@@ -56,6 +56,7 @@ class AndroidMailSync {
     try {
       final request = await channel.invokeMapMethod<String, Object?>('ready');
       final force = request?['force'] == true;
+      final notifyTransactions = request?['notifyTransactions'] == true;
       const store = CointrailStore();
       const workspace = MailWorkspace(store);
       final cache = InboxCache(store, shared: true);
@@ -72,7 +73,14 @@ class AndroidMailSync {
               skippedRecent++;
               return;
             }
-            await workspace.syncAccount(account, rules, cache: cache);
+            await workspace.syncAccount(
+              account,
+              rules,
+              cache: cache,
+              onTransactionSaved: notifyTransactions
+                  ? _notifyTransactionSaved
+                  : null,
+            );
             await store.markMailboxSynced(account.id, DateTime.now());
             completed++;
           });
@@ -102,6 +110,21 @@ class AndroidMailSync {
       'retry': retry,
       'failures': failures,
     });
+  }
+
+  Future<void> _notifyTransactionSaved(SavedTransaction transaction) async {
+    AppLog.debug('sync.transaction_notification_requested');
+    final posted = await channel.invokeMethod<bool>('notifyTransactionSaved', {
+      'hash': transaction.hash,
+      'merchant': transaction.values.merchant,
+      'amount': transaction.values.amount,
+      'direction': transaction.direction.name,
+    });
+    if (posted == true) {
+      AppLog.info('sync.transaction_notification_posted');
+    } else {
+      AppLog.debug('sync.transaction_notification_skipped');
+    }
   }
 
   Future<bool> _syncedRecently(CointrailStore store, String accountId) async {

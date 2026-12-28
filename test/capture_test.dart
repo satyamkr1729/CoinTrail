@@ -248,25 +248,29 @@ void main() {
     'scheduled sync indexes all mail and reuses headers for import',
     () async {
       final firstReceipt = _receipt('First shop', '1,280.15');
-      final secondReceipt = _receipt('Second shop', '900.25');
-      final sample = MailMessage.parse(
-        2,
-        Uint8List.fromList(utf8.encode(firstReceipt)),
-      );
-      TextMark select(String value, RuleField field) {
-        final start = sample.body.indexOf(value);
-        return TextMark(start, start + value.length, field);
+      final secondReceipt = _receipt(
+        'Second shop',
+        '900.25',
+      ).replaceFirst('Amount:', 'Refund total:');
+      final rules = [
+        _receiptRule(firstReceipt, 'First shop', '1,280.15'),
+        _receiptRule(
+          secondReceipt,
+          'Second shop',
+          '900.25',
+          direction: TransactionDirection.credit,
+        ),
+      ];
+      final store = _CaptureStore(initialCursor: const InboxCursor(9, 1));
+      final reported = <SavedTransaction>[];
+      final committedBeforeReporting = <bool>[];
+      Future<void> report(SavedTransaction transaction) async {
+        committedBeforeReporting.add(
+          identical(store.saved[transaction.hash], transaction),
+        );
+        reported.add(transaction);
       }
 
-      final rule = MailRule.fromSample(
-        name: 'Purchases',
-        sample: sample,
-        marks: [
-          select('1,280.15', RuleField.amount),
-          select('First shop', RuleField.merchant),
-        ],
-      );
-      final store = _CaptureStore(initialCursor: const InboxCursor(9, 1));
       final cache = InboxCache(store, shared: true);
       final commands = <String>[];
       var lastUid = 22;
@@ -274,7 +278,12 @@ void main() {
         store,
         openSession: (account, password, {onProgress}) => _openMailbox(
           commands,
-          {2: firstReceipt, 22: secondReceipt},
+          {
+            2: firstReceipt,
+            22: secondReceipt,
+            23: firstReceipt,
+            24: _receipt('Third shop', '8.10'),
+          },
           searchUids: '1:$lastUid',
           onClose: () {},
         ),
@@ -296,7 +305,12 @@ void main() {
       ]);
       commands.clear();
 
-      await workspace.syncAccount(_account, [], cache: cache);
+      await workspace.syncAccount(
+        _account,
+        [],
+        cache: cache,
+        onTransactionSaved: report,
+      );
       final initial = await cache.index(_account.id);
       expect(initial?.validity, 9);
       expect(initial?.syncedThrough, 22);
@@ -308,6 +322,7 @@ void main() {
       ]);
       expect(store.currentCursor.lastUid, 1);
       expect(store.saved, isEmpty);
+      expect(reported, isEmpty);
       expect(commands.where((command) => command.startsWith('UID SEARCH')), [
         'UID SEARCH ALL',
       ]);
@@ -321,39 +336,106 @@ void main() {
 
       commands.clear();
       await expectLater(
-        workspace.syncAccount(_account, [rule], cache: cache),
+        workspace.syncAccount(
+          _account,
+          rules,
+          cache: cache,
+          onTransactionSaved: report,
+        ),
         throwsStateError,
       );
       expect(store.currentCursor.lastUid, 21);
       expect(store.saved.values.single.values.merchant, 'First shop');
+      expect(reported, [store.saved.values.single]);
       expect(
         commands.where((command) => command.contains('HEADER.FIELDS')),
         isEmpty,
       );
 
       commands.clear();
-      lastUid = 23;
-      await workspace.syncAccount(_account, [rule], cache: cache);
+      lastUid = 24;
+      await workspace.syncAccount(
+        _account,
+        rules,
+        cache: cache,
+        onTransactionSaved: report,
+      );
       final indexed = await cache.index(_account.id);
-      expect(indexed?.uids.first, 23);
-      expect(indexed?.syncedThrough, 23);
-      expect(store.currentCursor.lastUid, 23);
+      expect(indexed?.uids.first, 24);
+      expect(indexed?.syncedThrough, 24);
+      expect(store.currentCursor.lastUid, 24);
       expect(store.saved.values.map((txn) => txn.values.merchant), [
         'First shop',
         'Second shop',
+        'Third shop',
       ]);
+      expect(committedBeforeReporting, [true, true, true]);
+      expect(reported.map((txn) => txn.hash), store.saved.keys);
+      expect(
+        reported.map(
+          (txn) => (txn.values.merchant, txn.values.amount, txn.direction),
+        ),
+        [
+          ('First shop', '1,280.15', TransactionDirection.debit),
+          ('Second shop', '900.25', TransactionDirection.credit),
+          ('Third shop', '8.10', TransactionDirection.debit),
+        ],
+      );
       expect(commands.where((command) => command.startsWith('UID SEARCH')), [
         'UID SEARCH ALL',
       ]);
       expect(commands.where((command) => command.contains('HEADER.FIELDS')), [
-        'UID FETCH 23 (UID BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])',
+        'UID FETCH 23,24 (UID BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])',
       ]);
       expect(
         commands.where((command) => command.endsWith('(UID BODY.PEEK[])')),
-        ['UID FETCH 22 (UID BODY.PEEK[])'],
+        [
+          'UID FETCH 22 (UID BODY.PEEK[])',
+          'UID FETCH 23 (UID BODY.PEEK[])',
+          'UID FETCH 24 (UID BODY.PEEK[])',
+        ],
       );
     },
   );
+
+  test('sync continues and checkpoints after a notification fails', () async {
+    final logs = _recordDebugLogs();
+    final receipt = _receipt('First shop', '1,280.15');
+    final store = _CaptureStore(initialCursor: const InboxCursor(9, 1));
+    final reported = <String>[];
+    final workspace = MailWorkspace(
+      store,
+      openSession: (account, password, {onProgress}) => _openMailbox(
+        [],
+        {2: receipt, 3: _receipt('Third shop', '8.10')},
+        searchUids: '2:3',
+        onClose: () {},
+      ),
+    );
+
+    await workspace.syncAccount(
+      _account,
+      [_receiptRule(receipt, 'First shop', '1,280.15')],
+      onTransactionSaved: (transaction) async {
+        reported.add(transaction.values.merchant);
+        if (transaction.values.merchant == 'First shop') {
+          throw StateError('Simulated notification failure');
+        }
+      },
+    );
+
+    expect(reported, ['First shop', 'Third shop']);
+    expect(store.saved, hasLength(2));
+    expect(store.currentCursor.lastUid, 3);
+    expect(
+      logs.where(
+        (line) => line.startsWith(
+          'Cointrail ERROR sync.transaction_notification_failed ',
+        ),
+      ),
+      hasLength(1),
+    );
+  });
 
   test(
     'scheduled sync rebuilds the first page after UIDVALIDITY changes',
@@ -387,6 +469,29 @@ void main() {
       expect(store.currentCursor.uidValidity, 9);
       expect(store.currentCursor.lastUid, 1);
     },
+  );
+}
+
+MailRule _receiptRule(
+  String receipt,
+  String merchant,
+  String amount, {
+  TransactionDirection direction = TransactionDirection.debit,
+}) {
+  final sample = MailMessage.parse(2, Uint8List.fromList(utf8.encode(receipt)));
+  TextMark select(String value, RuleField field) {
+    final start = sample.body.indexOf(value);
+    return TextMark(start, start + value.length, field);
+  }
+
+  return MailRule.fromSample(
+    name: direction.label,
+    direction: direction,
+    sample: sample,
+    marks: [
+      select(amount, RuleField.amount),
+      select(merchant, RuleField.merchant),
+    ],
   );
 }
 

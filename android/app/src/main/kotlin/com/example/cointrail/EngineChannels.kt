@@ -101,7 +101,23 @@ internal class EngineChannels(
             }
             "ready" -> {
                 val run = headlessSync ?: return result.notImplemented()
-                result.success(mapOf("force" to run.force))
+                result.success(mapOf("force" to run.force, "notifyTransactions" to run.notifyTransactions))
+            }
+            "notifyTransactionSaved" -> {
+                if (headlessSync?.notifyTransactions != true) return result.notImplemented()
+                try {
+                    val posted = TransactionNotifications.post(
+                        context = context,
+                        hash = requireNotNull(call.argument<String>("hash")),
+                        merchant = requireNotNull(call.argument<String>("merchant")),
+                        amount = requireNotNull(call.argument<String>("amount")),
+                        direction = requireNotNull(call.argument<String>("direction")),
+                    )
+                    result.success(posted)
+                } catch (error: Exception) {
+                    Log.e("CointrailSync", "sync.transaction_notification_failed type=${error.javaClass.simpleName}")
+                    result.error("notification_failed", "Could not post transaction notification.", null)
+                }
             }
             "finished" -> {
                 val run = headlessSync ?: return result.notImplemented()

@@ -32,7 +32,7 @@ class MailSyncWorker(context: Context, parameters: WorkerParameters) :
     override suspend fun doWork(): Result {
         val attempt = runAttemptCount + 1
         Log.i(TAG, "sync.periodic_dispatched attempt=$attempt")
-        val sync = MailSyncCoordinator.request(applicationContext, source = "periodic")
+        val sync = MailSyncCoordinator.request(applicationContext, source = PERIODIC_SOURCE)
         // After the initial attempt and two retries, resume the regular schedule.
         val retry = sync.retry && runAttemptCount < MAX_RETRIES
         if (sync.retry) {
@@ -66,6 +66,7 @@ class MailSyncWorker(context: Context, parameters: WorkerParameters) :
 }
 
 private const val TAG = "CointrailSync"
+private const val PERIODIC_SOURCE = "periodic"
 
 internal data class MailSyncResult(
     val retry: Boolean,
@@ -74,7 +75,7 @@ internal data class MailSyncResult(
     fun toMessage(): Map<String, Any> = mapOf("retry" to retry, "failures" to failures)
 }
 
-internal class HeadlessMailSync(val force: Boolean) {
+internal class HeadlessMailSync(val force: Boolean, val notifyTransactions: Boolean) {
     val result = CompletableDeferred<MailSyncResult>()
 }
 
@@ -136,7 +137,10 @@ internal object MailSyncCoordinator {
         val started = scope.async {
             try {
                 Log.i(TAG, "sync.run_started source=$source")
-                val result = runHeadless(context.applicationContext, force)
+                val result = runHeadless(
+                    context.applicationContext,
+                    HeadlessMailSync(force, notifyTransactions = source == PERIODIC_SOURCE),
+                )
                 Log.i(
                     TAG,
                     "sync.run_finished source=$source failures=${result.failures.size} retry=${result.retry}",
@@ -172,11 +176,10 @@ internal object MailSyncCoordinator {
         }
     }
 
-    private suspend fun runHeadless(context: Context, force: Boolean): MailSyncResult {
+    private suspend fun runHeadless(context: Context, sync: HeadlessMailSync): MailSyncResult {
         try {
             val engine = FlutterEngine(context)
             try {
-                val sync = HeadlessMailSync(force)
                 val channels = EngineChannels(context, engine, sync)
                 try {
                     val bundle = FlutterInjector.instance().flutterLoader().findAppBundlePath()

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="transaction_notification_channel">Automatic transactions</string>
+    <string name="transaction_notification_title">Transaction added</string>
+    <string name="transaction_notification_debit_amount">Debit %1$s</string>
+    <string name="transaction_notification_credit_amount">Credit %1$s</string>
+    <color name="transaction_notification_debit">#B3261E</color>
+    <color name="transaction_notification_credit">#1B5E20</color>
+</resources>
