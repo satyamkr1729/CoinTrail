@@ -361,6 +361,20 @@ class MailWorkspace {
     MailRule rule,
     RuleValues values, {
     Future<void> Function(SavedTransaction transaction)? onTransactionSaved,
+  }) async => _saveMatch(
+    message,
+    rule,
+    values,
+    rule.resolveCategory(values).category,
+    onTransactionSaved: onTransactionSaved,
+  );
+
+  Future<bool> _saveMatch(
+    MailMessage message,
+    MailRule rule,
+    RuleValues values,
+    TransactionCategory category, {
+    Future<void> Function(SavedTransaction transaction)? onTransactionSaved,
   }) async {
     final transaction = SavedTransaction(
       hash: message.hash,
@@ -377,6 +391,7 @@ class MailWorkspace {
         time: values.transactionTime,
       ),
       direction: rule.direction,
+      category: category,
     );
     final inserted = await store.saveTransaction(transaction);
     if (inserted && onTransactionSaved != null) {
@@ -755,10 +770,13 @@ class MailWorkspace {
       return _CaptureOutcome.skipped;
     }
     for (final rule in rules) {
-      final RuleValues? values;
+      final ({RuleValues values, CategoryMatch categoryMatch})? match;
       try {
-        values = _matchCaptureRule(message, rule, email);
-      } catch (_) {
+        match = _matchCaptureRule(message, rule, email);
+      } catch (error, stack) {
+        AppLog.error('capture.rule_evaluation_failed', error, stack, {
+          'ruleId': rule.id,
+        });
         _logCaptureOutcome(
           email,
           'failed',
@@ -767,12 +785,13 @@ class MailWorkspace {
         );
         rethrow;
       }
-      if (values == null) continue;
+      if (match == null) continue;
       try {
-        final inserted = await saveMatch(
+        final inserted = await _saveMatch(
           message,
           rule,
-          values,
+          match.values,
+          match.categoryMatch.category,
           onTransactionSaved: onTransactionSaved,
         );
         final outcome = inserted
@@ -780,7 +799,10 @@ class MailWorkspace {
             : _CaptureOutcome.duplicate;
         _logCaptureOutcome(email, outcome.name, rule: rule);
         return outcome;
-      } catch (_) {
+      } catch (error, stack) {
+        AppLog.error('capture.transaction_save_failed', error, stack, {
+          'ruleId': rule.id,
+        });
         _logCaptureOutcome(email, 'failed', reason: 'save_failed', rule: rule);
         rethrow;
       }
@@ -789,45 +811,47 @@ class MailWorkspace {
     return _CaptureOutcome.skipped;
   }
 
-  RuleValues? _matchCaptureRule(
+  ({RuleValues values, CategoryMatch categoryMatch})? _matchCaptureRule(
     MailMessage message,
     MailRule rule,
     Map<String, Object>? email,
   ) {
-    if (email == null) return rule.match(message);
-
     Map<String, Object>? rejection;
-    final values = rule.match(
-      message,
-      trace: (event, fields) {
-        switch (event) {
-          case 'sender_checked' when fields['matched'] == false:
-            rejection = {'reason': 'sender_mismatch'};
-          case 'block_failed':
-            rejection = {
-              'reason': 'template_mismatch',
-              'block': ?fields['block'],
-              'part': ?fields['part'],
-              'afterField': ?fields['afterField'],
-              'beforeField': ?fields['beforeField'],
-            };
-          case 'field_rejected':
-            rejection = {
-              'reason': ?fields['reason'],
-              'field': ?fields['field'],
-              'block': ?fields['block'],
-            };
-        }
-      },
-    );
-    AppLog.debug('capture.rule_evaluated', {
-      ...email,
-      'ruleId': rule.id,
-      'ruleName': rule.name,
-      'matched': values != null,
-      if (values == null) ...?rejection,
-    });
-    return values;
+    void trace(String event, Map<String, Object> fields) {
+      switch (event) {
+        case 'sender_checked' when fields['matched'] == false:
+          rejection = {'reason': 'sender_mismatch'};
+        case 'block_failed':
+          rejection = {
+            'reason': 'template_mismatch',
+            'block': ?fields['block'],
+            'part': ?fields['part'],
+            'afterField': ?fields['afterField'],
+            'beforeField': ?fields['beforeField'],
+          };
+        case 'field_rejected':
+          rejection = {
+            'reason': ?fields['reason'],
+            'field': ?fields['field'],
+            'block': ?fields['block'],
+          };
+      }
+    }
+
+    final values = rule.match(message, trace: email == null ? null : trace);
+    final match = values == null
+        ? null
+        : (values: values, categoryMatch: rule.resolveCategory(values));
+    if (email != null) {
+      AppLog.debug('capture.rule_evaluated', {
+        ...email,
+        'ruleId': rule.id,
+        'ruleName': rule.name,
+        'matched': match != null,
+        if (match == null) ...?rejection else ...match.categoryMatch.logFields,
+      });
+    }
+    return match;
   }
 
   void _logCaptureOutcome(

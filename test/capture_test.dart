@@ -28,6 +28,35 @@ String _receipt(String merchant, String amount) =>
     'Merchant: $merchant\r\nDate of purchase: 29/11/2026\r\nReceipt ends.';
 
 void main() {
+  test('assigns a category when a matched email is saved directly', () async {
+    final receipt = _receipt('First shop', '30.25');
+    final message = MailMessage.parse(
+      2,
+      Uint8List.fromList(utf8.encode(receipt)),
+    );
+    final rule = _receiptRule(
+      receipt,
+      'First shop',
+      '30.25',
+      categoryRules: [
+        CategoryRule(
+          category: TransactionCategory.shopping,
+          conditions: const [
+            CategoryCondition(operator: CategoryOperator.always),
+          ],
+        ),
+      ],
+    );
+    final store = _CaptureStore();
+    final workspace = MailWorkspace(store);
+
+    expect(
+      await workspace.saveMatch(message, rule, rule.match(message)!),
+      isTrue,
+    );
+    expect(store.saved.values.single.category, TransactionCategory.shopping);
+  });
+
   test('captures in-range UIDs in batches and retries a partial save', () async {
     final logs = _recordDebugLogs();
     final firstReceipt = _receipt('First shop', '1,280.15');
@@ -48,6 +77,18 @@ void main() {
         select('1,280.15', RuleField.amount),
         select('First shop', RuleField.merchant),
         select('29/11/2026', RuleField.transactionDate),
+      ],
+      categoryRules: [
+        CategoryRule(
+          category: TransactionCategory.shopping,
+          conditions: const [
+            CategoryCondition(
+              operator: CategoryOperator.equals,
+              field: RuleField.merchant,
+              value: 'First shop',
+            ),
+          ],
+        ),
       ],
     );
     final store = _CaptureStore();
@@ -86,7 +127,7 @@ void main() {
     expect(first.date, DateTime.utc(2026, 11, 29, 13));
     expect(first.values.amountMinor, 128015);
     expect(first.direction, TransactionDirection.debit);
-    expect(first.category, TransactionCategory.others);
+    expect(first.category, TransactionCategory.shopping);
     final failed = _captureEntries(logs, 'message_outcome').last;
     expect(failed, containsPair('outcome', 'failed'));
     expect(failed, containsPair('reason', 'save_failed'));
@@ -105,6 +146,11 @@ void main() {
     expect(progress.last.skipped, 19);
     expect(store.saved, hasLength(2));
     expect(store.saved[first.hash]?.category, TransactionCategory.groceries);
+    expect(store.saved.values.last.category, TransactionCategory.others);
+    final fallback = _captureEntries(logs, 'rule_evaluated').last;
+    expect(fallback, containsPair('categoryId', TransactionCategory.others.id));
+    expect(fallback, containsPair('categoryFallback', true));
+    expect(fallback, isNot(contains('categoryRulePosition')));
     expect(store.cursorAccesses, 0);
 
     final firstBatch = List.generate(20, (index) => index + 2).join(',');
@@ -127,7 +173,11 @@ void main() {
   test('logs per-email capture decisions with safe rule diagnostics', () async {
     final logs = _recordDebugLogs();
     final receipt = _receipt('Private shop', '97.25');
-    MailRule makeRule(String name, String source) {
+    MailRule makeRule(
+      String name,
+      String source, {
+      List<CategoryRule> categoryRules = const [],
+    }) {
       final message = MailMessage.parse(
         1,
         Uint8List.fromList(utf8.encode(source)),
@@ -144,10 +194,32 @@ void main() {
           mark('97.25', RuleField.amount),
           mark('Private shop', RuleField.merchant),
         ],
+        categoryRules: categoryRules,
       );
     }
 
-    final rule = makeRule('Purchases', receipt);
+    final rule = makeRule(
+      'Purchases',
+      receipt,
+      categoryRules: [
+        CategoryRule(
+          category: TransactionCategory.groceries,
+          conditions: const [
+            CategoryCondition(
+              operator: CategoryOperator.equals,
+              field: RuleField.merchant,
+              value: 'Private rule operand',
+            ),
+          ],
+        ),
+        CategoryRule(
+          category: TransactionCategory.shopping,
+          conditions: const [
+            CategoryCondition(operator: CategoryOperator.always),
+          ],
+        ),
+      ],
+    );
     final otherRule = makeRule(
       'Other layout',
       receipt.replaceFirst('Merchant:', 'Private template literal:'),
@@ -220,8 +292,15 @@ void main() {
     expect(attempts.first, containsPair('matched', false));
     expect(attempts.first, containsPair('reason', 'template_mismatch'));
     expect(attempts.first, containsPair('block', 1));
+    expect(attempts.first, isNot(contains('categoryId')));
     expect(attempts[1], containsPair('ruleId', rule.id));
     expect(attempts[1], containsPair('matched', true));
+    expect(
+      attempts[1],
+      containsPair('categoryId', TransactionCategory.shopping.id),
+    );
+    expect(attempts[1], containsPair('categoryRulePosition', 2));
+    expect(attempts[1], isNot(contains('categoryFallback')));
     expect(attempts.last, containsPair('reason', 'invalid_amount'));
     expect(attempts.last, containsPair('field', 'amount'));
     expect(
@@ -230,7 +309,7 @@ void main() {
         matches(
           RegExp(
             r'Private shop|Private template literal|Private different label|'
-            r'Private invalid value|97\.25|Receipt ends\.|test-password',
+            r'Private invalid value|Private rule operand|97\.25|Receipt ends\.|test-password',
           ),
         ),
       ),
@@ -265,6 +344,14 @@ void main() {
           'Second shop',
           '900.25',
           direction: TransactionDirection.credit,
+          categoryRules: [
+            CategoryRule(
+              category: TransactionCategory.refunds,
+              conditions: const [
+                CategoryCondition(operator: CategoryOperator.always),
+              ],
+            ),
+          ],
         ),
       ];
       final store = _CaptureStore(initialCursor: const InboxCursor(9, 1));
@@ -377,10 +464,11 @@ void main() {
       ]);
       expect(committedBeforeReporting, [true, true, true]);
       expect(reported.map((txn) => txn.hash), store.saved.keys);
-      expect(
-        reported.map((txn) => txn.category),
-        everyElement(TransactionCategory.others),
-      );
+      expect(reported.map((txn) => txn.category), [
+        TransactionCategory.others,
+        TransactionCategory.refunds,
+        TransactionCategory.others,
+      ]);
       expect(
         reported.map(
           (txn) => (txn.values.merchant, txn.values.amount, txn.direction),
@@ -487,6 +575,7 @@ MailRule _receiptRule(
   String merchant,
   String amount, {
   TransactionDirection direction = TransactionDirection.debit,
+  List<CategoryRule> categoryRules = const [],
 }) {
   final sample = MailMessage.parse(2, Uint8List.fromList(utf8.encode(receipt)));
   TextMark select(String value, RuleField field) {
@@ -502,6 +591,7 @@ MailRule _receiptRule(
       select(amount, RuleField.amount),
       select(merchant, RuleField.merchant),
     ],
+    categoryRules: categoryRules,
   );
 }
 

@@ -1,4 +1,13 @@
-import 'rules.dart';
+enum TransactionDirection {
+  debit('Debit'),
+  credit('Credit');
+
+  const TransactionDirection(this.label);
+  final String label;
+
+  static TransactionDirection fromJson(String? value) =>
+      value == null ? debit : values.byName(value);
+}
 
 enum TransactionCategory {
   groceries('groceries', 'Groceries', TransactionDirection.debit),
@@ -40,11 +49,13 @@ enum TransactionCategory {
   static TransactionCategory fromId(String id) =>
       values.firstWhere((category) => category.id == id);
 
+  bool supportsDirection(TransactionDirection direction) =>
+      _direction == null || _direction == direction;
+
   static List<TransactionCategory> forDirection(
     TransactionDirection direction,
   ) => [
     for (final category in values)
-      if (category._direction == null || category._direction == direction)
-        category,
+      if (category.supportsDirection(direction)) category,
   ];
 }

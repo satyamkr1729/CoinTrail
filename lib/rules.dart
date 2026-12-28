@@ -1,7 +1,10 @@
 import 'package:uuid/uuid.dart';
 
 import 'mail_content.dart';
+import 'transaction_category.dart';
 import 'transaction_timestamp.dart';
+
+export 'transaction_category.dart' show TransactionDirection;
 
 typedef RuleMatchTrace = void Function(
   String event,
@@ -20,17 +23,6 @@ enum RuleField {
   final String label;
 
   bool get _isTimestamp => this == transactionDate || this == transactionTime;
-}
-
-enum TransactionDirection {
-  debit('Debit'),
-  credit('Credit');
-
-  const TransactionDirection(this.label);
-  final String label;
-
-  static TransactionDirection fromJson(String? value) =>
-      value == null ? debit : values.byName(value);
 }
 
 const amountSelectionError = 'Select just the amount, for example 1,250.50.';
@@ -149,6 +141,190 @@ class RuleValues {
     if (transactionDate != null) 'transactionDate': transactionDate,
     if (transactionTime != null) 'transactionTime': transactionTime,
   };
+}
+
+enum CategoryOperator {
+  always('Always'),
+  equals('Equals'),
+  notEquals('Not equals'),
+  contains('Contains'),
+  greaterThan('Greater than'),
+  lessThan('Less than');
+
+  const CategoryOperator(this.label);
+  final String label;
+
+  static List<CategoryOperator> forField(RuleField field) => switch (field) {
+    RuleField.amount => const [equals, notEquals, greaterThan, lessThan],
+    RuleField.ignore => const [],
+    _ => const [equals, notEquals, contains],
+  };
+}
+
+enum CategoryConnector {
+  and('AND'),
+  or('OR');
+
+  const CategoryConnector(this.label);
+  final String label;
+}
+
+class CategoryCondition {
+  const CategoryCondition({
+    required this.operator,
+    this.field,
+    this.value,
+    this.connector,
+  });
+
+  factory CategoryCondition.fromJson(Map<String, dynamic> json) {
+    final field = json['field'] as String?;
+    final connector = json['connector'] as String?;
+    return CategoryCondition(
+      operator: CategoryOperator.values.byName(json['operator'] as String),
+      field: field == null ? null : RuleField.values.byName(field),
+      value: json['value'] as String?,
+      connector: connector == null
+          ? null
+          : CategoryConnector.values.byName(connector),
+    );
+  }
+
+  final CategoryOperator operator;
+  final RuleField? field;
+  final String? value;
+  final CategoryConnector? connector;
+
+  Map<String, dynamic> toJson() => {
+    'operator': operator.name,
+    if (field case final field?) 'field': field.name,
+    'value': ?value,
+    if (connector case final connector?) 'connector': connector.name,
+  };
+
+  bool _matches(RuleValues values) {
+    if (operator == CategoryOperator.always) return true;
+    if (field == RuleField.amount) {
+      final amount = parseAmountMinor(value!)!;
+      return switch (operator) {
+        CategoryOperator.equals => values.amountMinor == amount,
+        CategoryOperator.notEquals => values.amountMinor != amount,
+        CategoryOperator.greaterThan => values.amountMinor > amount,
+        CategoryOperator.lessThan => values.amountMinor < amount,
+        _ => throw StateError('Invalid category amount operator.'),
+      };
+    }
+
+    final captured = switch (field) {
+      RuleField.merchant => values.merchant,
+      RuleField.instrument => values.instrument,
+      RuleField.transactionDate => values.transactionDate,
+      RuleField.transactionTime => values.transactionTime,
+      _ => null,
+    };
+    final text = captured?.trim().toLowerCase();
+    if (text == null || text.isEmpty) return false;
+    final operand = value!.trim().toLowerCase();
+    return switch (operator) {
+      CategoryOperator.equals => text == operand,
+      CategoryOperator.notEquals => text != operand,
+      CategoryOperator.contains => text.contains(operand),
+      _ => throw StateError('Invalid category text operator.'),
+    };
+  }
+}
+
+class CategoryRule {
+  CategoryRule({
+    required this.category,
+    required List<CategoryCondition> conditions,
+  }) : conditions = List.unmodifiable(conditions);
+
+  factory CategoryRule.fromJson(Map<String, dynamic> json) => CategoryRule(
+    category: TransactionCategory.fromId(json['category'] as String),
+    conditions: [
+      for (final condition in json['conditions'] as List)
+        CategoryCondition.fromJson(condition as Map<String, dynamic>),
+    ],
+  );
+
+  final TransactionCategory category;
+  final List<CategoryCondition> conditions;
+
+  Map<String, dynamic> toJson() => {
+    'category': category.id,
+    'conditions': [for (final condition in conditions) condition.toJson()],
+  };
+
+  void _validate(
+    TransactionDirection direction,
+    Set<RuleField> fields,
+    int position,
+  ) {
+    final label = 'Category rule $position';
+    if (!category.supportsDirection(direction)) {
+      throw FormatException('$label needs a ${direction.label} category.');
+    }
+    if (conditions.isEmpty) {
+      throw FormatException(
+        '$label needs a condition. Choose Always to match every email.',
+      );
+    }
+    for (final (index, condition) in conditions.indexed) {
+      final CategoryCondition(:operator, :field, :value, :connector) =
+          condition;
+      if (operator == CategoryOperator.always) {
+        if (conditions.length != 1 ||
+            field != null ||
+            value != null ||
+            connector != null) {
+          throw FormatException('$label must use Always on its own.');
+        }
+        continue;
+      }
+      if ((index == 0) != (connector == null)) {
+        throw FormatException('$label needs AND or OR between conditions.');
+      }
+      if (field == null || !fields.contains(field)) {
+        throw FormatException(
+          '$label needs a labeled transaction field for each condition.',
+        );
+      }
+      if (!CategoryOperator.forField(field).contains(operator)) {
+        throw FormatException(
+          '$label needs a valid operator for ${field.label}.',
+        );
+      }
+      if (value == null || value.trim().isEmpty) {
+        throw FormatException(
+          '$label needs a comparison value for ${field.label}.',
+        );
+      }
+      if (field == RuleField.amount && parseAmountMinor(value) == null) {
+        throw FormatException(
+          '$label needs a valid amount, for example 1,250.50.',
+        );
+      }
+    }
+  }
+
+  bool _matches(RuleValues values) {
+    var matched = conditions.first._matches(values);
+    for (final condition in conditions.skip(1)) {
+      matched = switch (condition.connector!) {
+        CategoryConnector.and => matched && condition._matches(values),
+        CategoryConnector.or => matched || condition._matches(values),
+      };
+    }
+    return matched;
+  }
+}
+
+class CategoryMatch {
+  const CategoryMatch({required this.category, this.rulePosition});
+
+  final TransactionCategory category;
+  final int? rulePosition;
 }
 
 class _RulePart {
@@ -388,7 +564,18 @@ class MailRule {
     required this.direction,
     required this.sample,
     required List<List<_RulePart>> parts,
-  }) : _blocks = parts.map(_RuleBlock.new).toList();
+    required List<CategoryRule> categoryRules,
+  }) : _blocks = parts.map(_RuleBlock.new).toList(),
+       categoryRules = List.unmodifiable(categoryRules) {
+    if (categoryRules.isEmpty) return;
+    final fields = {
+      for (final block in parts)
+        for (final part in block) ?part.field,
+    };
+    for (final (index, rule) in categoryRules.indexed) {
+      rule._validate(direction, fields, index + 1);
+    }
+  }
 
   factory MailRule.fromJson(Map<String, dynamic> json) {
     final sender = json['sender'] as String;
@@ -399,6 +586,10 @@ class MailRule {
       sender: sender,
       direction: TransactionDirection.fromJson(json['direction'] as String?),
       sample: sample == null ? null : RuleSample.fromJson(sample, sender),
+      categoryRules: [
+        for (final rule in json['categoryRules'] as List? ?? const [])
+          CategoryRule.fromJson(rule as Map<String, dynamic>),
+      ],
       parts: (json['blocks'] as List).map((block) {
         return (block as List).map((part) {
           return _RulePart.fromJson(Map<String, dynamic>.from(part as Map));
@@ -413,6 +604,7 @@ class MailRule {
     required List<TextMark> marks,
     TransactionDirection? direction,
     MailRule? previous,
+    List<CategoryRule>? categoryRules,
   }) {
     final sender = sample.header.sender;
     if (sender.isEmpty) {
@@ -504,6 +696,7 @@ class MailRule {
       direction: direction ?? previous?.direction ?? TransactionDirection.debit,
       sample: RuleSample(sample, ordered),
       parts: blocks,
+      categoryRules: categoryRules ?? previous?.categoryRules ?? const [],
     );
     final example = rule._captureValues(sample, rule._blocks);
     if (example == null ||
@@ -520,6 +713,7 @@ class MailRule {
   final String sender;
   final TransactionDirection direction;
   final RuleSample? sample;
+  final List<CategoryRule> categoryRules;
   final List<_RuleBlock> _blocks;
   late final _timestampFallbacks = _buildTimestampFallbacks();
 
@@ -565,11 +759,22 @@ class MailRule {
     'sender': sender,
     'direction': direction.name,
     if (sample case final source?) 'sample': source.toJson(),
+    if (categoryRules.isNotEmpty)
+      'categoryRules': [for (final rule in categoryRules) rule.toJson()],
     'blocks': [
       for (final block in _blocks)
         [for (final part in block.parts) part.toJson()],
     ],
   };
+
+  CategoryMatch resolveCategory(RuleValues values) {
+    for (final (index, rule) in categoryRules.indexed) {
+      if (rule._matches(values)) {
+        return CategoryMatch(category: rule.category, rulePosition: index + 1);
+      }
+    }
+    return const CategoryMatch(category: TransactionCategory.others);
+  }
 
   RuleValues? match(MailMessage message, {RuleMatchTrace? trace}) {
     final sameSender = message.header.sender == sender;

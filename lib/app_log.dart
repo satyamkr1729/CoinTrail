@@ -3,6 +3,28 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
+import 'rules.dart';
+
+extension MailRuleCategoryLogFields on MailRule {
+  Map<String, Object> get categoryRuleLogFields => {
+    'categoryRules': categoryRules.length,
+    'categoryConditions': categoryRules.fold<int>(
+      0,
+      (count, rule) => count + rule.conditions.length,
+    ),
+  };
+}
+
+extension CategoryMatchLogFields on CategoryMatch {
+  Map<String, Object> get logFields => {
+    'categoryId': category.id,
+    if (rulePosition case final position?)
+      'categoryRulePosition': position
+    else
+      'categoryFallback': true,
+  };
+}
+
 abstract final class AppLog {
   static const debugEnabled = kDebugMode;
 

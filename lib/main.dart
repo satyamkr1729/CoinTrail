@@ -621,6 +621,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
       'ruleId': rule.id,
       'ruleName': rule.name,
       'rules': rules.length,
+      ...rule.categoryRuleLogFields,
     });
     if (mounted) {
       setState(() => _rules = rules);

@@ -3,6 +3,7 @@ import 'dart:typed_data';
 
 import 'package:cointrail/mail_content.dart';
 import 'package:cointrail/rules.dart';
+import 'package:cointrail/transaction_category.dart';
 import 'package:cointrail/workspace.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -336,6 +337,278 @@ void main() {
       expect(() => ruleFor(input), throwsFormatException);
       expect(rule.match(email(input)), isNull, reason: input);
     }
+  });
+
+  group('Category rules', () {
+    const sample = MailMessage(
+      header: MailHeader(
+        uid: 1,
+        sender: 'bank@example.test',
+        subject: 'Payment',
+      ),
+      body:
+          'Amount: 12.01\nMerchant: Cafe\nCard: Visa\n'
+          'Date: 2026-12-28\nTime: 6:40 PM',
+      hash: 'category-example',
+    );
+    late List<TextMark> marks;
+    setUp(() {
+      marks = [
+        mark(sample.body, '12.01', RuleField.amount),
+        mark(sample.body, 'Cafe', RuleField.merchant),
+        mark(sample.body, 'Visa', RuleField.instrument),
+        mark(sample.body, '2026-12-28', RuleField.transactionDate),
+        mark(sample.body, '6:40 PM', RuleField.transactionTime),
+      ];
+    });
+    const always = CategoryCondition(operator: CategoryOperator.always);
+    const cafe = CategoryCondition(
+      field: RuleField.merchant,
+      operator: CategoryOperator.equals,
+      value: ' cafe ',
+    );
+    final cafeRule = CategoryRule(
+      category: TransactionCategory.foodAndDining,
+      conditions: [cafe],
+    );
+    final catchAll = CategoryRule(
+      category: TransactionCategory.others,
+      conditions: [always],
+    );
+
+    MailRule mailRule(
+      List<CategoryRule>? categoryRules, {
+      TransactionDirection? direction,
+      List<TextMark>? labels,
+      MailRule? previous,
+    }) => MailRule.fromSample(
+      sample: sample,
+      name: 'Payment',
+      marks: labels ?? marks,
+      direction: direction,
+      categoryRules: categoryRules,
+      previous: previous,
+    );
+
+    test('keeps category priority and explicit Always through storage', () {
+      const otherValues = RuleValues(amountMinor: 1201, merchant: 'Market');
+      final original = mailRule([cafeRule, catchAll]);
+      final encoded = jsonDecode(jsonEncode(original)) as Map<String, dynamic>;
+      expect(encoded['categoryRules'], [
+        {
+          'category': 'food_and_dining',
+          'conditions': [
+            {'operator': 'equals', 'field': 'merchant', 'value': ' cafe '},
+          ],
+        },
+        {
+          'category': 'others',
+          'conditions': [
+            {'operator': 'always'},
+          ],
+        },
+      ]);
+      final restored = MailRule.fromJson(encoded);
+      final sampleValues = restored.match(sample)!;
+      expect(
+        restored.resolveCategory(sampleValues).category,
+        cafeRule.category,
+      );
+      expect(restored.resolveCategory(sampleValues).rulePosition, 1);
+      expect(restored.resolveCategory(otherValues).category, catchAll.category);
+      expect(restored.resolveCategory(otherValues).rulePosition, 2);
+
+      final reversed = mailRule([catchAll, cafeRule]);
+      expect(
+        reversed.resolveCategory(sampleValues).category,
+        catchAll.category,
+      );
+      expect(reversed.resolveCategory(sampleValues).rulePosition, 1);
+
+      final legacy = MailRule.fromJson(encoded..remove('categoryRules'));
+      final fallback = legacy.resolveCategory(sampleValues);
+      expect(legacy.categoryRules, isEmpty);
+      expect(fallback.category, TransactionCategory.others);
+      expect(fallback.rulePosition, isNull);
+      expect(mailRule(null, previous: restored).categoryRules, hasLength(2));
+      expect(mailRule([], previous: restored).categoryRules, isEmpty);
+    });
+
+    test(
+      'compares exact amounts and normalized text and handles missing fields',
+      () {
+        const values = RuleValues(
+          amountMinor: 123456789,
+          merchant: '  CAFE ',
+          transactionDate: ' 2026-12-28 ',
+          transactionTime: '6:40 PM',
+        );
+        for (final (field, operator, operand, matches) in [
+          (RuleField.amount, CategoryOperator.equals, '1,234,567.89', true),
+          (RuleField.amount, CategoryOperator.notEquals, '12,34,567.89', false),
+          (RuleField.amount, CategoryOperator.notEquals, '1,234,567.90', true),
+          (
+            RuleField.amount,
+            CategoryOperator.greaterThan,
+            '1,234,567.88',
+            true,
+          ),
+          (
+            RuleField.amount,
+            CategoryOperator.greaterThan,
+            '1,234,567.89',
+            false,
+          ),
+          (RuleField.amount, CategoryOperator.lessThan, '1,234,567.90', true),
+          (RuleField.amount, CategoryOperator.lessThan, '1,234,567.89', false),
+          (RuleField.merchant, CategoryOperator.equals, ' cafe ', true),
+          (RuleField.merchant, CategoryOperator.notEquals, 'cafe', false),
+          (RuleField.merchant, CategoryOperator.notEquals, 'market', true),
+          (RuleField.merchant, CategoryOperator.contains, ' Af ', true),
+          (
+            RuleField.transactionDate,
+            CategoryOperator.equals,
+            '2026-12-28',
+            true,
+          ),
+          (RuleField.transactionTime, CategoryOperator.contains, ' pm ', true),
+          (RuleField.instrument, CategoryOperator.equals, 'Visa', false),
+          (RuleField.instrument, CategoryOperator.contains, 'Visa', false),
+          (RuleField.instrument, CategoryOperator.notEquals, 'Visa', false),
+        ]) {
+          final rule = mailRule([
+            CategoryRule(
+              category: cafeRule.category,
+              conditions: [
+                CategoryCondition(
+                  field: field,
+                  operator: operator,
+                  value: operand,
+                ),
+              ],
+            ),
+          ]);
+          final result = rule.resolveCategory(values);
+          expect(result.rulePosition, matches ? 1 : isNull);
+          expect(
+            result.category,
+            matches ? cafeRule.category : TransactionCategory.others,
+            reason: '${field.name} ${operator.name}',
+          );
+        }
+      },
+    );
+
+    test('folds mixed connectors left to right', () {
+      final rule = mailRule([
+        CategoryRule(
+          category: cafeRule.category,
+          conditions: [
+            cafe,
+            const CategoryCondition(
+              field: RuleField.amount,
+              operator: CategoryOperator.greaterThan,
+              value: '10',
+              connector: CategoryConnector.and,
+            ),
+            const CategoryCondition(
+              field: RuleField.instrument,
+              operator: CategoryOperator.contains,
+              value: 'visa',
+              connector: CategoryConnector.or,
+            ),
+            const CategoryCondition(
+              field: RuleField.transactionTime,
+              operator: CategoryOperator.contains,
+              value: 'PM',
+              connector: CategoryConnector.and,
+            ),
+          ],
+        ),
+      ]);
+      final restored = MailRule.fromJson(rule.toJson());
+      final missingTime = restored.resolveCategory(
+        const RuleValues(amountMinor: 1201, merchant: 'Cafe'),
+      );
+      expect(missingTime.rulePosition, isNull);
+      final rescuedByOr = restored.resolveCategory(
+        const RuleValues(
+          amountMinor: 1201,
+          merchant: 'Market',
+          instrument: 'Visa',
+          transactionTime: '6:40 PM',
+        ),
+      );
+      expect(rescuedByOr.rulePosition, 1);
+    });
+
+    test('rejects invalid conditions on save and load', () {
+      for (final conditions in <List<CategoryCondition>>[
+        [],
+        [always, cafe],
+        [cafe, cafe],
+        [
+          const CategoryCondition(
+            operator: CategoryOperator.equals,
+            field: RuleField.amount,
+            value: '12.001',
+          ),
+        ],
+        [
+          const CategoryCondition(
+            operator: CategoryOperator.contains,
+            field: RuleField.amount,
+            value: '2',
+          ),
+        ],
+      ]) {
+        final invalid = CategoryRule(
+          category: cafeRule.category,
+          conditions: conditions,
+        );
+        expect(() => mailRule([invalid]), throwsFormatException);
+        expect(
+          () => MailRule.fromJson({
+            ...mailRule(null).toJson(),
+            'categoryRules': [invalid.toJson()],
+          }),
+          throwsFormatException,
+        );
+      }
+    });
+
+    test('checks the direction and labeled fields of category rules', () {
+      expect(
+        () => mailRule([cafeRule], direction: TransactionDirection.credit),
+        throwsFormatException,
+      );
+      expect(
+        mailRule([
+          catchAll,
+        ], direction: TransactionDirection.credit).categoryRules,
+        hasLength(1),
+      );
+      expect(
+        () => mailRule(
+          [
+            CategoryRule(
+              category: cafeRule.category,
+              conditions: [
+                const CategoryCondition(
+                  operator: CategoryOperator.equals,
+                  field: RuleField.instrument,
+                  value: 'Visa',
+                ),
+              ],
+            ),
+          ],
+          labels: marks
+              .where((mark) => mark.field != RuleField.instrument)
+              .toList(),
+        ),
+        throwsFormatException,
+      );
+    });
   });
 }
 
