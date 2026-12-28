@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import 'rules.dart';
+import 'transaction_category.dart';
 import 'workspace.dart';
 
 class TransactionDetailsPage extends StatefulWidget {
@@ -22,6 +23,8 @@ class TransactionDetailsPage extends StatefulWidget {
 }
 
 class _TransactionDetailsPageState extends State<TransactionDetailsPage> {
+  static const _categoryRequired = 'Choose a category.';
+
   final _form = GlobalKey<FormState>();
   late final TextEditingController _description;
   late final TextEditingController _merchant;
@@ -30,6 +33,7 @@ class _TransactionDetailsPageState extends State<TransactionDetailsPage> {
   Future<String?>? _emailBody;
   late DateTime _date;
   late TransactionDirection _direction;
+  TransactionCategory? _category;
   bool _working = false;
   bool _confirmingDiscard = false;
   bool _saveFailed = false;
@@ -43,7 +47,8 @@ class _TransactionDetailsPageState extends State<TransactionDetailsPage> {
       parseAmountMinor(_amount.text) != _original.values.amountMinor ||
       _instrument.text.trim() != (_original.values.instrument ?? '') ||
       !_date.isAtSameMomentAs(_original.date) ||
-      _direction != _original.direction;
+      _direction != _original.direction ||
+      _category != _original.category;
 
   @override
   void initState() {
@@ -54,6 +59,7 @@ class _TransactionDetailsPageState extends State<TransactionDetailsPage> {
     _instrument = TextEditingController(text: _original.values.instrument);
     _date = _original.date;
     _direction = _original.direction;
+    _category = _original.category;
   }
 
   @override
@@ -138,6 +144,13 @@ class _TransactionDetailsPageState extends State<TransactionDetailsPage> {
 
   Future<void> _save() async {
     if (_working || !_form.currentState!.validate()) return;
+    final category = _category;
+    if (category == null) {
+      // The category field can be outside the list's viewport during a save.
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text(_categoryRequired)));
+      return;
+    }
     FocusScope.of(context).unfocus();
     final instrument = _instrument.text.trim();
     final updated = _original.copyWith(
@@ -149,6 +162,7 @@ class _TransactionDetailsPageState extends State<TransactionDetailsPage> {
       ),
       date: _date,
       direction: _direction,
+      category: category,
     );
     setState(() {
       _working = true;
@@ -190,7 +204,7 @@ class _TransactionDetailsPageState extends State<TransactionDetailsPage> {
       borderRadius: BorderRadius.all(Radius.circular(14)),
     );
     final emailSurface = theme.colorScheme.surfaceContainer;
-    final directionSurface = theme.brightness == Brightness.dark
+    final dropdownSurface = theme.brightness == Brightness.dark
         ? theme.colorScheme.surfaceContainerHighest
         : null;
     final localizations = MaterialLocalizations.of(context);
@@ -259,11 +273,11 @@ class _TransactionDetailsPageState extends State<TransactionDetailsPage> {
                   const SizedBox(height: 16),
                   DropdownButtonFormField<TransactionDirection>(
                     initialValue: _direction,
-                    dropdownColor: directionSurface,
+                    dropdownColor: dropdownSurface,
                     decoration: InputDecoration(
                       labelText: 'Direction',
-                      filled: directionSurface != null,
-                      fillColor: directionSurface,
+                      filled: dropdownSurface != null,
+                      fillColor: dropdownSurface,
                     ),
                     items: [
                       for (final direction in TransactionDirection.values)
@@ -275,8 +289,45 @@ class _TransactionDetailsPageState extends State<TransactionDetailsPage> {
                     onChanged: _working
                         ? null
                         : (direction) {
-                            if (direction == null) return;
-                            setState(() => _direction = direction);
+                            if (direction == null || direction == _direction) {
+                              return;
+                            }
+                            setState(() {
+                              _direction = direction;
+                              _category = null;
+                            });
+                          },
+                  ),
+                  const SizedBox(height: 16),
+                  DropdownButtonFormField<TransactionCategory>(
+                    key: ValueKey(_direction),
+                    initialValue: _category,
+                    dropdownColor: dropdownSurface,
+                    isExpanded: true,
+                    decoration: InputDecoration(
+                      labelText: 'Category',
+                      filled: dropdownSurface != null,
+                      fillColor: dropdownSurface,
+                    ),
+                    items: [
+                      for (final category in TransactionCategory.forDirection(
+                        _direction,
+                      ))
+                        DropdownMenuItem(
+                          value: category,
+                          child: Text(
+                            category.label,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                        ),
+                    ],
+                    autovalidateMode: AutovalidateMode.onUserInteraction,
+                    validator: (category) =>
+                        category == null ? _categoryRequired : null,
+                    onChanged: _working
+                        ? null
+                        : (category) {
+                            setState(() => _category = category);
                           },
                   ),
                   const SizedBox(height: 16),

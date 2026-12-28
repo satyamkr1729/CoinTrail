@@ -8,6 +8,7 @@ import 'imap.dart';
 import 'inbox_cache.dart';
 import 'mail_content.dart';
 import 'rules.dart';
+import 'transaction_category.dart';
 import 'transaction_timestamp.dart';
 
 class InboxCursor {
@@ -31,6 +32,7 @@ class SavedTransaction {
     required this.values,
     required this.date,
     this.direction = TransactionDirection.debit,
+    this.category = TransactionCategory.others,
     this.description = '',
     this.ruleId,
     this.emailBody,
@@ -43,6 +45,7 @@ class SavedTransaction {
   final RuleValues values;
   final DateTime date;
   final TransactionDirection direction;
+  final TransactionCategory category;
   final String description;
   final String? ruleId;
   final String? emailBody;
@@ -51,6 +54,7 @@ class SavedTransaction {
     RuleValues? values,
     DateTime? date,
     TransactionDirection? direction,
+    TransactionCategory? category,
     String? description,
   }) => SavedTransaction(
     hash: hash,
@@ -61,6 +65,7 @@ class SavedTransaction {
     values: values ?? this.values,
     date: date ?? this.date,
     direction: direction ?? this.direction,
+    category: category ?? this.category,
     description: description ?? this.description,
     emailBody: emailBody,
   );
@@ -70,6 +75,7 @@ class SavedTransaction {
     'amountMinor': values.amountMinor,
     'occurredAtUtcUs': date.microsecondsSinceEpoch,
     'direction': direction.name,
+    'category': category.id,
     'merchant': values.merchant,
     'paymentInstrument': values.instrument,
     'description': description,
@@ -240,6 +246,7 @@ class CointrailStore {
             isUtc: true,
           ),
           direction: TransactionDirection.fromJson(row['direction'] as String),
+          category: TransactionCategory.fromId(row['category'] as String),
           description: row['description'] as String,
         ),
       );

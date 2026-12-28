@@ -1,4 +1,5 @@
 import 'package:cointrail/rules.dart';
+import 'package:cointrail/transaction_category.dart';
 import 'package:cointrail/transaction_details_page.dart';
 import 'package:cointrail/transactions_view.dart';
 import 'package:cointrail/workspace.dart';
@@ -10,6 +11,7 @@ SavedTransaction _transaction(
   DateTime date,
   int amountMinor, {
   TransactionDirection direction = TransactionDirection.debit,
+  TransactionCategory category = TransactionCategory.others,
   String description = '',
 }) => SavedTransaction(
   hash: merchant,
@@ -19,6 +21,7 @@ SavedTransaction _transaction(
   values: RuleValues(amountMinor: amountMinor, merchant: merchant),
   date: date.toUtc(),
   direction: direction,
+  category: category,
   description: description,
 );
 
@@ -31,14 +34,17 @@ void main() {
     final previousMonth = DateTime(now.year, now.month - 2);
     final newerDay = DateTime(month.year, month.month, 12);
     final olderDay = DateTime(month.year, month.month, 11);
+    const refundMerchantName =
+        'Independent books and stationery shop with a lengthy merchant name';
     final transactions = [
       _transaction('Books', newerDay.add(const Duration(minutes: 15)), 10),
       _transaction('Lunch', newerDay.add(const Duration(hours: 15)), 20),
       _transaction(
-        'Refund',
+        refundMerchantName,
         newerDay.add(const Duration(hours: 23, minutes: 45)),
         100,
         direction: TransactionDirection.credit,
+        category: TransactionCategory.refunds,
         description: 'Returned books',
       ),
       _transaction('Market', olderDay, 155),
@@ -89,7 +95,11 @@ void main() {
     expect(tester.widget(refundCard), isNot(same(tester.widget(lunchCard))));
     final refundMerchant = find.descendant(
       of: refundCard,
-      matching: find.text('Refund'),
+      matching: find.text(refundMerchantName),
+    );
+    final refundCategory = find.descendant(
+      of: refundCard,
+      matching: find.text('Refunds'),
     );
     final refundTime = find.descendant(
       of: refundCard,
@@ -97,12 +107,36 @@ void main() {
     );
     expect(
       tester.getTopLeft(refundMerchant).dx,
+      lessThan(tester.getTopLeft(refundCategory).dx),
+    );
+    expect(
+      tester.getTopLeft(refundCategory).dx,
       lessThan(tester.getTopLeft(refundTime).dx),
     );
-    final lunchTile = tester.widget<ListTile>(
-      find.descendant(of: lunchCard, matching: find.byType(ListTile)),
+    expect(
+      find.descendant(of: refundCard, matching: find.text(' · ')),
+      findsNWidgets(2),
     );
-    expect((lunchTile.subtitle as Text).data, '3:00 PM');
+    expect(
+      find.descendant(of: lunchCard, matching: find.text('Lunch')),
+      findsOneWidget,
+    );
+    final lunchCategory = find.descendant(
+      of: lunchCard,
+      matching: find.text('Others'),
+    );
+    final lunchTime = find.descendant(
+      of: lunchCard,
+      matching: find.text('3:00 PM'),
+    );
+    expect(
+      tester.getTopLeft(lunchCategory).dx,
+      lessThan(tester.getTopLeft(lunchTime).dx),
+    );
+    expect(
+      find.descendant(of: lunchCard, matching: find.text(' · ')),
+      findsOneWidget,
+    );
     expect(find.textContaining('Bank transfers'), findsNothing);
     expect(find.textContaining('bank@example.test'), findsNothing);
     expect(find.text('Past receipt'), findsNothing);
@@ -293,8 +327,102 @@ void main() {
     expect(find.text('Open details'), findsOneWidget);
   });
 
+  testWidgets('Requires a fresh category when direction changes', (
+    tester,
+  ) async {
+    final saved = <SavedTransaction>[];
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Builder(
+          builder: (context) => Scaffold(
+            body: TextButton(
+              onPressed: () => Navigator.of(context).push<void>(
+                MaterialPageRoute(
+                  builder: (context) => TransactionDetailsPage(
+                    transaction: _transaction(
+                      'Bakery',
+                      DateTime(2026),
+                      100,
+                      category: TransactionCategory.groceries,
+                    ),
+                    readEmailBody: () async => null,
+                    onSave: (transaction) async {
+                      saved.add(transaction);
+                      return saved.length > 1;
+                    },
+                    onDelete: () async => false,
+                  ),
+                ),
+              ),
+              child: const Text('Open details'),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.tap(find.text('Open details'));
+    await tester.pumpAndSettle();
+
+    final category = find.byType(DropdownButton<TransactionCategory>);
+    final direction = find.byType(DropdownButton<TransactionDirection>);
+    DropdownButton<TransactionCategory> categoryButton() =>
+        tester.widget<DropdownButton<TransactionCategory>>(category);
+    Future<void> choose(Finder dropdown, String label) async {
+      await tester.ensureVisible(dropdown);
+      await tester.tap(dropdown);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text(label).hitTestable().last);
+      await tester.pumpAndSettle();
+    }
+
+    expect(categoryButton().value, TransactionCategory.groceries);
+    expect(
+      categoryButton().items!.map((item) => item.value),
+      isNot(contains(TransactionCategory.refunds)),
+    );
+    await choose(category, 'Daily Consumables');
+    await tester.tap(find.byType(BackButton));
+    await tester.pumpAndSettle();
+    expect(find.text('Discard changes?'), findsOneWidget);
+    await tester.tap(find.text('Keep editing'));
+    await tester.pumpAndSettle();
+    expect(categoryButton().value, TransactionCategory.dailyConsumables);
+
+    await choose(direction, 'Credit');
+    expect(categoryButton().value, isNull);
+    expect(categoryButton().items!.map((item) => item.value), [
+      TransactionCategory.salary,
+      TransactionCategory.refunds,
+      TransactionCategory.others,
+    ]);
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+    expect(saved, isEmpty);
+    expect(find.text('Choose a category.'), findsOneWidget);
+
+    await choose(category, 'Others');
+    await choose(direction, 'Debit');
+    expect(categoryButton().value, isNull);
+    await choose(direction, 'Credit');
+    expect(categoryButton().value, isNull);
+    await choose(category, 'Refunds');
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+    expect(saved.single.direction, TransactionDirection.credit);
+    expect(saved.single.category, TransactionCategory.refunds);
+    expect(categoryButton().value, TransactionCategory.refunds);
+    expect(
+      find.text('The transaction could not be saved. Try again.'),
+      findsOneWidget,
+    );
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+    expect(saved.last.category, TransactionCategory.refunds);
+    expect(find.text('Open details'), findsOneWidget);
+  });
+
   for (final brightness in Brightness.values) {
-    testWidgets('Styles the Direction menu in ${brightness.name} mode', (
+    testWidgets('Styles the details menus in ${brightness.name} mode', (
       tester,
     ) async {
       final colors = ColorScheme.fromSeed(
@@ -328,6 +456,27 @@ void main() {
       final popupColor = tester
           .widget<DropdownButton<TransactionDirection>>(dropdown)
           .dropdownColor;
+      final category = find.byType(
+        DropdownButtonFormField<TransactionCategory>,
+      );
+      final categoryDecoration = tester
+          .widget<InputDecorator>(
+            find.descendant(
+              of: category,
+              matching: find.byType(InputDecorator),
+            ),
+          )
+          .decoration;
+      expect(categoryDecoration.filled, decoration.filled);
+      expect(categoryDecoration.fillColor, decoration.fillColor);
+      expect(
+        tester
+            .widget<DropdownButton<TransactionCategory>>(
+              find.byType(DropdownButton<TransactionCategory>),
+            )
+            .dropdownColor,
+        popupColor,
+      );
       if (brightness == Brightness.dark) {
         expect(decoration.filled, isTrue);
         expect(decoration.fillColor, colors.surfaceContainerHighest);

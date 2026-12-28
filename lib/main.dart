@@ -717,23 +717,31 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
           transaction: transaction,
           readEmailBody: () =>
               widget.store.readTransactionEmailBody(transaction.hash),
-          onSave: _saveTransactionEdits,
+          onSave: (updated) => _saveTransactionEdits(transaction, updated),
           onDelete: () => _deleteTransactions([transaction]),
         ),
       ),
     );
   }
 
-  Future<bool> _saveTransactionEdits(SavedTransaction transaction) =>
-      _writeTransactions(
-        operation: 'update',
-        successEvent: 'transaction.updated',
-        write: () => widget.store.updateTransaction(transaction),
-        apply: () => _transactions = [
-          for (final item in _transactions)
-            item.hash == transaction.hash ? transaction : item,
-        ],
-      );
+  Future<bool> _saveTransactionEdits(
+    SavedTransaction original,
+    SavedTransaction transaction,
+  ) => _writeTransactions(
+    operation: 'update',
+    successEvent: 'transaction.updated',
+    write: () {
+      AppLog.debug('transaction.update_started', {
+        'categoryChanged': transaction.category != original.category,
+        'directionChanged': transaction.direction != original.direction,
+      });
+      return widget.store.updateTransaction(transaction);
+    },
+    apply: () => _transactions = [
+      for (final item in _transactions)
+        item.hash == transaction.hash ? transaction : item,
+    ],
+  );
 
   Future<bool> _deleteTransactions(List<SavedTransaction> transactions) async {
     final count = transactions.length;

@@ -5,6 +5,7 @@ import 'dart:typed_data';
 import 'package:cointrail/imap.dart';
 import 'package:cointrail/main.dart';
 import 'package:cointrail/rules.dart';
+import 'package:cointrail/transaction_category.dart';
 import 'package:cointrail/workspace.dart';
 import 'package:flutter/services.dart' show PlatformException;
 import 'package:flutter_test/flutter_test.dart';
@@ -28,6 +29,7 @@ void main() {
       'amountMinor': amount,
       'occurredAtUtcUs': date.microsecondsSinceEpoch,
       'direction': 'debit',
+      'category': 'others',
       'description': '',
       'captureMetadata': jsonEncode({
         'subject': 'Receipt',
@@ -42,6 +44,7 @@ void main() {
       'other-receipt': receipt('other-receipt', 'Grocer', 4000),
     };
     var failDelete = true;
+    var failUpdate = true;
     var bodyReads = 0;
     final messenger =
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
@@ -63,6 +66,13 @@ void main() {
           final stored = transactions[fields['hash']]!;
           expect(fields, isNot(contains('captureMetadata')));
           expect(fields, isNot(contains('emailBody')));
+          expect(fields['category'], 'daily_consumables');
+          if (failUpdate) {
+            throw PlatformException(
+              code: 'storage_error',
+              message: 'Private transaction information',
+            );
+          }
           stored.addAll(fields);
           return null;
         case 'deleteTransactions':
@@ -167,12 +177,50 @@ void main() {
     await tester.drag(find.byType(ListView), const Offset(0, 550));
     await tester.pumpAndSettle();
     await tester.enterText(find.byType(TextFormField).first, 'Books for class');
+    final category = find.byType(DropdownButtonFormField<TransactionCategory>);
+    await tester.ensureVisible(category);
+    await tester.tap(category);
+    await tester.pumpAndSettle();
+    final dailyConsumables = find.text('Daily Consumables').hitTestable();
+    await tester.scrollUntilVisible(
+      dailyConsumables,
+      -150,
+      scrollable: find.byType(Scrollable).last,
+    );
+    await tester.tap(dailyConsumables);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+    expect(transactions['receipt-to-delete']?['category'], 'others');
+    expect(
+      find.text('The transaction could not be saved. Try again.'),
+      findsOneWidget,
+    );
+    expect(
+      logs,
+      contains(startsWith('Cointrail ERROR transaction.update_failed')),
+    );
+
+    failUpdate = false;
     await tester.tap(find.text('Save'));
     await tester.pumpAndSettle();
     expect(
       transactions['receipt-to-delete']?['description'],
       'Books for class',
     );
+    final reloaded = await const CointrailStore().transactions();
+    expect(
+      reloaded.singleWhere((txn) => txn.hash == 'receipt-to-delete').category,
+      TransactionCategory.dailyConsumables,
+    );
+    expect(logs, contains(startsWith('Cointrail INFO transaction.updated')));
+    final categoryLogs = logs.where(
+      (line) => line.startsWith('Cointrail DEBUG transaction.update_started'),
+    );
+    expect(categoryLogs, hasLength(2));
+    expect(categoryLogs, everyElement(contains('"categoryChanged":true')));
+    expect(logs.join('\n'), isNot(contains('daily_consumables')));
+    expect(logs.join('\n'), isNot(contains('Daily Consumables')));
     expect(find.text('Books for class'), findsOneWidget);
     await tester.tap(find.text('Books for class'));
     await tester.pumpAndSettle();

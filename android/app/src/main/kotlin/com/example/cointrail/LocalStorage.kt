@@ -19,8 +19,9 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 internal class LocalStorage private constructor(context: Context) :
-    SQLiteOpenHelper(context, "cointrail.db", null, 2) {
+    SQLiteOpenHelper(context, "cointrail.db", null, 3) {
     companion object {
+        private const val TAG = "CointrailStorage"
         private var instance: LocalStorage? = null
 
         @Synchronized
@@ -45,7 +46,8 @@ internal class LocalStorage private constructor(context: Context) :
                 payment_instrument TEXT,
                 description TEXT NOT NULL DEFAULT '',
                 email_body TEXT,
-                capture_metadata TEXT NOT NULL
+                capture_metadata TEXT NOT NULL,
+                category TEXT NOT NULL DEFAULT 'others'
             )
             """.trimIndent(),
         )
@@ -85,10 +87,10 @@ internal class LocalStorage private constructor(context: Context) :
             }
             result.success(response)
         } catch (error: IllegalArgumentException) {
-            Log.e("CointrailStorage", "operation=${call.method} code=invalid_arguments type=${error.javaClass.simpleName}")
+            Log.e(TAG, "operation=${call.method} code=invalid_arguments type=${error.javaClass.simpleName}")
             result.error("invalid_arguments", "Invalid local storage arguments.", null)
         } catch (error: Exception) {
-            Log.e("CointrailStorage", "operation=${call.method} code=storage_error type=${error.javaClass.simpleName}")
+            Log.e(TAG, "operation=${call.method} code=storage_error type=${error.javaClass.simpleName}")
             result.error("storage_error", "Local storage could not complete this operation.", null)
         }
     }
@@ -128,7 +130,7 @@ internal class LocalStorage private constructor(context: Context) :
     private fun listTransactions(): List<Map<String, Any?>> = readableDatabase.rawQuery(
         """
         SELECT hash, amount_minor, occurred_at_utc_us, direction, merchant,
-               payment_instrument, description, capture_metadata
+               payment_instrument, description, capture_metadata, category
         FROM transactions ORDER BY rowid DESC
         """.trimIndent(),
         null,
@@ -145,6 +147,7 @@ internal class LocalStorage private constructor(context: Context) :
                         "paymentInstrument" to cursor.getString(5),
                         "description" to cursor.getString(6),
                         "captureMetadata" to cursor.getString(7),
+                        "category" to cursor.getString(8),
                     ),
                 )
             }
@@ -158,6 +161,7 @@ internal class LocalStorage private constructor(context: Context) :
         put("merchant", requireNotNull(call.argument<String>("merchant")))
         put("payment_instrument", call.argument<String>("paymentInstrument"))
         put("description", requireNotNull(call.argument<String>("description")))
+        put("category", requireNotNull(call.argument<String>("category")))
     }
 
     private fun insertTransaction(call: MethodCall, hash: String, metadata: String): Boolean {

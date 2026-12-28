@@ -311,21 +311,30 @@ class _TransactionCard extends StatelessWidget {
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
         ),
-        subtitle: description.isEmpty
-            ? Text(time)
-            : Row(
-                children: [
-                  Flexible(
-                    child: Text(
-                      merchant,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ),
-                  const Text(' · '),
-                  Text(time),
-                ],
+        subtitle: Row(
+          children: [
+            if (description.isNotEmpty) ...[
+              Flexible(
+                child: Text(
+                  merchant,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
               ),
+              const Text(' · '),
+            ],
+            Flexible(
+              flex: 2,
+              child: Text(
+                transaction.category.label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+            ),
+            const Text(' · '),
+            Text(time),
+          ],
+        ),
         trailing: Text(
           transaction.values.amount,
           style: const TextStyle(fontWeight: FontWeight.w700),

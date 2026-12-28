@@ -8,6 +8,7 @@ import 'package:cointrail/inbox_cache.dart';
 import 'package:cointrail/inbox_search.dart';
 import 'package:cointrail/mail_content.dart';
 import 'package:cointrail/rules.dart';
+import 'package:cointrail/transaction_category.dart';
 import 'package:cointrail/workspace.dart';
 import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter_test/flutter_test.dart';
@@ -85,11 +86,15 @@ void main() {
     expect(first.date, DateTime.utc(2026, 11, 29, 13));
     expect(first.values.amountMinor, 128015);
     expect(first.direction, TransactionDirection.debit);
+    expect(first.category, TransactionCategory.others);
     final failed = _captureEntries(logs, 'message_outcome').last;
     expect(failed, containsPair('outcome', 'failed'));
     expect(failed, containsPair('reason', 'save_failed'));
     expect(failed, containsPair('ruleId', rule.id));
 
+    store.saved[first.hash] = first.copyWith(
+      category: TransactionCategory.groceries,
+    );
     progress.clear();
     await capture();
     expect(closes, 2);
@@ -99,6 +104,7 @@ void main() {
     expect(progress.last.duplicates, 1);
     expect(progress.last.skipped, 19);
     expect(store.saved, hasLength(2));
+    expect(store.saved[first.hash]?.category, TransactionCategory.groceries);
     expect(store.cursorAccesses, 0);
 
     final firstBatch = List.generate(20, (index) => index + 2).join(',');
@@ -371,6 +377,10 @@ void main() {
       ]);
       expect(committedBeforeReporting, [true, true, true]);
       expect(reported.map((txn) => txn.hash), store.saved.keys);
+      expect(
+        reported.map((txn) => txn.category),
+        everyElement(TransactionCategory.others),
+      );
       expect(
         reported.map(
           (txn) => (txn.values.merchant, txn.values.amount, txn.direction),
