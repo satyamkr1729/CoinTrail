@@ -171,58 +171,137 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
     text: widget.previous?.name ?? widget.message.header.subject,
   );
   final _nameFocus = FocusNode();
+  final _sampleFocus = FocusNode(skipTraversal: true);
+  TextSelection? _selection;
   bool _saving = false;
   String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _sampleFocus.addListener(_onSampleFocusChanged);
+  }
 
   @override
   void dispose() {
     _name.dispose();
     _nameFocus.dispose();
+    _sampleFocus.dispose();
     super.dispose();
   }
 
-  Future<void> _labelSelection(TextSelection selection) async {
-    AppLog.debug('rule.label_selection_opened', {
+  void _onSampleFocusChanged() {
+    // SelectableText clears its range on blur without a selection callback.
+    if (!_sampleFocus.hasFocus &&
+        _selection != null &&
+        WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) {
+      setState(() => _selection = null);
+    }
+  }
+
+  void _onSampleSelectionChanged(
+    TextSelection selection,
+    SelectionChangedCause? _,
+  ) {
+    final active =
+        selection.isValid &&
+            !selection.isCollapsed &&
+            selection.end <= widget.message.body.length
+        ? selection
+        : null;
+    if ((active == null) != (_selection == null)) {
+      setState(() => _selection = active);
+    } else {
+      _selection = active;
+    }
+  }
+
+  TextSelection? _takeSelection() {
+    final selection = _selection;
+    if (selection == null || _saving) return null;
+    setState(() => _selection = null);
+    _sampleFocus.unfocus();
+    return selection;
+  }
+
+  void _ignoreSelection() {
+    final selection = _takeSelection();
+    if (selection == null) return;
+    AppLog.debug('rule.ignore_selection_requested', {
       'selectionLength': selection.end - selection.start,
       'labels': _marks.length,
     });
-    final field = await showModalBottomSheet<RuleField>(
-      context: context,
-      isScrollControlled: true,
-      showDragHandle: true,
-      useSafeArea: true,
-      builder: (context) => SafeArea(
-        top: false,
-        child: SingleChildScrollView(
-          padding: const EdgeInsets.only(bottom: 12),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              for (final field in RuleField.values)
-                ListTile(
-                  leading: Icon(_fieldIcon(field)),
-                  title: Text(field.label),
-                  subtitle: switch (field) {
-                    RuleField.merchant => const Text(
-                      'Who sent or received the payment',
-                    ),
-                    RuleField.instrument ||
-                    RuleField.transactionDate ||
-                    RuleField.transactionTime => const Text('Optional'),
-                    RuleField.ignore => const Text(
-                      'Exclude this text from the rule',
-                    ),
-                    RuleField.amount => const Text('Select only the number'),
-                  },
-                  onTap: () => Navigator.of(context).pop(field),
-                ),
-            ],
-          ),
-        ),
-      ),
-    );
-    if (!mounted || field == null || _saving) return;
+    _applyMark(selection, RuleField.ignore);
+  }
 
+  Future<void> _labelSelection() async {
+    final selection = _takeSelection();
+    if (selection == null) return;
+    final details = {
+      'selectionLength': selection.end - selection.start,
+      'labels': _marks.length,
+    };
+    AppLog.debug('rule.label_selection_opened', details);
+    final RuleField? field;
+    try {
+      field = await showModalBottomSheet<RuleField>(
+        context: context,
+        isScrollControlled: true,
+        showDragHandle: true,
+        useSafeArea: true,
+        builder: _labelDrawer,
+      );
+    } catch (error, stack) {
+      AppLog.error('rule.label_selection_failed', error, stack, details);
+      if (mounted) setState(() => _error = 'Couldn’t open labels. Try again.');
+      return;
+    }
+    if (!mounted || field == null || _saving) return;
+    _applyMark(selection, field);
+  }
+
+  static Widget _labelDrawer(BuildContext context) => SafeArea(
+    top: false,
+    child: SingleChildScrollView(
+      padding: const EdgeInsets.only(bottom: 12),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          for (final field in RuleField.values)
+            if (field != RuleField.ignore)
+              ListTile(
+                leading: Icon(_fieldIcon(field)),
+                title: Text(field.label),
+                subtitle: switch (field) {
+                  RuleField.merchant => const Text(
+                    'Who sent or received the payment',
+                  ),
+                  RuleField.instrument ||
+                  RuleField.transactionDate ||
+                  RuleField.transactionTime => const Text('Optional'),
+                  RuleField.amount => const Text('Select only the number'),
+                  RuleField.ignore => null,
+                },
+                onTap: () => Navigator.of(context).pop(field),
+              ),
+        ],
+      ),
+    ),
+  );
+
+  static Widget _sampleContextMenu(BuildContext _, EditableTextState editable) {
+    return AdaptiveTextSelectionToolbar.buttonItems(
+      anchors: editable.contextMenuAnchors,
+      buttonItems: [
+        for (final item in editable.contextMenuButtonItems)
+          if (item.kind == ContextMenuButtonKind.copy ||
+              item.kind == ContextMenuButtonKind.selectAll)
+            item,
+      ],
+    );
+  }
+
+  void _applyMark(TextSelection selection, RuleField field) {
     final selected = widget.message.body.substring(
       selection.start,
       selection.end,
@@ -261,6 +340,7 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
     });
     AppLog.info('rule.label_applied', {
       'field': field.name,
+      'selectionLength': selection.end - selection.start,
       'labels': _marks.length,
     });
   }
@@ -363,10 +443,14 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
       deleteButtonTooltipMessage: 'Remove ${field.label} label',
       onDeleted: _saving
           ? null
-          : () => setState(() {
-              _marks.remove(mark);
-              _error = null;
-            }),
+          : () {
+              if (_selection != null) _sampleFocus.unfocus();
+              setState(() {
+                _selection = null;
+                _marks.remove(mark);
+                _error = null;
+              });
+            },
     );
     if (warning == null) return chip;
     return Column(
@@ -390,24 +474,45 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final editing = widget.previous != null;
+    final selecting = _selection != null && !_saving;
     final editor = Scaffold(
       appBar: AppBar(title: Text(editing ? 'Edit rule' : 'Create rule')),
-      bottomNavigationBar: _ActionBar(
-        message: _error,
-        children: [
-          Expanded(
-            child: FilledButton(
-              onPressed: _saving ? null : _save,
-              child: Text(
-                _saving
-                    ? 'Saving…'
-                    : editing
-                    ? 'Save changes'
-                    : 'Save rule',
+      bottomNavigationBar: TextFieldTapRegion(
+        enabled: selecting,
+        child: _ActionBar(
+          message: _error,
+          children: [
+            if (selecting) ...[
+              Expanded(
+                child: OutlinedButton.icon(
+                  onPressed: _ignoreSelection,
+                  icon: Icon(_fieldIcon(RuleField.ignore)),
+                  label: Text(RuleField.ignore.label),
+                ),
               ),
-            ),
-          ),
-        ],
+              const SizedBox(width: 12),
+              Expanded(
+                child: FilledButton.icon(
+                  onPressed: _labelSelection,
+                  icon: const Icon(Icons.label_outline_rounded),
+                  label: const Text('Label'),
+                ),
+              ),
+            ] else
+              Expanded(
+                child: FilledButton(
+                  onPressed: _saving ? null : _save,
+                  child: Text(
+                    _saving
+                        ? 'Saving…'
+                        : editing
+                        ? 'Save changes'
+                        : 'Save rule',
+                  ),
+                ),
+              ),
+          ],
+        ),
       ),
       body: SafeArea(
         bottom: false,
@@ -475,9 +580,9 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
                 Expanded(
                   child: Text(
                     'Select the amount and merchant in the email, then choose '
-                    'Label selection. Payment instrument, transaction date, and '
-                    'transaction time are optional. Ignore text you want to skip '
-                    'when matching.',
+                    'Label below. Payment instrument, transaction date, and '
+                    'transaction time are optional. Choose Ignore text for '
+                    'text you want to skip when matching.',
                     style: theme.textTheme.bodyMedium?.copyWith(
                       color: theme.colorScheme.onSurfaceVariant,
                       fontStyle: FontStyle.italic,
@@ -520,32 +625,10 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
             _EmailPaper(
               child: SelectableText.rich(
                 _highlightedBody(),
+                focusNode: _sampleFocus,
                 style: _emailStyle,
-                contextMenuBuilder: (context, editable) {
-                  final selection = editable.textEditingValue.selection;
-                  if (_saving || !selection.isValid || selection.isCollapsed) {
-                    return AdaptiveTextSelectionToolbar.editableText(
-                      editableTextState: editable,
-                    );
-                  }
-                  return AdaptiveTextSelectionToolbar.buttonItems(
-                    anchors: editable.contextMenuAnchors,
-                    buttonItems: [
-                      ContextMenuButtonItem(
-                        label: 'Label selection',
-                        onPressed: () {
-                          editable.hideToolbar();
-                          _labelSelection(selection);
-                        },
-                      ),
-                      ...editable.contextMenuButtonItems.where(
-                        (item) =>
-                            item.kind == ContextMenuButtonKind.copy ||
-                            item.kind == ContextMenuButtonKind.selectAll,
-                      ),
-                    ],
-                  );
-                },
+                onSelectionChanged: _onSampleSelectionChanged,
+                contextMenuBuilder: _sampleContextMenu,
               ),
             ),
           ],

@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
+import 'dart:ui' show PointerDeviceKind;
 
 import 'package:cointrail/imap.dart';
 import 'package:cointrail/main.dart';
@@ -1349,6 +1350,36 @@ void main() {
       );
       expect(chip.labelStyle!.color, highlight.style!.color);
     }
+
+    const ignored = ' payment';
+    final ignoredStart = sample.body.lastIndexOf(ignored);
+    final ignoredEnd = ignoredStart + ignored.length;
+    expect(ignoredStart, greaterThan(sample.body.indexOf(ignored)));
+    final editable = await _selectRuleWord(
+      tester,
+      'payment',
+      lastOccurrence: true,
+    );
+    expect(editable.textEditingValue.selection.start, ignoredStart + 1);
+    editable.userUpdateTextEditingValue(
+      editable.textEditingValue.copyWith(
+        selection: TextSelection(
+          baseOffset: ignoredEnd,
+          extentOffset: ignoredStart,
+        ),
+      ),
+      SelectionChangedCause.drag,
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Save changes'), findsNothing);
+    await tester.tap(
+      find.widgetWithText(OutlinedButton, 'Ignore text'),
+      kind: PointerDeviceKind.mouse,
+    );
+    await tester.pumpAndSettle();
+    expect(find.byType(BottomSheet), findsNothing);
+    expect(find.text('Save changes'), findsOneWidget);
+
     final nameField = find.widgetWithText(TextFormField, 'Rule name');
     await tester.scrollUntilVisible(nameField, -120, scrollable: editorScroll);
     await tester.enterText(nameField, 'Updated card payments');
@@ -1368,10 +1399,10 @@ void main() {
     expect(saveLog, contains('"ruleId":"${rule.id}"'));
     expect(saveLog, contains('"ruleName":"${edited.name}"'));
     expect(edited.sample.message.hash, sample.hash);
-    expect(
-      edited.sample.marks.any((mark) => mark.field == RuleField.ignore),
-      isTrue,
-    );
+    expect(edited.sample.marks.map((mark) => mark.toJson()), [
+      for (final mark in rule.sample.marks) mark.toJson(),
+      TextMark(ignoredStart, ignoredEnd, RuleField.ignore).toJson(),
+    ]);
 
     await tester.pageBack();
     await tester.pumpAndSettle();
@@ -1431,11 +1462,11 @@ Future<void> _openEmailRules(WidgetTester tester) async {
   await tester.pumpAndSettle();
 }
 
-Future<void> _labelRuleWord(
+Future<EditableTextState> _selectRuleWord(
   WidgetTester tester,
-  String word,
-  RuleField field,
-) async {
+  String word, {
+  bool lastOccurrence = false,
+}) async {
   final body = find.byType(SelectableText);
   if (body.evaluate().isEmpty) {
     await tester.scrollUntilVisible(
@@ -1449,12 +1480,22 @@ Future<void> _labelRuleWord(
   final editable = tester.state<EditableTextState>(
     find.descendant(of: body, matching: find.byType(EditableText)),
   );
-  final offset = editable.textEditingValue.text.indexOf(word);
+  final text = editable.textEditingValue.text;
+  final offset = lastOccurrence ? text.lastIndexOf(word) : text.indexOf(word);
   final render = editable.renderEditable;
   final caret = render.getLocalRectForCaret(TextPosition(offset: offset + 1));
   await tester.longPressAt(render.localToGlobal(caret.center));
   await tester.pumpAndSettle();
-  await tester.tap(find.text('Label selection'));
+  return editable;
+}
+
+Future<void> _labelRuleWord(
+  WidgetTester tester,
+  String word,
+  RuleField field,
+) async {
+  await _selectRuleWord(tester, word);
+  await tester.tap(find.text('Label'));
   await tester.pumpAndSettle();
   final markingOption = find.descendant(
     of: find.byType(BottomSheet),

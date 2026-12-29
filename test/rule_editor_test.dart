@@ -3,6 +3,7 @@ import 'package:cointrail/mail_content.dart';
 import 'package:cointrail/rule_editor.dart';
 import 'package:cointrail/rules.dart';
 import 'package:cointrail/transaction_category.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -28,12 +29,7 @@ const _categoryRuleMarks = [
   TextMark(30, 33, RuleField.ignore),
 ];
 
-Future<void> _labelWord(
-  WidgetTester tester,
-  String word,
-  RuleField field, {
-  bool exactRange = false,
-}) async {
+Future<EditableTextState> _selectWord(WidgetTester tester, String word) async {
   final body = find.byType(SelectableText);
   if (body.evaluate().isEmpty) {
     await tester.scrollUntilVisible(
@@ -54,21 +50,48 @@ Future<void> _labelWord(
   final local = render.getLocalRectForCaret(TextPosition(offset: offset + 1));
   await tester.longPressAt(render.localToGlobal(local.center));
   await tester.pumpAndSettle();
+  return editable;
+}
+
+Future<void> _adjustSelection(
+  WidgetTester tester,
+  EditableTextState editable,
+  TextSelection selection,
+) async {
+  editable.userUpdateTextEditingValue(
+    editable.textEditingValue.copyWith(selection: selection),
+    SelectionChangedCause.drag,
+  );
+  await tester.pumpAndSettle();
+}
+
+Future<void> _labelWord(
+  WidgetTester tester,
+  String word,
+  RuleField field, {
+  bool exactRange = false,
+}) async {
+  final editable = await _selectWord(tester, word);
   if (exactRange) {
-    editable.hideToolbar();
-    editable.userUpdateTextEditingValue(
-      editable.textEditingValue.copyWith(
-        selection: TextSelection(
-          baseOffset: offset,
-          extentOffset: offset + word.length,
-        ),
-      ),
-      SelectionChangedCause.drag,
+    final offset = editable.textEditingValue.text.indexOf(word);
+    await _adjustSelection(
+      tester,
+      editable,
+      TextSelection(baseOffset: offset, extentOffset: offset + word.length),
     );
-    editable.showToolbar();
-    await tester.pumpAndSettle();
   }
-  await tester.tap(find.text('Label selection'));
+  await _markSelection(tester, field);
+}
+
+Future<void> _markSelection(WidgetTester tester, RuleField field) async {
+  if (field == RuleField.ignore) {
+    await tester.tap(find.text('Ignore text'));
+    await tester.pumpAndSettle();
+    expect(find.byType(BottomSheet), findsNothing);
+    return;
+  }
+
+  await tester.tap(find.text('Label'));
   await tester.pumpAndSettle();
   final label = find.descendant(
     of: find.byType(BottomSheet),
@@ -321,7 +344,17 @@ void main() {
       await tester.pumpAndSettle();
       final selected = editable.textEditingValue.selection;
       expect(selected.textInside(message.body), 'Acme');
-      expect(find.text('Label selection'), findsOneWidget);
+      expect(find.text('Label'), findsOneWidget);
+      expect(find.text('Ignore text'), findsOneWidget);
+      expect(find.text('Save rule'), findsNothing);
+      final toolbar = tester.widget<AdaptiveTextSelectionToolbar>(
+        find.byType(AdaptiveTextSelectionToolbar),
+      );
+      expect(toolbar.buttonItems!.map((item) => item.kind), [
+        ContextMenuButtonKind.copy,
+        if (Theme.of(editable.context).platform == TargetPlatform.android)
+          ContextMenuButtonKind.selectAll,
+      ]);
 
       final mark = tester
           .widget<SelectableText>(body)
@@ -357,6 +390,8 @@ void main() {
       await tester.tapAt(wordPoint('Ref'));
       await tester.pumpAndSettle();
       expect(editable.textEditingValue.selection.isCollapsed, isTrue);
+      expect(find.text('Label'), findsNothing);
+      expect(find.text('Save rule'), findsOneWidget);
     },
     variant: const TargetPlatformVariant({
       TargetPlatform.android,
@@ -367,11 +402,34 @@ void main() {
   testWidgets(
     'labels message text and tests the resulting rule on another email',
     (tester) async {
+      final message = MailMessage(
+        header: _sample.header,
+        body: 'Merchant profile: Acme\n${_sample.body}',
+        hash: _sample.hash,
+      );
+      final secondMessage = MailMessage(
+        header: _secondMessage.header,
+        body: 'Merchant profile: Acme\n${_secondMessage.body}',
+        hash: _secondMessage.hash,
+      );
+      String? copiedText;
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+        if (call.method == 'Clipboard.setData') {
+          copiedText =
+              (call.arguments as Map<Object?, Object?>)['text'] as String;
+        }
+        return null;
+      });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+      );
+
       MailRule? saved;
       await tester.pumpWidget(
         MaterialApp(
           home: MessagePage(
-            message: _sample,
+            message: message,
             rules: const [],
             categorySettings: CategoryRuleSettings(),
             onSaveRule: (rule) async => saved = rule,
@@ -406,17 +464,87 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('Label the amount and the merchant.'), findsOneWidget);
 
+      await _selectWord(tester, 'Acme');
+      await tester.tap(find.text('Copy'));
+      await tester.pumpAndSettle();
+      expect(copiedText, 'Acme');
+
+      final editable = await _selectWord(tester, 'Acme');
+      if (Theme.of(editable.context).platform == TargetPlatform.iOS) {
+        // iOS offers Select All only when the selection is collapsed.
+        editable.hideToolbar();
+        await _adjustSelection(
+          tester,
+          editable,
+          const TextSelection.collapsed(offset: 0),
+        );
+        editable.showToolbar();
+        await tester.pumpAndSettle();
+      }
+      await tester.tap(
+        find.textContaining(RegExp(r'^Select all$', caseSensitive: false)),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        editable.textEditingValue.selection.textInside(message.body),
+        message.body,
+      );
+      await tester.tap(find.text('Label'));
+      await tester.pumpAndSettle();
+      final drawer = find.byType(BottomSheet);
+      expect(drawer, findsOneWidget);
+      expect(
+        find.descendant(of: drawer, matching: find.text('Ignore text')),
+        findsNothing,
+      );
+      await tester.tapAt(const Offset(20, 50));
+      await tester.pumpAndSettle();
+      expect(drawer, findsNothing);
+      expect(find.byType(InputChip), findsNothing);
+      expect(find.text('Save rule'), findsOneWidget);
+
       await _labelWord(tester, 'Acme', RuleField.amount);
       expect(find.text(amountSelectionError), findsOneWidget);
       expect(find.byTooltip('Remove Amount label'), findsNothing);
+      expect(find.text('Save rule'), findsOneWidget);
       await _labelWord(tester, '50', RuleField.amount);
-      await _labelWord(tester, 'Acme', RuleField.merchant);
-      await _labelWord(tester, 'abc', RuleField.ignore);
+
+      final merchantStart = message.body.lastIndexOf('Acme');
+      await _adjustSelection(
+        tester,
+        await _selectWord(tester, 'Acme'),
+        TextSelection(
+          baseOffset: merchantStart + 4,
+          extentOffset: merchantStart - 1,
+        ),
+      );
+      await _markSelection(tester, RuleField.merchant);
+
+      final ignoredStart = message.body.indexOf(' abc');
+      await _adjustSelection(
+        tester,
+        await _selectWord(tester, 'abc'),
+        TextSelection(baseOffset: ignoredStart, extentOffset: ignoredStart + 4),
+      );
+      await _markSelection(tester, RuleField.ignore);
+      expect(find.byTooltip('Remove Ignore text label'), findsOneWidget);
       await tester.tap(find.text('Save rule'));
       await tester.pumpAndSettle();
       expect(saved, isNotNull);
-      expect(saved?.match(_secondMessage)?.amount, '120.00');
-      expect(saved?.match(_secondMessage)?.merchant, 'Cafe');
+      expect(
+        saved!.sample.marks.map((mark) => (mark.start, mark.end, mark.field)),
+        [
+          (
+            message.body.indexOf('50'),
+            message.body.indexOf('50') + 2,
+            RuleField.amount,
+          ),
+          (merchantStart, merchantStart + 4, RuleField.merchant),
+          (ignoredStart, ignoredStart + 4, RuleField.ignore),
+        ],
+      );
+      expect(saved?.match(secondMessage)?.amount, '120.00');
+      expect(saved?.match(secondMessage)?.merchant, 'Cafe');
 
       await tester.tap(find.text('Test rules'));
       await tester.pumpAndSettle();
