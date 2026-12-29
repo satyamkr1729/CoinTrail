@@ -6,6 +6,7 @@ import 'package:cointrail/transaction_category.dart';
 import 'package:cointrail/transaction_details_page.dart';
 import 'package:cointrail/transactions_view.dart';
 import 'package:cointrail/workspace.dart';
+import 'package:flutter/services.dart' show SystemChannels;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -101,6 +102,24 @@ Future<void> _enterDateRange(
 Future<void> _search(WidgetTester tester, String query) async {
   await tester.enterText(find.byType(TextField), query);
   await tester.pumpAndSettle();
+}
+
+Future<void> _goBack(WidgetTester tester) async {
+  await tester.binding.handlePopRoute();
+  await tester.pumpAndSettle();
+}
+
+List<String> _recordAppExits(WidgetTester tester) {
+  final exits = <String>[];
+  final messenger = tester.binding.defaultBinaryMessenger;
+  messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+    if (call.method == 'SystemNavigator.pop') exits.add(call.method);
+    return null;
+  });
+  addTearDown(
+    () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+  );
+  return exits;
 }
 
 Finder _summaryAmount(String label) => find
@@ -525,6 +544,61 @@ void main() {
       expect(find.byType(Checkbox), findsNothing);
       expect(find.text('Delete'), findsNothing);
     }
+  });
+
+  testWidgets('Clears the selection on Back before exiting the app', (
+    tester,
+  ) async {
+    final logs = <String>[];
+    final previousDebugPrint = debugPrint;
+    debugPrint = (message, {wrapWidth}) => logs.add(message ?? '');
+    addTearDown(() => debugPrint = previousDebugPrint);
+    final exits = _recordAppExits(tester);
+    await _pumpView(tester, [
+      _transaction('Bakery', _now, 4321),
+      _transaction('Grocer', _now, 200),
+    ]);
+    await tester.longPress(find.text('Bakery'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Grocer'));
+    await tester.pumpAndSettle();
+    expect(find.byType(Checkbox), findsNWidgets(2));
+    expect(_selectionPill, findsOneWidget);
+
+    await _goBack(tester);
+    expect(find.byType(Checkbox), findsNothing);
+    expect(find.text('Cancel'), findsNothing);
+    expect(find.text('Delete'), findsNothing);
+    expect(exits, isEmpty);
+    expect(
+      logs.single,
+      'Cointrail DEBUG transactions.selection_cleared_by_back {"selected":2}',
+    );
+
+    await _goBack(tester);
+    expect(exits, hasLength(1));
+    expect(logs, hasLength(1));
+  });
+
+  testWidgets('Ignores Back while a deletion is pending', (tester) async {
+    final exits = _recordAppExits(tester);
+    final deletion = Completer<bool>();
+    await _pumpView(tester, [
+      _transaction('Bakery', _now, 100),
+    ], onDelete: (_) => deletion.future);
+    await tester.longPress(find.text('Bakery'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Delete'));
+    await tester.pump();
+
+    await _goBack(tester);
+    expect(exits, isEmpty);
+    expect(tester.widget<Checkbox>(find.byType(Checkbox)).value, isTrue);
+    expect(_selectionPill, findsOneWidget);
+
+    deletion.complete(false);
+    await tester.pumpAndSettle();
+    expect(tester.widget<Checkbox>(find.byType(Checkbox)).value, isTrue);
   });
 
   testWidgets('Keeps the header and selection pill fixed while scrolling', (

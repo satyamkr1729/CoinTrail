@@ -165,6 +165,20 @@ class _TransactionsViewState extends State<TransactionsView> {
     }
   }
 
+  void _handleBack(bool didPop, Object? _) {
+    if (didPop) return;
+    final scaffold = Scaffold.maybeOf(context);
+    if (scaffold?.isDrawerOpen ?? false) {
+      scaffold!.closeDrawer();
+      return;
+    }
+    if (_busy) return;
+    AppLog.debug('transactions.selection_cleared_by_back', {
+      'selected': _selected.length,
+    });
+    setState(_selected.clear);
+  }
+
   void _changeFilter(TransactionFilter filter) {
     final now = _now;
     AppLog.debug('transactions.filter_changed', {
@@ -227,36 +241,40 @@ class _TransactionsViewState extends State<TransactionsView> {
         .where((transaction) => _selected.contains(transaction.hash))
         .toList();
 
-    return LayoutBuilder(
-      builder: (context, constraints) => Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          // Lets the header scroll when a keyboard leaves too little height.
-          ConstrainedBox(
-            constraints: BoxConstraints(maxHeight: constraints.maxHeight),
-            child: SingleChildScrollView(
-              primary: false,
-              padding: const EdgeInsets.fromLTRB(20, 10, 20, 12),
-              child: _header(),
+    return PopScope(
+      canPop: selection.isEmpty && !_deleting,
+      onPopInvokedWithResult: _handleBack,
+      child: LayoutBuilder(
+        builder: (context, constraints) => Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            // Lets the header scroll when a keyboard leaves too little height.
+            ConstrainedBox(
+              constraints: BoxConstraints(maxHeight: constraints.maxHeight),
+              child: SingleChildScrollView(
+                primary: false,
+                padding: const EdgeInsets.fromLTRB(20, 10, 20, 12),
+                child: _header(),
+              ),
             ),
-          ),
-          Expanded(
-            child: Stack(
-              children: [
-                _list(inPeriod, listed, selecting: selection.isNotEmpty),
-                if (selection.isNotEmpty)
-                  Align(
-                    alignment: Alignment.bottomCenter,
-                    child: SafeArea(
-                      top: false,
-                      minimum: const EdgeInsets.all(16),
-                      child: _selectionActions(selection),
+            Expanded(
+              child: Stack(
+                children: [
+                  _list(inPeriod, listed, selecting: selection.isNotEmpty),
+                  if (selection.isNotEmpty)
+                    Align(
+                      alignment: Alignment.bottomCenter,
+                      child: SafeArea(
+                        top: false,
+                        minimum: const EdgeInsets.all(16),
+                        child: _selectionActions(selection),
+                      ),
                     ),
-                  ),
-              ],
+                ],
+              ),
             ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }

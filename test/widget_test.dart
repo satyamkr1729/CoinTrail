@@ -7,7 +7,7 @@ import 'package:cointrail/main.dart';
 import 'package:cointrail/rules.dart';
 import 'package:cointrail/transaction_category.dart';
 import 'package:cointrail/workspace.dart';
-import 'package:flutter/services.dart' show PlatformException;
+import 'package:flutter/services.dart' show PlatformException, SystemChannels;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -469,6 +469,85 @@ void main() {
     await tester.pumpAndSettle();
     expect(bodyReads, 2);
     expect(find.text('Email body unavailable.'), findsOneWidget);
+  });
+
+  testWidgets('Closes the dialog and menu on Back before the selection', (
+    tester,
+  ) async {
+    final exits = <String>[];
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'SystemNavigator.pop') exits.add(call.method);
+      return null;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+    );
+    messenger.setMockMethodCallHandler(
+      CointrailStore.channel,
+      (call) async => switch (call.method) {
+        'listValues' => <String>[],
+        'listTransactions' => [
+          {
+            'hash': 'receipt',
+            'merchant': 'Bookshop',
+            'amountMinor': 8000,
+            'occurredAtUtcUs': DateTime.now().microsecondsSinceEpoch,
+            'direction': 'debit',
+            'category': 'others',
+            'description': '',
+            'captureMetadata': jsonEncode({
+              'subject': 'Receipt',
+              'sender': 'bank@example.test',
+              'ruleName': 'Card payment',
+            }),
+          },
+        ],
+        _ => throw StateError('Unexpected storage request: ${call.method}'),
+      },
+    );
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(CointrailStore.channel, null),
+    );
+    Future<void> goBack() async {
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+    }
+
+    void expectSelected() {
+      expect(tester.widget<Checkbox>(find.byType(Checkbox)).value, isTrue);
+      expect(find.text('Delete'), findsOneWidget);
+      expect(exits, isEmpty);
+    }
+
+    await tester.pumpWidget(const MyApp());
+    await tester.pumpAndSettle();
+    await tester.longPress(find.text('Bookshop'));
+    await tester.pumpAndSettle();
+    expectSelected();
+
+    await tester.tap(find.text('Delete'));
+    await tester.pumpAndSettle();
+    expect(find.byType(AlertDialog), findsOneWidget);
+    await goBack();
+    expect(find.byType(AlertDialog), findsNothing);
+    expectSelected();
+
+    await tester.tap(find.byTooltip('App menu'));
+    await tester.pumpAndSettle();
+    expect(find.byType(Drawer), findsOneWidget);
+    await goBack();
+    expect(find.byType(Drawer), findsNothing);
+    expectSelected();
+
+    await goBack();
+    expect(find.byType(Checkbox), findsNothing);
+    expect(find.text('Delete'), findsNothing);
+    expect(exits, isEmpty);
+
+    await goBack();
+    expect(exits, hasLength(1));
   });
 
   testWidgets('Connects Gmail and creates a rule from an inbox email', (
