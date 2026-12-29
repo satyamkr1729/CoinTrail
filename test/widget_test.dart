@@ -190,9 +190,16 @@ void main() {
     expect(body, findsOneWidget);
     await tester.drag(find.byType(ListView), const Offset(0, 550));
     await tester.pumpAndSettle();
-    await tester.enterText(find.byType(TextFormField).first, 'Books for class');
+    final description = find.widgetWithText(
+      TextFormField,
+      'Description (optional)',
+    );
+    await tester.ensureVisible(description);
+    await tester.pumpAndSettle();
+    await tester.enterText(description, 'Books for class');
     final category = find.byType(DropdownButtonFormField<TransactionCategory>);
     await tester.ensureVisible(category);
+    await tester.pumpAndSettle();
     await tester.tap(category);
     await tester.pumpAndSettle();
     final dailyConsumables = find.text('Daily Consumables').hitTestable();

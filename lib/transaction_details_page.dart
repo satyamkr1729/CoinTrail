@@ -1,5 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
+import 'app_log.dart';
+import 'category_icon.dart';
 import 'rules.dart';
 import 'transaction_category.dart';
 import 'workspace.dart';
@@ -94,6 +96,7 @@ class _TransactionDetailsPageState extends State<TransactionDetailsPage> {
       );
       _confirmingDiscard = false;
       if (discard != true || !mounted) return;
+      AppLog.info('transaction.edit_discarded');
     }
     Navigator.pop(context);
   }
@@ -143,12 +146,18 @@ class _TransactionDetailsPageState extends State<TransactionDetailsPage> {
   }
 
   Future<void> _save() async {
-    if (_working || !_form.currentState!.validate()) return;
+    if (_working) return;
+    final formValid = _form.currentState!.validate();
     final category = _category;
-    if (category == null) {
+    if (!formValid || category == null) {
+      AppLog.debug('transaction.edit_validation_failed', {
+        'categoryMissing': category == null,
+      });
       // The category field can be outside the list's viewport during a save.
-      ScaffoldMessenger.of(context)
-          .showSnackBar(const SnackBar(content: Text(_categoryRequired)));
+      if (formValid) {
+        ScaffoldMessenger.of(context)
+            .showSnackBar(const SnackBar(content: Text(_categoryRequired)));
+      }
       return;
     }
     FocusScope.of(context).unfocus();
@@ -204,9 +213,7 @@ class _TransactionDetailsPageState extends State<TransactionDetailsPage> {
       borderRadius: BorderRadius.all(Radius.circular(14)),
     );
     final emailSurface = theme.colorScheme.surfaceContainer;
-    final dropdownSurface = theme.brightness == Brightness.dark
-        ? theme.colorScheme.surfaceContainerHighest
-        : null;
+    final categories = TransactionCategory.forDirection(_direction);
     final localizations = MaterialLocalizations.of(context);
     final date = _date.toLocal();
     final time = localizations.formatTimeOfDay(
@@ -234,18 +241,12 @@ class _TransactionDetailsPageState extends State<TransactionDetailsPage> {
                 padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
                 children: [
                   TextFormField(
-                    controller: _description,
-                    enabled: !_working,
-                    textCapitalization: TextCapitalization.sentences,
-                    decoration: const InputDecoration(
-                      labelText: 'Description (optional)',
-                    ),
-                  ),
-                  const SizedBox(height: 16),
-                  TextFormField(
                     controller: _merchant,
                     enabled: !_working,
-                    decoration: const InputDecoration(labelText: 'Merchant'),
+                    decoration: const InputDecoration(
+                      labelText: 'Merchant',
+                      prefixIcon: Icon(Icons.storefront_outlined),
+                    ),
                     validator: (value) => (value ?? '').trim().isEmpty
                         ? 'Enter a merchant.'
                         : null,
@@ -257,7 +258,10 @@ class _TransactionDetailsPageState extends State<TransactionDetailsPage> {
                     keyboardType: const TextInputType.numberWithOptions(
                       decimal: true,
                     ),
-                    decoration: const InputDecoration(labelText: 'Amount'),
+                    decoration: const InputDecoration(
+                      labelText: 'Amount',
+                      prefixIcon: Icon(Icons.payments_outlined),
+                    ),
                     validator: (value) => parseAmountMinor(value ?? '') == null
                         ? 'Enter an amount such as 1,250.50.'
                         : null,
@@ -268,16 +272,15 @@ class _TransactionDetailsPageState extends State<TransactionDetailsPage> {
                     enabled: !_working,
                     decoration: const InputDecoration(
                       labelText: 'Payment instrument (optional)',
+                      prefixIcon: Icon(Icons.credit_card_outlined),
                     ),
                   ),
                   const SizedBox(height: 16),
                   DropdownButtonFormField<TransactionDirection>(
                     initialValue: _direction,
-                    dropdownColor: dropdownSurface,
-                    decoration: InputDecoration(
+                    decoration: const InputDecoration(
                       labelText: 'Direction',
-                      filled: dropdownSurface != null,
-                      fillColor: dropdownSurface,
+                      prefixIcon: Icon(Icons.swap_vert_rounded),
                     ),
                     items: [
                       for (final direction in TransactionDirection.values)
@@ -302,24 +305,24 @@ class _TransactionDetailsPageState extends State<TransactionDetailsPage> {
                   DropdownButtonFormField<TransactionCategory>(
                     key: ValueKey(_direction),
                     initialValue: _category,
-                    dropdownColor: dropdownSurface,
                     isExpanded: true,
                     decoration: InputDecoration(
                       labelText: 'Category',
-                      filled: dropdownSurface != null,
-                      fillColor: dropdownSurface,
+                      prefixIcon: switch (_category) {
+                        final category? => CategoryIcon(category, size: 24),
+                        null => const Icon(Icons.category_outlined),
+                      },
                     ),
                     items: [
-                      for (final category in TransactionCategory.forDirection(
-                        _direction,
-                      ))
+                      for (final category in categories)
                         DropdownMenuItem(
                           value: category,
-                          child: Text(
-                            category.label,
-                            overflow: TextOverflow.ellipsis,
-                          ),
+                          child: CategoryLabel(category),
                         ),
+                    ],
+                    selectedItemBuilder: (_) => [
+                      for (final category in categories)
+                        Text(category.label, overflow: TextOverflow.ellipsis),
                     ],
                     autovalidateMode: AutovalidateMode.onUserInteraction,
                     validator: (category) =>
@@ -331,15 +334,25 @@ class _TransactionDetailsPageState extends State<TransactionDetailsPage> {
                           },
                   ),
                   const SizedBox(height: 16),
+                  TextFormField(
+                    controller: _description,
+                    enabled: !_working,
+                    textCapitalization: TextCapitalization.sentences,
+                    decoration: const InputDecoration(
+                      labelText: 'Description (optional)',
+                      prefixIcon: Icon(Icons.notes_rounded),
+                    ),
+                  ),
+                  const SizedBox(height: 16),
                   ListTile(
-                    contentPadding: EdgeInsets.zero,
+                    contentPadding: const EdgeInsets.symmetric(horizontal: 12),
                     leading: const Icon(Icons.calendar_today_outlined),
                     title: const Text('Transaction date'),
                     subtitle: Text(localizations.formatFullDate(date)),
                     onTap: _working ? null : _pickDate,
                   ),
                   ListTile(
-                    contentPadding: EdgeInsets.zero,
+                    contentPadding: const EdgeInsets.symmetric(horizontal: 12),
                     leading: const Icon(Icons.schedule_outlined),
                     title: const Text('Transaction time'),
                     subtitle: Text(time),

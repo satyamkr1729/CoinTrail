@@ -971,7 +971,18 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     required VoidCallback apply,
     String? errorMessage,
   }) async {
-    if (_writingTransactions || _captureProgress != null) return false;
+    if (_writingTransactions || _captureProgress != null) {
+      AppLog.error(
+        'transaction.${operation}_rejected',
+        StateError('Another write is running.'),
+        StackTrace.current,
+        {
+          'writing': _writingTransactions,
+          'capturing': _captureProgress != null,
+        },
+      );
+      return false;
+    }
     setState(() => _writingTransactions = true);
     try {
       await _sync;

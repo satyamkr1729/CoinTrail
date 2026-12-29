@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import 'app_log.dart';
+import 'category_icon.dart';
 import 'inbox_search.dart';
 import 'rules.dart';
 import 'workspace.dart';
@@ -684,8 +685,11 @@ class _TransactionCard extends StatelessWidget {
         onTap: onTap,
         onLongPress: onLongPress,
         selected: selected ?? false,
+        contentPadding: const EdgeInsets.symmetric(horizontal: 14),
+        horizontalTitleGap: 10,
+        minLeadingWidth: 22,
         leading: selected == null
-            ? null
+            ? CategoryIcon(transaction.category, size: 22)
             : Checkbox(
                 value: selected!,
                 onChanged: onTap == null ? null : (_) => onTap!(),
@@ -694,26 +698,30 @@ class _TransactionCard extends StatelessWidget {
           description.isEmpty ? merchant : description,
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
+          style: const TextStyle(fontSize: 15),
         ),
-        subtitle: Wrap(
-          children: [
-            if (description.isNotEmpty) ...[
+        subtitle: DefaultTextStyle.merge(
+          style: const TextStyle(fontSize: 13),
+          child: Wrap(
+            children: [
+              if (description.isNotEmpty) ...[
+                Text(
+                  merchant.characters.length > 10
+                      ? '${merchant.characters.take(10).string.trimRight()}…'
+                      : merchant,
+                  semanticsLabel: merchant,
+                ),
+                const Text(' · '),
+              ],
               Text(
-                merchant.characters.length > 10
-                    ? '${merchant.characters.take(10).string.trimRight()}…'
-                    : merchant,
-                semanticsLabel: merchant,
+                transaction.category.label,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
               ),
               const Text(' · '),
+              Text(time),
             ],
-            Text(
-              transaction.category.label,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-            ),
-            const Text(' · '),
-            Text(time),
-          ],
+          ),
         ),
         trailing: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: 140),
@@ -723,7 +731,7 @@ class _TransactionCard extends StatelessWidget {
               transaction.values.amount,
               style: theme.textTheme.titleMedium?.copyWith(
                 color: _directionColor(context, transaction.direction),
-                fontSize: 18,
+                fontSize: 16,
                 fontWeight: FontWeight.w700,
               ),
             ),

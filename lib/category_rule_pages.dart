@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:uuid/uuid.dart';
 
 import 'app_log.dart';
+import 'category_icon.dart';
 import 'rules.dart';
 import 'transaction_category.dart';
 
@@ -149,7 +150,7 @@ class _CategoryRulesPageState extends State<CategoryRulesPage> {
         isDense: true,
         items: [
           for (final category in TransactionCategory.forDirection(direction))
-            DropdownMenuItem(value: category, child: Text(category.label)),
+            DropdownMenuItem(value: category, child: CategoryLabel(category)),
         ],
         onChanged: _saving
             ? null
@@ -265,7 +266,7 @@ class _CategoryRulesPageState extends State<CategoryRulesPage> {
                           margin: EdgeInsets.zero,
                           child: ListTile(
                             title: Text(rule.name),
-                            subtitle: Text(rule.category.label),
+                            subtitle: CategoryLabel(rule.category),
                             onTap: _saving ? null : () => _edit(rule),
                             onLongPress: onLongPress,
                             trailing: query.isNotEmpty
@@ -498,6 +499,7 @@ class _CategoryRuleEditorPageState extends State<_CategoryRuleEditorPage> {
     required List<T> options,
     required String Function(T) optionLabel,
     required ValueChanged<T?> onChanged,
+    Widget Function(T)? optionBuilder,
   }) => DropdownButtonFormField<T>(
     initialValue: value,
     isExpanded: true,
@@ -509,7 +511,9 @@ class _CategoryRuleEditorPageState extends State<_CategoryRuleEditorPage> {
       for (final option in options)
         DropdownMenuItem<T>(
           value: option,
-          child: Text(optionLabel(option), overflow: TextOverflow.ellipsis),
+          child:
+              optionBuilder?.call(option) ??
+              Text(optionLabel(option), overflow: TextOverflow.ellipsis),
         ),
     ],
     onChanged: _saving || options.isEmpty ? null : onChanged,
@@ -552,6 +556,7 @@ class _CategoryRuleEditorPageState extends State<_CategoryRuleEditorPage> {
                     value: _category,
                     options: TransactionCategory.values,
                     optionLabel: (category) => category.label,
+                    optionBuilder: CategoryLabel.new,
                     onChanged: (value) => _update(() => _category = value),
                   ),
                   if (_category != null) ...[

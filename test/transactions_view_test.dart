@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:cointrail/category_icon.dart';
 import 'package:cointrail/rules.dart';
 import 'package:cointrail/transaction_category.dart';
 import 'package:cointrail/transaction_details_page.dart';
@@ -384,9 +385,9 @@ void main() {
       TextStyle style(Finder finder) => tester.widget<Text>(finder).style!;
 
       expect(style(_amount('Books', '0.10')).color, debit);
-      expect(style(_amount('Books', '0.10')).fontSize, 18);
+      expect(style(_amount('Books', '0.10')).fontSize, 16);
       expect(style(_amount('Salary', '1.00')).color, credit);
-      expect(style(_amount('Salary', '1.00')).fontSize, 18);
+      expect(style(_amount('Salary', '1.00')).fontSize, 16);
       expect(style(_summaryAmount('Money in')).color, credit);
       expect(style(_summaryAmount('Total Spends')).color, debit);
 
@@ -434,6 +435,10 @@ void main() {
         .toList();
     void expectNoSelection() {
       expect(find.byType(Checkbox), findsNothing);
+      expect(
+        find.byType(CategoryIcon),
+        findsNWidgets(find.byType(ListTile).evaluate().length),
+      );
       expect(find.text('Delete'), findsNothing);
       expect(find.text('Cancel'), findsNothing);
     }
@@ -446,6 +451,7 @@ void main() {
     await tester.longPress(find.text('Bakery'));
     await tester.pumpAndSettle();
     expect(checked(), unorderedEquals([true, false]));
+    expect(find.byType(CategoryIcon), findsNothing);
     expect(find.text('Delete'), findsOneWidget);
     expect(find.textContaining('selected'), findsNothing);
     await tester.tap(find.text('Bakery'));
@@ -584,6 +590,11 @@ void main() {
         ),
         onConnectMailbox: () {},
       );
+      tester.view.physicalSize = size;
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      tester.view.physicalSize = const Size(800, 600);
+      await tester.pumpAndSettle();
       await tester.longPress(find.byType(ListTile));
       await tester.pumpAndSettle();
 
@@ -666,14 +677,14 @@ void main() {
     );
     await tester.tap(find.text('Open details'));
     await tester.pumpAndSettle();
-    final fields = find.byType(TextFormField);
-    await tester.enterText(fields.at(2), 'invalid');
+    final amount = find.widgetWithText(TextFormField, 'Amount');
+    await tester.enterText(amount, 'invalid');
     await tester.tap(find.text('Save'));
     await tester.pumpAndSettle();
     expect(saved, isEmpty);
     expect(find.text('Enter an amount such as 1,250.50.'), findsOneWidget);
 
-    await tester.enterText(fields.at(2), '4.25');
+    await tester.enterText(amount, '4.25');
     await tester.tap(find.text('Save'));
     await tester.pumpAndSettle();
     expect(saved.single.values.amountMinor, 425);
@@ -759,7 +770,16 @@ void main() {
       await tester.pumpAndSettle();
     }
 
+    Finder prefixIcon() => find.descendant(
+      of: find.byType(DropdownButtonFormField<TransactionCategory>),
+      matching: find.byType(CategoryIcon),
+    );
+
     expect(categoryButton().value, TransactionCategory.groceries);
+    expect(
+      tester.widget<CategoryIcon>(prefixIcon()).category,
+      TransactionCategory.groceries,
+    );
     expect(
       categoryButton().items!.map((item) => item.value),
       isNot(contains(TransactionCategory.refunds)),
@@ -774,6 +794,7 @@ void main() {
 
     await choose(direction, 'Credit');
     expect(categoryButton().value, isNull);
+    expect(prefixIcon(), findsNothing);
     expect(categoryButton().items!.map((item) => item.value), [
       TransactionCategory.salary,
       TransactionCategory.refunds,
@@ -805,7 +826,99 @@ void main() {
     expect(find.text('Open details'), findsOneWidget);
   });
 
+  testWidgets('Orders the detail inputs and gives each an icon', (
+    tester,
+  ) async {
+    tester.view
+      ..devicePixelRatio = 1
+      ..physicalSize = const Size(400, 1200);
+    addTearDown(tester.view.reset);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: TransactionDetailsPage(
+          transaction: _transaction('Bakery', DateTime(2026), 100),
+          readEmailBody: () async => null,
+          onSave: (_) async => true,
+          onDelete: () async => true,
+        ),
+      ),
+    );
+    final decorations = tester
+        .widgetList<InputDecorator>(find.byType(InputDecorator))
+        .map((input) => input.decoration);
+    expect(decorations.map((decoration) => decoration.labelText), [
+      'Merchant',
+      'Amount',
+      'Payment instrument (optional)',
+      'Direction',
+      'Category',
+      'Description (optional)',
+    ]);
+    expect(
+      decorations.map((decoration) => decoration.prefixIcon),
+      everyElement(isNotNull),
+    );
+  });
+
+  testWidgets('Logs rejected and discarded edits without private values', (
+    tester,
+  ) async {
+    final logs = <String>[];
+    final previousDebugPrint = debugPrint;
+    debugPrint = (message, {wrapWidth}) => logs.add(message ?? '');
+    addTearDown(() => debugPrint = previousDebugPrint);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: TransactionDetailsPage(
+          transaction: _transaction('Bakery', DateTime(2026), 100),
+          readEmailBody: () async => null,
+          onSave: (_) async => true,
+          onDelete: () async => true,
+        ),
+      ),
+    );
+    await tester.enterText(
+      find.widgetWithText(TextFormField, 'Amount'),
+      'invalid',
+    );
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+    expect(
+      logs.single,
+      allOf(
+        contains('DEBUG transaction.edit_validation_failed'),
+        contains('"categoryMissing":false'),
+      ),
+    );
+    await tester.tap(find.byType(BackButton));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Discard'));
+    await tester.pumpAndSettle();
+    expect(logs.last, contains('INFO transaction.edit_discarded'));
+    expect(logs, hasLength(2));
+    expect(logs.join(), isNot(contains('Bakery')));
+  });
+
   for (final brightness in Brightness.values) {
+    testWidgets('Shows a distinct category icon in ${brightness.name} mode', (
+      tester,
+    ) async {
+      await tester.pumpWidget(
+        MaterialApp(
+          theme: ThemeData(brightness: brightness),
+          home: Column(
+            children: [
+              for (final category in TransactionCategory.values)
+                CategoryIcon(category),
+            ],
+          ),
+        ),
+      );
+      final icons = tester.widgetList<Icon>(find.byType(Icon));
+      expect(icons.map((icon) => icon.icon).toSet(), hasLength(17));
+      expect(icons.map((icon) => icon.color), everyElement(isNotNull));
+    });
+
     testWidgets('Styles the details menus in ${brightness.name} mode', (
       tester,
     ) async {
@@ -862,18 +975,8 @@ void main() {
             .dropdownColor,
         popupColor,
       );
-      if (brightness == Brightness.dark) {
-        expect(decoration.filled, isTrue);
-        expect(decoration.fillColor, colors.surfaceContainerHighest);
-        expect(
-          decoration.fillColor!.computeLuminance(),
-          greaterThan(colors.surface.computeLuminance()),
-        );
-        expect(popupColor, colors.surfaceContainerHighest);
-      } else {
-        expect(decoration.filled, isNot(isTrue));
-        expect(popupColor, isNull);
-      }
+      expect(decoration.filled, isNot(isTrue));
+      expect(popupColor, isNull);
       await tester.ensureVisible(dropdown);
       await tester.tap(dropdown);
       await tester.pumpAndSettle();

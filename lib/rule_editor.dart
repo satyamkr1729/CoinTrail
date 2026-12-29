@@ -1,6 +1,7 @@
 import 'package:material_ui/material_ui.dart';
 
 import 'app_log.dart';
+import 'category_icon.dart';
 import 'mail_content.dart';
 import 'rules.dart';
 import 'transaction_timestamp.dart';
@@ -740,6 +741,7 @@ class _RulePreviewPageState extends State<_RulePreviewPage> {
                         _ExtractedValue(
                           label: 'Category',
                           value: category.category.label,
+                          icon: CategoryIcon(category.category),
                         ),
                         const SizedBox(height: 12),
                         FilledButton.tonal(
@@ -768,10 +770,11 @@ class _RulePreviewPageState extends State<_RulePreviewPage> {
 }
 
 class _ExtractedValue extends StatelessWidget {
-  const _ExtractedValue({required this.label, required this.value});
+  const _ExtractedValue({required this.label, required this.value, this.icon});
 
   final String label;
   final String value;
+  final Widget? icon;
 
   @override
   Widget build(BuildContext context) {
@@ -781,7 +784,16 @@ class _ExtractedValue extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(label, style: Theme.of(context).textTheme.labelMedium),
-          SelectableText(value),
+          if (icon case final icon?)
+            Row(
+              children: [
+                icon,
+                const SizedBox(width: 12),
+                Expanded(child: SelectableText(value)),
+              ],
+            )
+          else
+            SelectableText(value),
         ],
       ),
     );
