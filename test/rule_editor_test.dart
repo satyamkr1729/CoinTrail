@@ -102,7 +102,194 @@ Future<void> _markSelection(WidgetTester tester, RuleField field) async {
   await tester.pumpAndSettle();
 }
 
+Future<void> _openRuleEditor(
+  WidgetTester tester, {
+  required MailMessage message,
+  required Future<void> Function(MailRule) onSave,
+  MailRule? previous,
+}) async {
+  await tester.pumpWidget(
+    MaterialApp(
+      home: Builder(
+        builder: (context) => Scaffold(
+          body: TextButton(
+            onPressed: () => Navigator.of(context).push<MailRule>(
+              MaterialPageRoute(
+                builder: (_) => RuleEditorPage(
+                  message: message,
+                  initialMarks: previous?.sample.marks ?? _categoryRuleMarks,
+                  previous: previous,
+                  onSave: onSave,
+                ),
+              ),
+            ),
+            child: const Text('Open rule editor'),
+          ),
+        ),
+      ),
+    ),
+  );
+  await tester.tap(find.text('Open rule editor'));
+  await tester.pumpAndSettle();
+}
+
+Future<void> _openConfiguredValueDrawer(WidgetTester tester) async {
+  final add = find.text('Optional Label value');
+  await _revealRuleEditorItem(tester, add);
+  await tester.tap(add);
+  await tester.pumpAndSettle();
+}
+
+Future<void> _revealRuleEditorItem(
+  WidgetTester tester,
+  Finder item, {
+  double scrollDelta = 100,
+}) async {
+  if (item.evaluate().isEmpty) {
+    await tester.scrollUntilVisible(
+      item,
+      scrollDelta,
+      scrollable: find.byType(Scrollable).first,
+    );
+  } else {
+    await tester.ensureVisible(item);
+  }
+  await tester.pumpAndSettle();
+}
+
+Finder _configuredValueOption(RuleField field) => find.descendant(
+  of: find.byType(BottomSheet),
+  matching: find.widgetWithText(ListTile, field.label),
+);
+
 void main() {
+  testWidgets('configures an eligible label and edits its saved value', (
+    tester,
+  ) async {
+    MailRule? saved;
+    Future<void> save(MailRule rule) async => saved = rule;
+    final field = find.byKey(const ValueKey('configured-value-instrument'));
+
+    await _openRuleEditor(tester, message: _sample, onSave: save);
+    await _openConfiguredValueDrawer(tester);
+    for (final label in RuleField.values.where(
+      (label) => label != RuleField.ignore,
+    )) {
+      final tile = tester.widget<ListTile>(_configuredValueOption(label));
+      expect(tile.enabled, label == RuleField.instrument, reason: label.label);
+    }
+    await tester.tap(_configuredValueOption(RuleField.transactionDate));
+    await tester.pumpAndSettle();
+    expect(find.byType(BottomSheet), findsOneWidget);
+    expect(field, findsNothing);
+
+    final instrument = _configuredValueOption(RuleField.instrument);
+    await tester.tap(instrument);
+    await tester.pumpAndSettle();
+    await _revealRuleEditorItem(tester, field);
+    await tester.enterText(field, '  Personal Visa  ');
+    await _openConfiguredValueDrawer(tester);
+    expect(tester.widget<ListTile>(instrument).enabled, isFalse);
+    await tester.tapAt(const Offset(20, 50));
+    await tester.pumpAndSettle();
+    expect(find.byType(BottomSheet), findsNothing);
+
+    await tester.tap(find.text('Save rule'));
+    await tester.pumpAndSettle();
+    final created = saved!;
+    expect(created.configuredValues, {RuleField.instrument: 'Personal Visa'});
+
+    final restored = MailRule.fromJson(created.toJson());
+    await _openRuleEditor(
+      tester,
+      message: _sample,
+      previous: restored,
+      onSave: save,
+    );
+    await _revealRuleEditorItem(tester, field);
+    expect(
+      find.descendant(of: field, matching: find.text('Personal Visa')),
+      findsOneWidget,
+    );
+    await tester.enterText(field, 'Travel card');
+    await tester.tap(find.text('Save changes'));
+    await tester.pumpAndSettle();
+    expect(saved!.id, created.id);
+    expect(saved!.configuredValues, {RuleField.instrument: 'Travel card'});
+  });
+
+  testWidgets('removes configured values and switches to an email label', (
+    tester,
+  ) async {
+    final message = MailMessage(
+      header: _sample.header,
+      body: '${_sample.body}\nCard: Visa',
+      hash: 'email-card',
+    );
+    final previous = MailRule.fromSample(
+      name: 'Card alert',
+      sample: message,
+      marks: _categoryRuleMarks,
+      configuredValues: const {RuleField.instrument: 'Default card'},
+    );
+    MailRule? saved;
+    await _openRuleEditor(
+      tester,
+      message: message,
+      previous: previous,
+      onSave: (rule) async => saved = rule,
+    );
+    final row = find.byKey(const ValueKey('configured-value-row-instrument'));
+    final field = find.byKey(const ValueKey('configured-value-instrument'));
+    final instrument = _configuredValueOption(RuleField.instrument);
+
+    Future<void> addInstrument() async {
+      await _openConfiguredValueDrawer(tester);
+      expect(tester.widget<ListTile>(instrument).enabled, isTrue);
+      await tester.tap(instrument);
+      await tester.pumpAndSettle();
+      expect(row, findsOneWidget);
+    }
+
+    final removeValue = find.byTooltip('Remove Payment instrument value');
+    await _revealRuleEditorItem(tester, removeValue);
+    await tester.tap(removeValue);
+    await tester.pumpAndSettle();
+    expect(row, findsNothing);
+
+    await addInstrument();
+    await _revealRuleEditorItem(tester, row);
+    await tester.dragFrom(tester.getCenter(removeValue), const Offset(-440, 0));
+    await tester.pumpAndSettle();
+    expect(row, findsNothing);
+
+    await addInstrument();
+    await _revealRuleEditorItem(tester, field);
+    await tester.enterText(field, 'Replacement card');
+    await _labelWord(tester, 'Visa', RuleField.instrument);
+    expect(row, findsNothing);
+    final removeLabel = find.byTooltip('Remove Payment instrument label');
+    expect(removeLabel, findsOneWidget);
+    await _openConfiguredValueDrawer(tester);
+    expect(tester.widget<ListTile>(instrument).enabled, isFalse);
+    await tester.tapAt(const Offset(20, 50));
+    await tester.pumpAndSettle();
+
+    await _revealRuleEditorItem(tester, removeLabel, scrollDelta: -100);
+    await tester.tap(removeLabel);
+    await tester.pumpAndSettle();
+    await _openConfiguredValueDrawer(tester);
+    expect(tester.widget<ListTile>(instrument).enabled, isTrue);
+    await tester.tapAt(const Offset(20, 50));
+    await tester.pumpAndSettle();
+
+    await _labelWord(tester, 'Visa', RuleField.instrument);
+    await tester.tap(find.text('Save changes'));
+    await tester.pumpAndSettle();
+    expect(saved!.configuredValues, isEmpty);
+    expect(saved!.match(message)?.instrument, 'Visa');
+  });
+
   testWidgets('Identifies rules in traces without logging captured values', (
     tester,
   ) async {

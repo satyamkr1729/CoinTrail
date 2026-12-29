@@ -14,13 +14,14 @@ typedef RuleMatchTrace = void Function(
 enum RuleField {
   amount('Amount'),
   merchant('Merchant / counterparty'),
-  instrument('Payment instrument'),
+  instrument('Payment instrument', allowsConfiguredValue: true),
   transactionDate('Transaction date'),
   transactionTime('Transaction time'),
   ignore('Ignore text');
 
-  const RuleField(this.label);
+  const RuleField(this.label, {this.allowsConfiguredValue = false});
   final String label;
+  final bool allowsConfiguredValue;
 
   bool get _isTimestamp => this == transactionDate || this == transactionTime;
 }
@@ -633,17 +634,28 @@ class MailRule {
     required this.direction,
     required this.sample,
     required List<List<_RulePart>> parts,
-  }) : _blocks = parts.map(_RuleBlock.new).toList();
+    required Map<RuleField, String> configuredValues,
+  }) : configuredValues = _normalizeConfiguredValues(
+         configuredValues,
+         sample.marks,
+       ),
+       _blocks = parts.map(_RuleBlock.new).toList();
 
   factory MailRule.fromJson(Map<String, dynamic> json) {
     final sender = json['sender'] as String;
     final sample = json['sample'] as Map<String, dynamic>;
+    final configuredValues =
+        json['configuredValues'] as Map<String, dynamic>? ?? const {};
     return MailRule._(
       id: json['id'] as String,
       name: json['name'] as String,
       sender: sender,
       direction: TransactionDirection.fromJson(json['direction'] as String?),
       sample: RuleSample.fromJson(sample, sender),
+      configuredValues: {
+        for (final entry in configuredValues.entries)
+          RuleField.values.byName(entry.key): entry.value as String,
+      },
       parts: (json['blocks'] as List).map((block) {
         return (block as List).map((part) {
           return _RulePart.fromJson(Map<String, dynamic>.from(part as Map));
@@ -656,6 +668,7 @@ class MailRule {
     required String name,
     required MailMessage sample,
     required List<TextMark> marks,
+    Map<RuleField, String> configuredValues = const {},
     TransactionDirection? direction,
     MailRule? previous,
   }) {
@@ -748,6 +761,7 @@ class MailRule {
       direction: direction ?? previous?.direction ?? TransactionDirection.debit,
       sample: RuleSample(sample, ordered),
       parts: blocks,
+      configuredValues: configuredValues,
     );
     final example = rule._captureValues(sample, rule._blocks);
     if (example == null ||
@@ -764,8 +778,28 @@ class MailRule {
   final String sender;
   final TransactionDirection direction;
   final RuleSample sample;
+  final Map<RuleField, String> configuredValues;
   final List<_RuleBlock> _blocks;
   late final _timestampFallbacks = _buildTimestampFallbacks();
+
+  static Map<RuleField, String> _normalizeConfiguredValues(
+    Map<RuleField, String> values,
+    List<TextMark> marks,
+  ) {
+    final normalized = <RuleField, String>{};
+    for (final MapEntry(key: field, value: rawValue) in values.entries) {
+      final value = rawValue.trim();
+      if (value.isEmpty) continue;
+      if (!field.allowsConfiguredValue) {
+        throw FormatException('You can’t enter a value for ${field.label}.');
+      }
+      if (marks.any((mark) => mark.field == field)) {
+        throw FormatException('Choose one source for ${field.label}.');
+      }
+      normalized[field] = value;
+    }
+    return Map.unmodifiable(normalized);
+  }
 
   List<({List<_RuleBlock> blocks, Set<RuleField> omitted})>
   _buildTimestampFallbacks() {
@@ -809,6 +843,11 @@ class MailRule {
     'sender': sender,
     'direction': direction.name,
     'sample': sample.toJson(),
+    if (configuredValues.isNotEmpty)
+      'configuredValues': {
+        for (final entry in configuredValues.entries)
+          entry.key.name: entry.value,
+      },
     'blocks': [
       for (final block in _blocks)
         [for (final part in block.parts) part.toJson()],
@@ -860,6 +899,9 @@ class MailRule {
         'reason': 'invalid_amount',
       });
       return null;
+    }
+    for (final entry in configuredValues.entries) {
+      values.putIfAbsent(entry.key, () => entry.value);
     }
     return RuleValues(
       amountMinor: amountMinor,

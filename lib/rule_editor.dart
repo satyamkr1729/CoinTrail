@@ -164,6 +164,9 @@ class RuleEditorPage extends StatefulWidget {
 
 class _RuleEditorPageState extends State<RuleEditorPage> {
   late final _marks = [...widget.initialMarks];
+  late final _configuredValues = <RuleField, String>{
+    ...?widget.previous?.configuredValues,
+  };
   late var _direction =
       widget.previous?.direction ?? TransactionDirection.debit;
   late final _sentAt = widget.message.header.date ?? DateTime.now();
@@ -237,30 +240,73 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
   Future<void> _labelSelection() async {
     final selection = _takeSelection();
     if (selection == null) return;
-    final details = {
+    final field = await _openLabelDrawer({
       'selectionLength': selection.end - selection.start,
-      'labels': _marks.length,
-    };
-    AppLog.debug('rule.label_selection_opened', details);
-    final RuleField? field;
-    try {
-      field = await showModalBottomSheet<RuleField>(
-        context: context,
-        isScrollControlled: true,
-        showDragHandle: true,
-        useSafeArea: true,
-        builder: _labelDrawer,
-      );
-    } catch (error, stack) {
-      AppLog.error('rule.label_selection_failed', error, stack, details);
-      if (mounted) setState(() => _error = 'Couldn’t open labels. Try again.');
-      return;
-    }
+    });
     if (!mounted || field == null || _saving) return;
     _applyMark(selection, field);
   }
 
-  static Widget _labelDrawer(BuildContext context) => SafeArea(
+  Future<void> _addConfiguredValue() async {
+    FocusScope.of(context).unfocus();
+    final field = await _openLabelDrawer(
+      {'mode': 'configured_value'},
+      disabledReasons: {
+        for (final field in RuleField.values)
+          field: ?_configuredValueUnavailable(field),
+      },
+    );
+    if (!mounted || field == null || _saving) return;
+
+    setState(() {
+      _configuredValues[field] = '';
+      _error = null;
+    });
+    AppLog.info('rule.configured_value_added', {'field': field.name});
+  }
+
+  String? _configuredValueUnavailable(RuleField field) {
+    if (_marks.any((mark) => mark.field == field)) {
+      return 'Labeled in the email';
+    }
+    if (_configuredValues.containsKey(field)) return 'Value already added';
+    if (!field.allowsConfiguredValue) return 'Value entry unavailable';
+    return null;
+  }
+
+  List<String> get _configuredFieldNames => [
+    for (final field in _configuredValues.keys) field.name,
+  ];
+
+  Future<RuleField?> _openLabelDrawer(
+    Map<String, Object> metadata, {
+    Map<RuleField, String> disabledReasons = const {},
+  }) async {
+    final details = {
+      ...metadata,
+      'labels': _marks.length,
+      'configuredFields': _configuredFieldNames,
+    };
+    AppLog.debug('rule.label_selection_opened', details);
+    try {
+      return await showModalBottomSheet<RuleField>(
+        context: context,
+        isScrollControlled: true,
+        showDragHandle: true,
+        useSafeArea: true,
+        builder: (context) => _labelDrawer(context, disabledReasons),
+      );
+    } catch (error, stack) {
+      AppLog.error('rule.label_selection_failed', error, stack, details);
+      if (mounted) setState(() => _error = 'Couldn’t open labels. Try again.');
+      return null;
+    }
+  }
+
+  static Widget _labelDrawer(
+    BuildContext context,
+    Map<RuleField, String> disabledReasons,
+  ) => SafeArea(
     top: false,
     child: SingleChildScrollView(
       padding: const EdgeInsets.only(bottom: 12),
@@ -269,25 +315,36 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
         children: [
           for (final field in RuleField.values)
             if (field != RuleField.ignore)
-              ListTile(
-                leading: Icon(_fieldIcon(field)),
-                title: Text(field.label),
-                subtitle: switch (field) {
-                  RuleField.merchant => const Text(
-                    'Who sent or received the payment',
-                  ),
-                  RuleField.instrument ||
-                  RuleField.transactionDate ||
-                  RuleField.transactionTime => const Text('Optional'),
-                  RuleField.amount => const Text('Select only the number'),
-                  RuleField.ignore => null,
-                },
-                onTap: () => Navigator.of(context).pop(field),
-              ),
+              _labelTile(context, field, disabledReasons[field]),
         ],
       ),
     ),
   );
+
+  static Widget _labelTile(
+    BuildContext context,
+    RuleField field,
+    String? disabledReason,
+  ) {
+    final subtitle =
+        disabledReason ??
+        switch (field) {
+          RuleField.merchant => 'Who sent or received the payment',
+          RuleField.instrument ||
+          RuleField.transactionDate ||
+          RuleField.transactionTime => 'Optional',
+          RuleField.amount => 'Select only the number',
+          RuleField.ignore => null,
+        };
+    final enabled = disabledReason == null;
+    return ListTile(
+      leading: Icon(_fieldIcon(field)),
+      title: Text(field.label),
+      subtitle: subtitle == null ? null : Text(subtitle),
+      enabled: enabled,
+      onTap: enabled ? () => Navigator.of(context).pop(field) : null,
+    );
+  }
 
   static Widget _sampleContextMenu(BuildContext _, EditableTextState editable) {
     return AdaptiveTextSelectionToolbar.buttonItems(
@@ -330,9 +387,11 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
       return;
     }
 
+    final replacesConfiguredValue = _configuredValues.containsKey(field);
     setState(() {
       if (field != RuleField.ignore) {
         _marks.removeWhere((mark) => mark.field == field);
+        _configuredValues.remove(field);
       }
       _marks.add(TextMark(start, end, field));
       _marks.sort((a, b) => a.start.compareTo(b.start));
@@ -342,6 +401,7 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
       'field': field.name,
       'selectionLength': selection.end - selection.start,
       'labels': _marks.length,
+      if (replacesConfiguredValue) 'replacedConfiguredValue': true,
     });
   }
 
@@ -356,12 +416,14 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
         marks: _marks,
         direction: _direction,
         previous: widget.previous,
+        configuredValues: _configuredValues,
       );
     } on FormatException catch (error) {
       AppLog.debug('rule.validation_failed', {
         if (widget.previous case final previous?) 'ruleId': previous.id,
         if (name.isNotEmpty) 'ruleName': name,
         'labels': _marks.length,
+        'configuredFields': _configuredFieldNames,
       });
       setState(() => _error = error.message.toString());
       return;
@@ -379,6 +441,9 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
         'ruleId': rule.id,
         'ruleName': rule.name,
         'labels': _marks.length,
+        'configuredFields': [
+          for (final field in rule.configuredValues.keys) field.name,
+        ],
       });
       if (mounted) {
         setState(() {
@@ -469,6 +534,58 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
       ],
     );
   }
+
+  void _removeConfiguredValue(RuleField field) {
+    setState(() {
+      _configuredValues.remove(field);
+      _error = null;
+    });
+    AppLog.info('rule.configured_value_removed', {'field': field.name});
+  }
+
+  Widget _configuredValueRow(RuleField field, ColorScheme colors) => Padding(
+    key: ValueKey(field),
+    padding: const EdgeInsets.only(top: 12),
+    child: Dismissible(
+      key: ValueKey('configured-value-row-${field.name}'),
+      direction: _saving ? DismissDirection.none : DismissDirection.endToStart,
+      onDismissed: (_) => _removeConfiguredValue(field),
+      background: Container(
+        alignment: AlignmentDirectional.centerEnd,
+        padding: const EdgeInsetsDirectional.only(end: 16),
+        decoration: BoxDecoration(
+          color: colors.errorContainer,
+          borderRadius: BorderRadius.circular(4),
+        ),
+        child: Icon(Icons.delete_outline, color: colors.onErrorContainer),
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: TextFormField(
+              key: ValueKey('configured-value-${field.name}'),
+              initialValue: _configuredValues[field],
+              enabled: !_saving,
+              decoration: InputDecoration(
+                border: const OutlineInputBorder(),
+                labelText: field.label,
+                prefixIcon: Icon(_fieldIcon(field)),
+              ),
+              onChanged: (value) {
+                _configuredValues[field] = value;
+                if (_error != null) setState(() => _error = null);
+              },
+            ),
+          ),
+          IconButton(
+            onPressed: _saving ? null : () => _removeConfiguredValue(field),
+            icon: const Icon(Icons.close),
+            tooltip: 'Remove ${field.label} value',
+          ),
+        ],
+      ),
+    ),
+  );
 
   @override
   Widget build(BuildContext context) {
@@ -629,6 +746,17 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
                 style: _emailStyle,
                 onSelectionChanged: _onSampleSelectionChanged,
                 contextMenuBuilder: _sampleContextMenu,
+              ),
+            ),
+            for (final field in _configuredValues.keys)
+              _configuredValueRow(field, theme.colorScheme),
+            const SizedBox(height: 12),
+            Align(
+              alignment: AlignmentDirectional.centerStart,
+              child: OutlinedButton.icon(
+                onPressed: _saving ? null : _addConfiguredValue,
+                icon: const Icon(Icons.add_rounded),
+                label: const Text('Optional Label value'),
               ),
             ),
           ],

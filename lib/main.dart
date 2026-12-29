@@ -686,6 +686,10 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
       'ruleId': rule.id,
       'ruleName': rule.name,
       'rules': rules.length,
+      if (rule.configuredValues.isNotEmpty)
+        'configuredFields': [
+          for (final field in rule.configuredValues.keys) field.name,
+        ],
     });
     if (mounted) {
       setState(() => _emailRules.value = rules);

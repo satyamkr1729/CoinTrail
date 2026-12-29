@@ -891,6 +891,10 @@ class MailWorkspace {
         'ruleId': rule.id,
         'ruleName': rule.name,
         'matched': match != null,
+        if (match != null && rule.configuredValues.isNotEmpty)
+          'configuredFields': [
+            for (final field in rule.configuredValues.keys) field.name,
+          ],
         if (match == null) ...?rejection else ...match.categoryMatch.logFields,
       });
     }

@@ -284,6 +284,90 @@ void main() {
     expect(rule.match(changedFixedText), isNull);
   });
 
+  test('Configured values round trip and only apply to matching mail', () {
+    const sample = MailMessage(
+      header: MailHeader(
+        uid: 1,
+        sender: 'wallet@example.com',
+        subject: 'Payment',
+      ),
+      body: 'Wallet credit received\nAmount: INR 700.00\nFrom: Priya Rao',
+      hash: 'sample',
+    );
+    final rule = MailRule.fromSample(
+      name: 'Wallet credit',
+      sample: sample,
+      marks: [
+        mark(sample.body, '700.00', RuleField.amount),
+        mark(sample.body, 'Priya Rao', RuleField.merchant),
+      ],
+      configuredValues: {RuleField.instrument: '  Travel card  '},
+    );
+    final json = jsonDecode(jsonEncode(rule)) as Map<String, dynamic>;
+    expect(json['configuredValues'], {'instrument': 'Travel card'});
+    final restored = MailRule.fromJson(json);
+    expect(restored.configuredValues, {RuleField.instrument: 'Travel card'});
+    expect(restored.match(sample)?.instrument, 'Travel card');
+    expect(
+      restored.match(
+        MailMessage(
+          header: sample.header,
+          body: sample.body.replaceFirst('credit received', 'credit reversed'),
+          hash: 'reversal',
+        ),
+      ),
+      isNull,
+    );
+
+    final legacy = MailRule.fromJson(json..remove('configuredValues'));
+    expect(legacy.configuredValues, isEmpty);
+    expect(legacy.match(sample)?.instrument, isNull);
+    final updated = MailRule.fromSample(
+      name: restored.name,
+      sample: restored.sample.message,
+      marks: restored.sample.marks,
+      configuredValues: {RuleField.instrument: '  '},
+      previous: restored,
+    );
+    expect(updated.id, restored.id);
+    expect(updated.configuredValues, isEmpty);
+    expect(updated.toJson(), isNot(contains('configuredValues')));
+    expect(updated.match(sample)?.instrument, isNull);
+  });
+
+  test('Rejects unsupported or email-labeled configured values', () {
+    final sample = demoMessages.first;
+    final marks = [
+      mark(sample.body, '280.00', RuleField.amount),
+      mark(sample.body, 'Northstar Coffee', RuleField.merchant),
+      mark(sample.body, '•• 4821', RuleField.instrument),
+    ];
+    final rule = MailRule.fromSample(
+      name: 'Card payments',
+      sample: sample,
+      marks: marks,
+    );
+
+    for (final field in [RuleField.transactionDate, RuleField.instrument]) {
+      expect(
+        () => MailRule.fromSample(
+          name: rule.name,
+          sample: sample,
+          marks: marks,
+          configuredValues: {field: 'Configured text'},
+        ),
+        throwsFormatException,
+      );
+      expect(
+        () => MailRule.fromJson({
+          ...rule.toJson(),
+          'configuredValues': {field.name: 'Configured text'},
+        }),
+        throwsFormatException,
+      );
+    }
+  });
+
   test('Validates captured amounts and stores exact hundredths', () {
     MailMessage email(String amount) => MailMessage(
       header: const MailHeader(

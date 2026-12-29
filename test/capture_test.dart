@@ -28,6 +28,98 @@ String _receipt(String merchant, String amount) =>
     'Merchant: $merchant\r\nDate of purchase: 29/11/2026\r\nReceipt ends.';
 
 void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  test('captures and reloads a configured payment instrument', () async {
+    final logs = _recordDebugLogs();
+    const instrument = 'Private card';
+    final receipt = _receipt('First shop', '30.25');
+    final rule = _receiptRule(
+      receipt,
+      'First shop',
+      '30.25',
+      configuredValues: const {RuleField.instrument: instrument},
+    );
+    final storedValues = <String, String>{};
+    final storedTransactions = <Map<Object?, Object?>>[];
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(CointrailStore.channel, (call) async {
+      switch (call.method) {
+        case 'readSecret':
+          return 'test-password';
+        case 'writeValue':
+          storedValues[call.arguments['key'] as String] =
+              call.arguments['value'] as String;
+          return null;
+        case 'listValues':
+          final prefix = call.arguments['prefix'] as String;
+          return [
+            for (final entry in storedValues.entries)
+              if (entry.key.startsWith(prefix)) entry.value,
+          ];
+        case 'insertTransaction':
+          storedTransactions.add(
+            Map<Object?, Object?>.from(call.arguments as Map),
+          );
+          return true;
+        case 'listTransactions':
+          return storedTransactions;
+        default:
+          throw StateError('Unexpected storage request: ${call.method}');
+      }
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(CointrailStore.channel, null),
+    );
+
+    const store = CointrailStore();
+    final workspace = MailWorkspace(
+      store,
+      openSession: (_, _, {onProgress}) => _openMailbox(
+        [],
+        {2: receipt},
+        searchUids: '2',
+        onProgress: onProgress,
+        onClose: () {},
+      ),
+    );
+    await store.saveRule(rule);
+    await workspace.captureAccount(
+      _account,
+      await store.rules(),
+      categorySettings: CategoryRuleSettings(
+        rules: [
+          CategoryRule(
+            id: 'instrument-rule',
+            name: 'Card purchases',
+            category: TransactionCategory.shopping,
+            conditions: const [
+              CategoryCondition(
+                operator: CategoryOperator.equals,
+                field: RuleField.instrument,
+                value: instrument,
+              ),
+            ],
+          ),
+        ],
+      ),
+      start: DateTime(2026, 12, 31),
+      end: DateTime(2026, 12, 31),
+      onProgress: (_) {},
+    );
+
+    expect(storedTransactions.single['paymentInstrument'], instrument);
+    final transaction = (await store.transactions()).single;
+    expect(transaction.values.instrument, instrument);
+    expect(transaction.category, TransactionCategory.shopping);
+    expect(
+      _captureEntries(logs, 'rule_evaluated').single,
+      containsPair('configuredFields', ['instrument']),
+    );
+    expect(logs.join('\n'), isNot(contains(instrument)));
+  });
+
   test('assigns a category when a matched email is saved directly', () async {
     final receipt = _receipt('First shop', '30.25');
     final message = MailMessage.parse(
@@ -628,6 +720,7 @@ MailRule _receiptRule(
   String merchant,
   String amount, {
   TransactionDirection direction = TransactionDirection.debit,
+  Map<RuleField, String> configuredValues = const {},
 }) {
   final sample = MailMessage.parse(2, Uint8List.fromList(utf8.encode(receipt)));
   TextMark select(String value, RuleField field) {
@@ -639,6 +732,7 @@ MailRule _receiptRule(
     name: direction.label,
     direction: direction,
     sample: sample,
+    configuredValues: configuredValues,
     marks: [
       select(amount, RuleField.amount),
       select(merchant, RuleField.merchant),
