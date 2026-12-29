@@ -97,8 +97,8 @@ void main() {
 
     await tester.pumpWidget(const MyApp());
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Transactions'));
-    await tester.pumpAndSettle();
+    expect(find.text('Transactions'), findsOneWidget);
+    expect(find.byType(NavigationBar), findsNothing);
     expect(find.text('120.00'), findsOneWidget);
     await tester.longPress(find.text('Bookshop'));
     await tester.pumpAndSettle();
@@ -276,7 +276,7 @@ void main() {
     expect(find.text('Email body unavailable.'), findsOneWidget);
   });
 
-  testWidgets('Shows Gmail sign-in progress, errors, and the connected inbox', (
+  testWidgets('Connects Gmail and creates a rule from an inbox email', (
     tester,
   ) async {
     final rows = <String, String>{};
@@ -333,7 +333,7 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Add mailbox'));
+    await tester.tap(find.text('Connect mailbox'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Connect'));
     await tester.pump();
@@ -363,13 +363,60 @@ void main() {
     await tester.tap(find.text('Connect'));
     await tester.pumpAndSettle();
     expect(find.text('Add IMAP mailbox'), findsNothing);
+    expect(find.text('Transactions'), findsOneWidget);
+    expect(find.text('Connect mailbox'), findsNothing);
+    await _openEmailRules(tester);
+    await tester.tap(find.text('Create & test rules'));
+    await tester.pumpAndSettle();
     expect(find.text('me@gmail.com · imap.gmail.com'), findsOneWidget);
     expect(find.text('A Gmail receipt'), findsOneWidget);
     expect(secrets.values, ['abcdefghijklmnop']);
     expect(commands[1], ['LOGIN', 'EXAMINE INBOX']);
-    expect(commands[2], contains('UID SEARCH ALL'));
+    expect(
+      commands.skip(2).expand((session) => session),
+      contains('UID SEARCH ALL'),
+    );
     final cursor = jsonDecode(rows['cursor/${secrets.keys.single}']!) as Map;
     expect(cursor['uid'], 18);
+
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    expect(find.text('Email rules'), findsOneWidget);
+
+    await tester.tap(find.text('Create & test rules'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('A Gmail receipt'));
+    await tester.pump();
+    await tester.runAsync(() async {
+      // IMAP message parsing runs in an isolate outside the widget test clock.
+      final preview = find.text('Test rules');
+      final timeout = Stopwatch()..start();
+      while (preview.evaluate().isEmpty &&
+          timeout.elapsed < const Duration(seconds: 5)) {
+        await Future<void>.delayed(const Duration(milliseconds: 10));
+        await tester.pump(const Duration(milliseconds: 10));
+      }
+    });
+    await tester.pumpAndSettle();
+    expect(find.text('Test rules'), findsOneWidget);
+    await tester.tap(find.text('Create rule'));
+    await tester.pumpAndSettle();
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    expect(find.text('Test rules'), findsOneWidget);
+
+    await tester.tap(find.text('Create rule'));
+    await tester.pumpAndSettle();
+    await _labelRuleWord(tester, '50', RuleField.amount);
+    await _labelRuleWord(tester, 'Acme', RuleField.merchant);
+    await tester.tap(find.text('Save rule'));
+    await tester.pumpAndSettle();
+    expect(find.text('Email rules'), findsOneWidget);
+    expect(find.text('A Gmail receipt'), findsOneWidget);
+    expect(find.text('Test rules'), findsNothing);
+    final saved = (await const CointrailStore().rules()).single;
+    expect(saved.sample.message.header.subject, 'A Gmail receipt');
+    expect(saved.match(saved.sample.message)?.merchant, 'Acme');
   });
 
   testWidgets('Follows the system by default and remembers theme overrides', (
@@ -441,7 +488,9 @@ void main() {
     expect(appearance(), Brightness.light);
   });
 
-  testWidgets('Shows the mailbox connection empty state', (tester) async {
+  testWidgets('Shows Transactions and offers to connect the first mailbox', (
+    tester,
+  ) async {
     final messenger =
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
     messenger.setMockMethodCallHandler(
@@ -457,14 +506,15 @@ void main() {
 
     await tester.pumpWidget(const MyApp());
     await tester.pumpAndSettle();
-    expect(find.text('Connect a mailbox'), findsOneWidget);
-    expect(find.text('Add mailbox'), findsOneWidget);
-    expect(find.text('Demo inbox'), findsNothing);
+    expect(find.text('Transactions'), findsOneWidget);
+    expect(find.text('Connect mailbox'), findsOneWidget);
+    expect(find.text('Inbox'), findsNothing);
+    expect(find.byType(NavigationBar), findsNothing);
     expect(find.text('Capture transactions'), findsNothing);
   });
 
   testWidgets(
-    'Captures the selected sent dates and switches after disconnect',
+    'Scans the selected mailbox and sent dates without switching the inbox',
     (tester) async {
       const account = MailboxAccount(
         id: 'primary',
@@ -531,52 +581,120 @@ void main() {
       );
       final searched = Completer<void>();
       final releaseSearch = Completer<void>();
-      final commands = <String>[];
+      final commands = <String, List<String>>{};
       await tester.pumpWidget(
         MyApp(
           openImapSession: (account, password, {onProgress}) => _gmailSession(
             account,
             password,
-            commands,
+            commands.putIfAbsent(account.id, () => []),
             onProgress: onProgress,
-            onDateSearch: () {
+            onDateSearch: () async {
+              if (searched.isCompleted) return false;
               searched.complete();
-              return releaseSearch.future;
+              await releaseSearch.future;
+              return true;
             },
           ),
         ),
       );
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Capture transactions'));
+      await _openEmailRules(tester);
+      await tester.tap(find.text('Scan mailbox'));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Capture'));
+      final scanDialog = find.widgetWithText(AlertDialog, 'Scan mailbox');
+      expect(scanDialog, findsOneWidget);
+      await tester.tap(find.widgetWithText(TextButton, 'Cancel'));
+      await tester.pumpAndSettle();
+      expect(scanDialog, findsNothing);
+      expect(find.text('Email rules'), findsOneWidget);
+      expect(searched.isCompleted, isFalse);
+
+      await tester.tap(find.text('Scan mailbox'));
+      await tester.pumpAndSettle();
+      final mailbox = find.descendant(
+        of: scanDialog,
+        matching: find.byType(DropdownMenu<MailboxAccount>),
+      );
+      await tester.tap(mailbox);
+      await tester.pumpAndSettle();
+      final otherMailboxLabel =
+          '${otherAccount.username} · ${otherAccount.host}';
+      await tester.tap(find.text(otherMailboxLabel).hitTestable().last);
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('Email sent date range'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Switch to input'));
+      await tester.pumpAndSettle();
+      final rangeFields = find.descendant(
+        of: find.byType(DateRangePickerDialog),
+        matching: find.byType(TextField),
+      );
+      await tester.enterText(rangeFields.first, '06/01/2025');
+      await tester.enterText(rangeFields.last, '06/02/2025');
+      await tester.tap(find.text('Apply'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Scan'));
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 400));
       expect(searched.isCompleted, isTrue);
       expect(find.text('Searching for emails…'), findsOneWidget);
+      expect(find.widgetWithText(AppBar, 'Scan mailbox'), findsOneWidget);
       expect(find.byType(NavigationBar), findsNothing);
       expect(
-        commands.where((command) => command.contains('SENTSINCE')),
-        hasLength(1),
+        commands[otherAccount.id]!.where(
+          (command) => command.contains('SENTSINCE'),
+        ),
+        ['UID SEARCH SENTSINCE 1-Jun-2025 SENTBEFORE 3-Jun-2025'],
       );
+      expect(
+        (commands[account.id] ?? []).any(
+          (command) => command.contains('SENTSINCE'),
+        ),
+        isFalse,
+      );
+      await tester.binding.handlePopRoute();
+      await tester.pump();
+      expect(find.widgetWithText(AppBar, 'Scan mailbox'), findsOneWidget);
 
       releaseSearch.complete();
       await tester.pumpAndSettle();
-      const summary = 'No emails were sent in this date range.';
+      const summary = '0 transactions added';
       expect(find.widgetWithText(SnackBar, summary), findsOneWidget);
-      expect(find.byType(NavigationBar), findsOneWidget);
+      expect(find.text('Transactions'), findsOneWidget);
       await tester.pump(const Duration(seconds: 5));
       await tester.pumpAndSettle();
       expect(find.text(summary), findsNothing);
 
+      await _openEmailRules(tester);
+      await tester.tap(find.text('Scan mailbox'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Scan'));
+      await tester.pumpAndSettle();
+      const error = 'The server could not complete the IMAP request.';
+      final errorToast = find.widgetWithText(SnackBar, '$error\n$summary');
+      expect(errorToast, findsOneWidget);
+      expect(find.text('Transactions'), findsOneWidget);
+      expect(
+        tester.widget<SnackBar>(errorToast).backgroundColor,
+        Theme.of(tester.element(errorToast)).colorScheme.errorContainer,
+      );
+
+      await _openEmailRules(tester);
+      await tester.tap(find.text('Create & test rules'));
+      await tester.pumpAndSettle();
+      expect(
+        find.text('${account.username} · ${account.host}'),
+        findsOneWidget,
+      );
+      expect(find.byTooltip('Refresh inbox'), findsOneWidget);
+      expect(find.text('Capture transactions'), findsNothing);
       await tester.tap(find.byTooltip('Disconnect mailbox'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Disconnect'));
       await tester.pumpAndSettle();
-      expect(
-        find.text('other@example.test · imap.example.test'),
-        findsOneWidget,
-      );
+      expect(find.text(otherMailboxLabel), findsOneWidget);
       expect(rows.containsKey('account/${account.id}'), isFalse);
     },
   );
@@ -607,14 +725,7 @@ void main() {
         select('HB-10494', RuleField.ignore),
       ],
     );
-    final legacy = rule.toJson()
-      ..['id'] = 'legacy-rule'
-      ..['name'] = 'Legacy payments'
-      ..remove('sample');
-    final rows = {
-      'rule/${rule.id}': jsonEncode(rule),
-      'rule/legacy-rule': jsonEncode(legacy),
-    };
+    final rows = {'rule/${rule.id}': jsonEncode(rule)};
     final messenger =
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
     messenger.setMockMethodCallHandler(CointrailStore.channel, (call) async {
@@ -642,8 +753,7 @@ void main() {
     await tester.pumpWidget(const MyApp());
     await tester.pumpAndSettle();
     expect(find.text('Rules'), findsNothing);
-    await tester.tap(find.text('Transactions'));
-    await tester.pumpAndSettle();
+    expect(find.text('Transactions'), findsOneWidget);
     final appMenu = find.byTooltip('App menu');
     await tester.tap(appMenu);
     await tester.pumpAndSettle();
@@ -730,7 +840,10 @@ void main() {
       );
       final highlight = highlights.singleWhere((span) => span.text == value);
       expect(chip.backgroundColor, isNotNull);
-      expect(chip.backgroundColor, highlight.style!.backgroundColor);
+      expect(
+        highlight.style!.backgroundColor?.withValues(alpha: 1),
+        chip.backgroundColor,
+      );
       expect(chip.labelStyle!.color, highlight.style!.color);
     }
     final nameField = find.widgetWithText(TextFormField, 'Rule name');
@@ -741,7 +854,7 @@ void main() {
 
     expect(find.text('Updated card payments'), findsOneWidget);
     expect(find.textContaining(rule.id), findsNothing);
-    expect(rows.keys, ['rule/${rule.id}', 'rule/legacy-rule']);
+    expect(rows.keys, ['rule/${rule.id}']);
     final edited = MailRule.fromJson(
       jsonDecode(rows['rule/${rule.id}']!) as Map<String, dynamic>,
     );
@@ -751,19 +864,16 @@ void main() {
     );
     expect(saveLog, contains('"ruleId":"${rule.id}"'));
     expect(saveLog, contains('"ruleName":"${edited.name}"'));
-    expect(edited.sample?.message.hash, sample.hash);
+    expect(edited.sample.message.hash, sample.hash);
     expect(
-      edited.sample?.marks.any((mark) => mark.field == RuleField.ignore),
+      edited.sample.marks.any((mark) => mark.field == RuleField.ignore),
       isTrue,
     );
 
     await tester.pageBack();
     await tester.pumpAndSettle();
     expect(drawer, findsNothing);
-    expect(
-      tester.widget<NavigationBar>(find.byType(NavigationBar)).selectedIndex,
-      1,
-    );
+    expect(find.text('Transactions'), findsOneWidget);
 
     await tester.tap(find.byTooltip('App menu'));
     await tester.pumpAndSettle();
@@ -784,27 +894,49 @@ void main() {
     await tester.pageBack();
     await tester.pumpAndSettle();
     expect(drawer, findsNothing);
-    expect(
-      tester.widget<NavigationBar>(find.byType(NavigationBar)).selectedIndex,
-      1,
-    );
-
-    await tester.tap(find.byTooltip('App menu'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Email rules'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.byTooltip('Edit Legacy payments'));
-    await tester.pumpAndSettle();
-    expect(
-      tester.widget<NavigationBar>(find.byType(NavigationBar)).selectedIndex,
-      0,
-    );
-    expect(find.textContaining('Select the original email'), findsOneWidget);
-    await tester.tap(find.text('Cancel email selection'));
-    await tester.pumpAndSettle();
-    expect(find.text('Email rules'), findsOneWidget);
-    expect(find.text('Legacy payments'), findsOneWidget);
+    expect(find.text('Transactions'), findsOneWidget);
   });
+}
+
+Future<void> _openEmailRules(WidgetTester tester) async {
+  await tester.tap(find.byTooltip('App menu'));
+  await tester.pumpAndSettle();
+  await tester.tap(find.text('Email rules'));
+  await tester.pumpAndSettle();
+}
+
+Future<void> _labelRuleWord(
+  WidgetTester tester,
+  String word,
+  RuleField field,
+) async {
+  final body = find.byType(SelectableText);
+  if (body.evaluate().isEmpty) {
+    await tester.scrollUntilVisible(
+      body,
+      100,
+      scrollable: find.byType(Scrollable).first,
+    );
+  }
+  await tester.ensureVisible(body);
+  await tester.pumpAndSettle();
+  final editable = tester.state<EditableTextState>(
+    find.descendant(of: body, matching: find.byType(EditableText)),
+  );
+  final offset = editable.textEditingValue.text.indexOf(word);
+  final render = editable.renderEditable;
+  final caret = render.getLocalRectForCaret(TextPosition(offset: offset + 1));
+  await tester.longPressAt(render.localToGlobal(caret.center));
+  await tester.pumpAndSettle();
+  await tester.tap(find.text('Label selection'));
+  await tester.pumpAndSettle();
+  final markingOption = find.descendant(
+    of: find.byType(BottomSheet),
+    matching: find.text(field.label),
+  );
+  await tester.ensureVisible(markingOption);
+  await tester.tap(markingOption);
+  await tester.pumpAndSettle();
 }
 
 Future<ImapSession> _gmailSession(
@@ -813,8 +945,10 @@ Future<ImapSession> _gmailSession(
   List<String> commands, {
   ImapProgress? onProgress,
   Future<void>? rejectLogin,
-  Future<void> Function()? onDateSearch,
+  Future<bool> Function()? onDateSearch,
 }) {
+  const header = 'From: bank@example.test\r\nSubject: A Gmail receipt\r\n\r\n';
+  const message = '${header}Amount: 50\r\nPaid to: Acme';
   final server = StreamController<Uint8List>();
   void reply(String text) => server.add(Uint8List.fromList(utf8.encode(text)));
   reply('* OK Gmail test server\r\n');
@@ -846,15 +980,23 @@ Future<ImapSession> _gmailSession(
         reply('* SEARCH 18\r\n');
       } else if (command.startsWith('UID SEARCH SENTSINCE ')) {
         unawaited(
-          onDateSearch!().then((_) => reply('* SEARCH\r\n$tag OK done\r\n')),
+          onDateSearch!().then((succeeded) {
+            reply(
+              succeeded
+                  ? '* SEARCH\r\n$tag OK done\r\n'
+                  : '$tag NO Search rejected\r\n',
+            );
+          }),
         );
         return;
       } else if (command.contains('HEADER.FIELDS')) {
-        const header =
-            'From: bank@example.test\r\nSubject: A Gmail receipt\r\n\r\n';
         reply(
           '* 1 FETCH (UID 18 BODY[HEADER.FIELDS (FROM SUBJECT DATE)] {${header.length}}\r\n$header)\r\n',
         );
+      } else if (command.contains('RFC822.SIZE')) {
+        reply('* 1 FETCH (UID 18 RFC822.SIZE ${message.length})\r\n');
+      } else if (command.contains('BODY.PEEK[]')) {
+        reply('* 1 FETCH (UID 18 BODY[] {${message.length}}\r\n$message)\r\n');
       }
       reply('$tag OK done\r\n');
     },

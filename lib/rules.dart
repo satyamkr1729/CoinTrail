@@ -482,8 +482,7 @@ class _RuleBlock {
   }
 
   static String _pattern(List<_RulePart> parts, {int? partCount}) {
-    // Capture leading indentation and each part so older rules can recover
-    // their field positions from an email that matches the saved template.
+    // Keep a leading group for indentation and one group per template part.
     final pattern = StringBuffer(
       parts.first.field != null ? r'^([ \t]*)' : '()',
     );
@@ -638,13 +637,13 @@ class MailRule {
 
   factory MailRule.fromJson(Map<String, dynamic> json) {
     final sender = json['sender'] as String;
-    final sample = json['sample'] as Map<String, dynamic>?;
+    final sample = json['sample'] as Map<String, dynamic>;
     return MailRule._(
       id: json['id'] as String,
       name: json['name'] as String,
       sender: sender,
       direction: TransactionDirection.fromJson(json['direction'] as String?),
-      sample: sample == null ? null : RuleSample.fromJson(sample, sender),
+      sample: RuleSample.fromJson(sample, sender),
       parts: (json['blocks'] as List).map((block) {
         return (block as List).map((part) {
           return _RulePart.fromJson(Map<String, dynamic>.from(part as Map));
@@ -664,10 +663,9 @@ class MailRule {
     if (sender.isEmpty) {
       throw const FormatException('This message has no usable sender address.');
     }
-    final previousSample = previous?.sample?.message;
     if (previous != null &&
         (previous.sender != sender ||
-            (previousSample != null && previousSample.hash != sample.hash))) {
+            previous.sample.message.hash != sample.hash)) {
       throw const FormatException('Use the original email to edit this rule.');
     }
     name = name.trim();
@@ -765,7 +763,7 @@ class MailRule {
   final String name;
   final String sender;
   final TransactionDirection direction;
-  final RuleSample? sample;
+  final RuleSample sample;
   final List<_RuleBlock> _blocks;
   late final _timestampFallbacks = _buildTimestampFallbacks();
 
@@ -810,7 +808,7 @@ class MailRule {
     'name': name,
     'sender': sender,
     'direction': direction.name,
-    if (sample case final source?) 'sample': source.toJson(),
+    'sample': sample.toJson(),
     'blocks': [
       for (final block in _blocks)
         [for (final part in block.parts) part.toJson()],
@@ -926,41 +924,6 @@ class MailRule {
       }
     }
     return values;
-  }
-
-  List<TextMark>? recoverMarks(MailMessage message) {
-    if (message.header.sender != sender) return null;
-    final matches = _matchBlocks(message.body, _blocks);
-    if (matches == null) return null;
-    final marks = <TextMark>[];
-    var previousEnd = 0;
-    for (var block = 0; block < _blocks.length; block++) {
-      final match = matches[block];
-      if (previousEnd < match.start) {
-        marks.add(TextMark(previousEnd, match.start, RuleField.ignore));
-      }
-      var offset = match.start + match.group(1)!.length;
-      final ruleBlock = _blocks[block];
-      final parts = ruleBlock.parts;
-      final captures = ruleBlock.captures(match, message.header);
-      for (var index = 0; index < parts.length; index++) {
-        final text = captures[index];
-        if (parts[index].field case final field?) {
-          final value = text.trim();
-          if (value.isEmpty && !field._isTimestamp) return null;
-          if (value.isNotEmpty) {
-            final start = offset + text.indexOf(value);
-            marks.add(TextMark(start, start + value.length, field));
-          }
-        }
-        offset += text.length;
-      }
-      previousEnd = match.end;
-    }
-    if (previousEnd < message.body.length) {
-      marks.add(TextMark(previousEnd, message.body.length, RuleField.ignore));
-    }
-    return marks;
   }
 
   List<RegExpMatch>? _matchBlocks(

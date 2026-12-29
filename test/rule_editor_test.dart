@@ -241,6 +241,9 @@ void main() {
         );
         final text = tester.widget<SelectableText>(body);
         final highlights = text.textSpan!.children!.whereType<TextSpan>();
+        final surface = Theme.of(tester.element(body))
+            .colorScheme
+            .surfaceContainerLowest;
         final chipColors = <Color>{};
         for (final entry in selections.entries) {
           final chip = tester.widget<InputChip>(
@@ -251,19 +254,21 @@ void main() {
           );
           final background = chip.backgroundColor!;
           final foreground = chip.labelStyle!.color!;
+          final tint = highlight.style!.backgroundColor!;
           chipColors.add(background);
 
-          expect(highlight.style?.backgroundColor, background);
+          expect(tint, background.withValues(alpha: 0.6));
           expect(highlight.style?.color, foreground);
+          final labelBackground = Color.alphaBlend(tint, surface);
+          final ratio =
+              (foreground.computeLuminance() + 0.05) /
+              (labelBackground.computeLuminance() + 0.05);
+          expect(ratio < 1 ? 1 / ratio : ratio, greaterThanOrEqualTo(4.5));
           if (entry.key == RuleField.merchant) {
             final orange = HSLColor.fromColor(background);
             merchantColors[brightness] = orange;
             expect(orange.hue, inInclusiveRange(12.0, 35.0));
             expect(orange.saturation, greaterThan(0.55));
-            final ratio =
-                (foreground.computeLuminance() + 0.05) /
-                (background.computeLuminance() + 0.05);
-            expect(ratio < 1 ? 1 / ratio : ratio, greaterThanOrEqualTo(4.5));
           }
         }
         expect(
@@ -277,6 +282,85 @@ void main() {
         greaterThan(merchantColors[Brightness.dark]!.lightness),
       );
     },
+  );
+
+  testWidgets(
+    'keeps a reselected email label visibly selected while scrolling',
+    (tester) async {
+      final message = MailMessage(
+        header: _sample.header,
+        body: '${_sample.body}\n${List.filled(35, 'More details').join('\n')}',
+        hash: _sample.hash,
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          home: RuleEditorPage(message: message, onSave: (_) async {}),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await _labelWord(tester, 'Acme', RuleField.merchant);
+
+      final body = find.byType(SelectableText);
+      final editable = tester.state<EditableTextState>(
+        find.descendant(of: body, matching: find.byType(EditableText)),
+      );
+
+      Offset wordPoint(String word) {
+        final render = editable.renderEditable;
+        final offset = message.body.indexOf(word) + 1;
+        final caret = render.getLocalRectForCaret(TextPosition(offset: offset));
+        return render.localToGlobal(caret.center);
+      }
+
+      await tester.ensureVisible(body);
+      await tester.pumpAndSettle();
+      await tester.tapAt(wordPoint('Ref'));
+      await tester.pumpAndSettle();
+      await tester.longPressAt(wordPoint('Acme'));
+      await tester.pumpAndSettle();
+      final selected = editable.textEditingValue.selection;
+      expect(selected.textInside(message.body), 'Acme');
+      expect(find.text('Label selection'), findsOneWidget);
+
+      final mark = tester
+          .widget<SelectableText>(body)
+          .textSpan!
+          .children!
+          .whereType<TextSpan>()
+          .singleWhere((span) => span.text == 'Acme');
+      final tint = mark.style!.backgroundColor!;
+      final surface = Theme.of(tester.element(body))
+          .colorScheme
+          .surfaceContainerLowest;
+      final nativeSelection = editable.renderEditable.selectionColor!;
+      expect(
+        Color.alphaBlend(tint, Color.alphaBlend(nativeSelection, surface)),
+        isNot(Color.alphaBlend(tint, surface)),
+      );
+
+      final list = find.byType(ListView);
+      final scroll = tester
+          .state<ScrollableState>(find.byType(Scrollable).first)
+          .position;
+      final originalOffset = scroll.pixels;
+      await tester.dragFrom(
+        tester.getBottomRight(list) - const Offset(45, 65),
+        const Offset(0, -110),
+      );
+      await tester.pumpAndSettle();
+      expect(scroll.pixels, greaterThan(originalOffset));
+      expect(editable.textEditingValue.selection, selected);
+
+      scroll.jumpTo(originalOffset);
+      await tester.pumpAndSettle();
+      await tester.tapAt(wordPoint('Ref'));
+      await tester.pumpAndSettle();
+      expect(editable.textEditingValue.selection.isCollapsed, isTrue);
+    },
+    variant: const TargetPlatformVariant({
+      TargetPlatform.android,
+      TargetPlatform.iOS,
+    }),
   );
 
   testWidgets(
@@ -441,7 +525,7 @@ void main() {
         home: RuleEditorPage(
           message: message,
           previous: saved,
-          initialMarks: saved!.sample!.marks,
+          initialMarks: saved!.sample.marks,
           onSave: (_) async {},
         ),
       ),

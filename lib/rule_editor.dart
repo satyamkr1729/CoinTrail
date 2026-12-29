@@ -12,6 +12,7 @@ class MessagePage extends StatefulWidget {
     required this.categorySettings,
     required this.onSaveRule,
     required this.onSaveTransaction,
+    this.onRuleCreated,
     super.key,
   });
 
@@ -19,6 +20,7 @@ class MessagePage extends StatefulWidget {
   final List<MailRule> rules;
   final CategoryRuleSettings categorySettings;
   final Future<void> Function(MailRule rule) onSaveRule;
+  final VoidCallback? onRuleCreated;
   final Future<bool> Function(
     MailRule rule,
     RuleValues values,
@@ -41,6 +43,10 @@ class _MessagePageState extends State<MessagePage> {
       ),
     );
     if (!mounted || rule == null) return;
+    if (widget.onRuleCreated case final onCreated?) {
+      onCreated();
+      return;
+    }
     setState(() => _addedRules.add(rule));
     ScaffoldMessenger.of(context).showSnackBar(
       const SnackBar(
@@ -163,16 +169,22 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
   late final _name = TextEditingController(
     text: widget.previous?.name ?? widget.message.header.subject,
   );
+  final _nameFocus = FocusNode();
   bool _saving = false;
   String? _error;
 
   @override
   void dispose() {
     _name.dispose();
+    _nameFocus.dispose();
     super.dispose();
   }
 
   Future<void> _labelSelection(TextSelection selection) async {
+    AppLog.debug('rule.label_selection_opened', {
+      'selectionLength': selection.end - selection.start,
+      'labels': _marks.length,
+    });
     final field = await showModalBottomSheet<RuleField>(
       context: context,
       isScrollControlled: true,
@@ -246,6 +258,10 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
       _marks.sort((a, b) => a.start.compareTo(b.start));
       _error = null;
     });
+    AppLog.info('rule.label_applied', {
+      'field': field.name,
+      'labels': _marks.length,
+    });
   }
 
   Future<void> _save() async {
@@ -281,6 +297,7 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
       AppLog.error('rule.save_failed', error, stack, {
         'ruleId': rule.id,
         'ruleName': rule.name,
+        'labels': _marks.length,
       });
       if (mounted) {
         setState(() {
@@ -300,10 +317,14 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
       if (offset < mark.start) {
         children.add(TextSpan(text: body.substring(offset, mark.start)));
       }
+      final style = _fieldStyle(mark.field, colors);
       children.add(
         TextSpan(
           text: body.substring(mark.start, mark.end),
-          style: _fieldStyle(mark.field, colors),
+          // Flutter paints the active selection below the text background.
+          style: style.copyWith(
+            backgroundColor: style.backgroundColor?.withValues(alpha: 0.6),
+          ),
         ),
       );
       offset = mark.end;
@@ -368,7 +389,7 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final editing = widget.previous != null;
-    return Scaffold(
+    final editor = Scaffold(
       appBar: AppBar(title: Text(editing ? 'Edit rule' : 'Create rule')),
       bottomNavigationBar: _ActionBar(
         message: _error,
@@ -391,10 +412,11 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
         bottom: false,
         child: ListView(
           padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
-          keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+          keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.manual,
           children: [
             TextFormField(
               controller: _name,
+              focusNode: _nameFocus,
               enabled: !_saving,
               decoration: const InputDecoration(
                 border: OutlineInputBorder(),
@@ -528,6 +550,17 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
           ],
         ),
       ),
+    );
+    return NotificationListener<ScrollUpdateNotification>(
+      onNotification: (notification) {
+        if (notification.depth == 0 &&
+            notification.dragDetails != null &&
+            _nameFocus.hasFocus) {
+          _nameFocus.unfocus();
+        }
+        return false;
+      },
+      child: editor,
     );
   }
 }

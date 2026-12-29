@@ -11,6 +11,7 @@ class TransactionsView extends StatefulWidget {
     required this.onMonthSelected,
     required this.onOpenTransaction,
     required this.onDeleteTransactions,
+    this.onConnectMailbox,
     this.busy = false,
     this.storageError,
   });
@@ -20,6 +21,7 @@ class TransactionsView extends StatefulWidget {
   final ValueChanged<DateTime> onMonthSelected;
   final ValueChanged<SavedTransaction> onOpenTransaction;
   final Future<bool> Function(List<SavedTransaction>) onDeleteTransactions;
+  final VoidCallback? onConnectMailbox;
   final bool busy;
   final String? storageError;
 
@@ -110,11 +112,25 @@ class _TransactionsViewState extends State<TransactionsView> {
     return ListView(
       padding: const EdgeInsets.fromLTRB(20, 10, 20, 20),
       children: [
-        Text(
-          'Transactions',
-          style: theme.textTheme.headlineMedium?.copyWith(
-            fontWeight: FontWeight.w700,
-          ),
+        Wrap(
+          spacing: 12,
+          runSpacing: 8,
+          alignment: WrapAlignment.spaceBetween,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            Text(
+              'Transactions',
+              style: theme.textTheme.headlineMedium?.copyWith(
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            if (widget.onConnectMailbox case final connect?)
+              FilledButton.tonalIcon(
+                onPressed: connect,
+                icon: const Icon(Icons.add),
+                label: const Text('Connect mailbox'),
+              ),
+          ],
         ),
         const SizedBox(height: 18),
         DropdownMenu<DateTime>(

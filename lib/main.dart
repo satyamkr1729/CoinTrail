@@ -100,11 +100,6 @@ class _MyAppState extends State<MyApp> {
       inputDecorationTheme: const InputDecorationTheme(
         border: OutlineInputBorder(),
       ),
-      navigationBarTheme: NavigationBarThemeData(
-        backgroundColor: colors.surfaceContainerLow,
-        elevation: 0,
-        height: 68,
-      ),
     );
   }
 
@@ -150,7 +145,7 @@ class _Home extends StatefulWidget {
   State<_Home> createState() => _HomeState();
 }
 
-enum _HomeTab { inbox, transactions }
+typedef _MailboxScan = ({MailboxAccount account, DateTimeRange range});
 
 enum _RuleMenu {
   emailRules('Email rules', Icons.rule_outlined),
@@ -164,6 +159,7 @@ enum _RuleMenu {
 
 class _HomeState extends State<_Home> with WidgetsBindingObserver {
   final _contentScaffoldKey = GlobalKey<ScaffoldState>();
+  final _inboxChanges = ValueNotifier(0);
   late final MailWorkspace _workspace = MailWorkspace(
     widget.store,
     openSession: widget.openImapSession,
@@ -177,7 +173,6 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   List<MailboxAccount> _accounts = [];
   final _emailRules = ValueNotifier<List<MailRule>>(const []);
   CategoryRuleSettings? _categorySettings;
-  MailRule? _ruleAwaitingSample;
   List<SavedTransaction> _transactions = [];
   DateTime? _selectedTransactionMonth;
   List<MailHeader> _headers = [];
@@ -185,10 +180,11 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   MailboxAccount? _account;
   InboxSearch _search = const InboxSearch();
   int? _uidValidity;
-  _HomeTab _tab = _HomeTab.inbox;
+  MaterialPageRoute<void>? _inboxRoute;
   int _page = 0;
   int _request = 0;
-  bool _loading = true;
+  bool _workspaceLoading = true;
+  bool _loading = false;
   bool _opening = false;
   bool _writingTransactions = false;
   bool _active = true;
@@ -230,7 +226,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
       if (widget.androidSync) {
         _inboxUpdatePending = true;
         unawaited(_updateInboxFromCache(cacheOnly: true));
-      } else if (_tab == _HomeTab.inbox &&
+      } else if (_inboxRoute?.isActive == true &&
           _page == 0 &&
           !_loading &&
           !_opening &&
@@ -246,8 +242,14 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     _timer?.cancel();
     if (widget.androidSync) _androidSync.listen(null);
     WidgetsBinding.instance.removeObserver(this);
+    _inboxChanges.dispose();
     _emailRules.dispose();
     super.dispose();
+  }
+
+  void _setInboxState(VoidCallback update) {
+    setState(update);
+    _inboxChanges.value++;
   }
 
   Future<void> _start() async {
@@ -265,7 +267,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
         'categoryRules': categorySettings.rules.length,
       });
       if (!mounted) return;
-      setState(() {
+      _setInboxState(() {
         _accounts = accounts;
         _emailRules.value = rules;
         _categorySettings = categorySettings;
@@ -277,25 +279,24 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
         _uidValidity = null;
         _page = 0;
         _storageError = null;
+        _workspaceLoading = false;
       });
       _scheduleCacheCleanup();
     } catch (error, stack) {
       AppLog.error('workspace.load_failed', error, stack);
       if (!mounted) return;
       const message = 'Local storage could not be opened.';
-      setState(() => _storageError = message);
+      setState(() {
+        _storageError = message;
+        _workspaceLoading = false;
+      });
       _notice(message, error: true);
+      return;
     }
-    if (widget.androidSync && _storageError == null) {
-      unawaited(_scheduleAndroidSync());
-    }
-    await _loadPage(0, reload: true, cacheOnly: widget.androidSync);
-    if (!mounted) return;
-    final sync = _syncAccounts();
-    if (widget.androidSync && _account != null && _uidValidity == null) {
-      await _loadPage(0, reload: true, cacheFirst: true, after: sync);
-    } else {
-      unawaited(sync);
+    if (widget.androidSync) unawaited(_scheduleAndroidSync());
+    unawaited(_syncAccounts());
+    if (_inboxRoute?.isActive == true) {
+      await _loadPage(0, reload: true, cacheFirst: widget.androidSync);
     }
   }
 
@@ -331,9 +332,10 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     final request = ++_request;
     final account = _account;
     final search = _search;
+    final elapsed = Stopwatch()..start();
     bool isCurrent() => mounted && request == _request;
     if (!quiet) {
-      setState(() {
+      _setInboxState(() {
         _loading = account != null;
         _inboxLoadFailed = false;
       });
@@ -347,7 +349,10 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
       }
       final useCache = search.isEmpty && (cacheFirst || cacheOnly);
       InboxPage? result;
-      if (useCache) result = await _inbox.loadCached(account, page: page);
+      if (useCache) {
+        if (page == 0) _inboxUpdatePending = false;
+        result = await _inbox.loadCached(account, page: page);
+      }
       if (result == null && !cacheOnly && isCurrent()) {
         result = await _withMailbox(account.id, () async {
           if (!isCurrent()) return null;
@@ -371,9 +376,11 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
         'page': result.number + 1,
         'headers': result.headers.length,
         'matches': result.uids.length,
+        'searchActive': !search.isEmpty,
+        'elapsedMs': elapsed.elapsedMilliseconds,
       });
       final loaded = result;
-      setState(() {
+      _setInboxState(() {
         _headers = loaded.headers;
         _uids = loaded.uids;
         _uidValidity = loaded.validity;
@@ -381,13 +388,19 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
         _inboxLoadFailed = false;
       });
     } catch (error, stack) {
-      AppLog.error('inbox.load_failed', error, stack, {'page': page + 1});
+      AppLog.error('inbox.load_failed', error, stack, {
+        'page': page + 1,
+        'searchActive': !search.isEmpty,
+        'elapsedMs': elapsed.elapsedMilliseconds,
+      });
       if (!isCurrent() || quiet) return;
-      setState(() => _inboxLoadFailed = true);
-      _notice(_errorMessage(error), error: true);
+      _setInboxState(() => _inboxLoadFailed = true);
+      if (_inboxRoute?.isActive == true) {
+        _notice(_errorMessage(error), error: true);
+      }
     } finally {
       if (isCurrent()) {
-        if (!quiet) setState(() => _loading = false);
+        if (!quiet) _setInboxState(() => _loading = false);
         if (widget.androidSync && !cacheOnly) {
           unawaited(_updateInboxFromCache());
         }
@@ -396,15 +409,18 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   }
 
   Future<void> _switchMailbox(MailboxAccount? account) async {
-    setState(() {
+    _setInboxState(() {
       _account = account;
       _search = const InboxSearch();
       _headers = [];
       _uids = [];
       _uidValidity = null;
       _page = 0;
+      _loading = false;
     });
-    await _loadPage(0, reload: true, cacheFirst: widget.androidSync);
+    if (_inboxRoute?.isActive == true) {
+      await _loadPage(0, reload: true, cacheFirst: widget.androidSync);
+    }
   }
 
   Future<void> _editInboxSearch() async {
@@ -415,11 +431,12 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   }
 
   Future<void> _applyInboxSearch(InboxSearch search) async {
-    setState(() {
+    _setInboxState(() {
       _search = search;
       _page = 0;
       _headers = [];
       _uids = [];
+      _uidValidity = null;
     });
     await _loadPage(0, reload: true);
   }
@@ -523,7 +540,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     if (!mounted ||
         !_active ||
         !_inboxUpdatePending ||
-        _tab != _HomeTab.inbox ||
+        _inboxRoute?.isActive != true ||
         _page != 0 ||
         _account == null ||
         _loading ||
@@ -575,6 +592,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   }
 
   Future<void> _openMessage(MailHeader header) async {
+    final route = _inboxRoute;
     final account = _account;
     final expectedValidity = _uidValidity;
     final categorySettings = _categorySettings;
@@ -585,14 +603,13 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
         categorySettings == null) {
       return;
     }
-    final rule = _ruleAwaitingSample;
-    setState(() => _opening = true);
+    _setInboxState(() => _opening = true);
     try {
       final (message: opened, :mailboxChanged) = await _withMailbox(
         account.id,
         () => _inbox.openMessage(account, expectedValidity, header.uid),
       );
-      if (!mounted) return;
+      if (!mounted || route?.isCurrent != true) return;
       if (opened == null) {
         _notice(
           mailboxChanged
@@ -602,26 +619,14 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
         await _loadPage(0, reload: true);
         return;
       }
-      if (rule != null) {
-        final marks = rule.recoverMarks(opened);
-        if (marks == null) {
-          _notice(
-            'This email does not match the rule. Select its original email.',
-          );
-          return;
-        }
-        if (await _openRuleEditor(rule, RuleSample(opened, marks)) && mounted) {
-          _returnToEmailRules();
-        }
-        return;
-      }
-      await Navigator.of(context).push<void>(
+      final saved = await Navigator.of(context).push<bool>(
         MaterialPageRoute(
-          builder: (_) => MessagePage(
+          builder: (messageContext) => MessagePage(
             message: opened,
             rules: List.of(_rules),
             categorySettings: categorySettings,
             onSaveRule: _saveRule,
+            onRuleCreated: () => Navigator.of(messageContext).pop(true),
             onSaveTransaction: (rule, values, categoryMatch) async {
               final inserted = await _workspace.saveMatch(
                 opened,
@@ -643,12 +648,18 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
           ),
         ),
       );
+      if (saved == true && mounted && route?.isCurrent == true) {
+        Navigator.of(context).pop();
+        _notice('Rule saved.');
+      }
     } catch (error, stack) {
       AppLog.error('inbox.message_open_failed', error, stack);
-      if (mounted) _notice(_errorMessage(error), error: true);
+      if (mounted && route?.isCurrent == true) {
+        _notice(_errorMessage(error), error: true);
+      }
     } finally {
       if (mounted) {
-        setState(() => _opening = false);
+        _setInboxState(() => _opening = false);
         if (widget.androidSync) unawaited(_updateInboxFromCache());
       }
     }
@@ -677,40 +688,71 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     }
   }
 
-  void _selectTab(_HomeTab tab, {MailRule? awaitingSample}) {
-    final returningToInbox = _tab != _HomeTab.inbox && tab == _HomeTab.inbox;
-    setState(() {
-      _tab = tab;
-      if (tab != _HomeTab.inbox || awaitingSample != null) {
-        _ruleAwaitingSample = awaitingSample;
-      }
+  Future<void> _showInbox() async {
+    final route = MaterialPageRoute<void>(
+      builder: (_) => ListenableBuilder(
+        listenable: _inboxChanges,
+        builder: (_, _) => Scaffold(
+          appBar: AppBar(
+            title: const Text('Inbox'),
+            actions: [
+              IconButton(
+                onPressed: _account == null || _loading || _opening
+                    ? null
+                    : _refresh,
+                icon: const Icon(Icons.refresh),
+                tooltip: 'Refresh inbox',
+              ),
+            ],
+          ),
+          body: Center(
+            child: ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 760),
+              child: _inboxView(),
+            ),
+          ),
+        ),
+      ),
+    );
+    _inboxRoute = route;
+    final closing = Navigator.of(context).push(route);
+    final reusePage = _uidValidity != null && !_inboxLoadFailed;
+    AppLog.info('navigation.rule_sample_inbox_opened', {
+      'mailboxes': _accounts.length,
+      'reusedPage': reusePage,
+      'loadInProgress': _loading,
+      'searchActive': !_search.isEmpty,
     });
-    if (widget.androidSync && returningToInbox) {
-      _inboxUpdatePending = true;
-      unawaited(_updateInboxFromCache());
+    if (!_loading && !reusePage) {
+      unawaited(_loadPage(_page, reload: true, cacheFirst: widget.androidSync));
+    } else if (widget.androidSync) {
+      unawaited(_updateInboxFromCache(cacheOnly: true));
     }
+    await closing;
+    if (identical(_inboxRoute, route)) _inboxRoute = null;
   }
 
   Future<void> _showEmailRules() async {
-    final awaitingSample = await Navigator.of(context).push<MailRule>(
+    if (!widget.androidSync &&
+        _account != null &&
+        _uidValidity == null &&
+        !_loading &&
+        !_inboxLoadFailed) {
+      AppLog.debug('inbox.preload_started');
+      unawaited(_loadPage(0, reload: true));
+    }
+    final changes = Listenable.merge([_emailRules, _inboxChanges]);
+    final scan = await Navigator.of(context).push<_MailboxScan>(
       MaterialPageRoute(
         builder: (pageContext) => Scaffold(
           appBar: AppBar(title: const Text('Email rules')),
           body: Center(
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 760),
-              child: ValueListenableBuilder(
-                valueListenable: _emailRules,
-                builder: (_, rules, _) => _emailRulesList(
-                  rules,
-                  onEdit: (rule) {
-                    if (rule.sample case final sample?) {
-                      unawaited(_openRuleEditor(rule, sample));
-                    } else {
-                      Navigator.of(pageContext).pop(rule);
-                    }
-                  },
-                  onDelete: _removeRule,
+              child: ListenableBuilder(
+                listenable: changes,
+                builder: (_, _) => _emailRulesList(
+                  onScan: () => _requestMailboxScan(pageContext),
                 ),
               ),
             ),
@@ -718,14 +760,28 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
         ),
       ),
     );
-    if (mounted && awaitingSample != null) {
-      _selectTab(_HomeTab.inbox, awaitingSample: awaitingSample);
+    if (mounted && scan != null) {
+      await _captureTransactions(scan);
     }
   }
 
-  void _returnToEmailRules() {
-    setState(() => _ruleAwaitingSample = null);
-    unawaited(_showEmailRules());
+  Future<void> _requestMailboxScan(BuildContext pageContext) async {
+    final initialAccount =
+        _accounts.where((account) => account.id == _account?.id).firstOrNull ??
+        _accounts.firstOrNull;
+    if (initialAccount == null || _rules.isEmpty) return;
+    final scan = await showDialog<_MailboxScan>(
+      context: pageContext,
+      builder: (_) => _ScanMailboxDialog(
+        accounts: _accounts,
+        initialAccount: initialAccount,
+      ),
+    );
+    if (scan != null &&
+        pageContext.mounted &&
+        ModalRoute.isCurrentOf(pageContext) == true) {
+      Navigator.of(pageContext).pop(scan);
+    }
   }
 
   Future<void> _showCategoryRules() async {
@@ -762,7 +818,8 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     }
   }
 
-  Future<bool> _openRuleEditor(MailRule rule, RuleSample sample) async {
+  Future<void> _openRuleEditor(MailRule rule) async {
+    final sample = rule.sample;
     final updated = await Navigator.of(context).push<MailRule>(
       MaterialPageRoute(
         builder: (_) => RuleEditorPage(
@@ -773,9 +830,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
         ),
       ),
     );
-    if (updated == null || !mounted) return false;
-    _notice('Rule updated.');
-    return true;
+    if (updated != null && mounted) _notice('Rule updated.');
   }
 
   Future<void> _removeRule(MailRule rule) async {
@@ -927,31 +982,19 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _captureTransactions() async {
-    final account = _account;
-    if (account == null || _rules.isEmpty || _captureProgress != null) return;
-    final today = DateUtils.dateOnly(DateTime.now());
-    final range = await showDateRangePicker(
-      context: context,
-      firstDate: DateTime(1),
-      lastDate: today,
-      initialDateRange: DateTimeRange(
-        start: DateTime(today.year, today.month),
-        end: today,
-      ),
-      helpText: 'Email sent date range',
-      saveText: 'Capture',
-    );
+  Future<void> _captureTransactions(_MailboxScan scan) async {
+    final (account: account, range: range) = scan;
     final categorySettings = _categorySettings;
-    if (range == null ||
-        !mounted ||
-        _account != account ||
-        categorySettings == null) {
+    if (_captureProgress != null ||
+        _rules.isEmpty ||
+        categorySettings == null ||
+        !_accounts.contains(account)) {
       return;
     }
 
     final rules = List.of(_rules);
     final elapsed = Stopwatch()..start();
+    AppLog.debug('capture.requested', {'mailboxes': _accounts.length});
     AppLog.info('capture.started', {'rules': rules.length});
     var progress = const CaptureProgress(stage: 'Waiting for mailbox sync…');
     setState(() => _captureProgress = progress);
@@ -995,10 +1038,9 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     }
     if (!mounted) return;
     setState(() => _captureProgress = null);
-    final summary = failure == null && progress.total == 0
-        ? 'No emails were sent in this date range.'
-        : 'Saved ${progress.saved} · Already saved ${progress.duplicates}'
-              ' · Skipped ${progress.skipped}';
+    final summary = progress.saved == 1
+        ? '1 transaction added'
+        : '${progress.saved} transactions added';
     _notice(
       failure == null ? summary : '$failure\n$summary',
       error: failure != null,
@@ -1021,7 +1063,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     );
     if (account == null || !mounted) return;
     AppLog.info('mailbox.connected');
-    setState(() => _accounts = [..._accounts, account]);
+    _setInboxState(() => _accounts = [..._accounts, account]);
     _notice('Mailbox connected.');
     if (widget.androidSync) unawaited(_scheduleAndroidSync());
     await _switchMailbox(account);
@@ -1050,7 +1092,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     if (confirmed != true || !mounted) return;
     try {
       // Remove it from future sync runs before waiting for the current run.
-      setState(() {
+      _setInboxState(() {
         _opening = true;
         _request++;
         _accounts = _accounts.where((item) => item.id != account.id).toList();
@@ -1071,7 +1113,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
       }
     } finally {
       if (mounted) {
-        setState(() => _opening = false);
+        _setInboxState(() => _opening = false);
         if (widget.androidSync) unawaited(_updateInboxFromCache());
       }
     }
@@ -1096,8 +1138,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     if (_captureProgress case final progress?) {
       return _captureScreen(progress);
     }
-    final menuAvailable =
-        _categorySettings != null && !_opening && !_writingTransactions;
+    final menuAvailable = _categorySettings != null && !_writingTransactions;
     // The header stays outside the drawer and its scrim.
     return ScrollNotificationObserver(
       child: Column(
@@ -1152,38 +1193,25 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     body: Center(
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 760),
-        child: switch (_tab) {
-          _HomeTab.inbox => _inboxView(),
-          _HomeTab.transactions => TransactionsView(
-            transactions: _transactions,
-            selectedMonth: _selectedTransactionMonth,
-            onMonthSelected: (month) =>
-                setState(() => _selectedTransactionMonth = month),
-            onOpenTransaction: _openTransaction,
-            onDeleteTransactions: _deleteTransactions,
-            busy: _writingTransactions,
-            storageError: _storageError,
-          ),
-        },
+        child: _workspaceLoading
+            ? const CircularProgressIndicator(
+                semanticsLabel: 'Loading transactions',
+              )
+            : TransactionsView(
+                transactions: _transactions,
+                selectedMonth: _selectedTransactionMonth,
+                onMonthSelected: (month) =>
+                    setState(() => _selectedTransactionMonth = month),
+                onOpenTransaction: _openTransaction,
+                onDeleteTransactions: _deleteTransactions,
+                onConnectMailbox:
+                    _accounts.isEmpty && _storageError == null && !_opening
+                    ? _addMailbox
+                    : null,
+                busy: _writingTransactions,
+                storageError: _storageError,
+              ),
       ),
-    ),
-    bottomNavigationBar: NavigationBar(
-      selectedIndex: _tab.index,
-      onDestinationSelected: _opening || _writingTransactions
-          ? null
-          : (index) => _selectTab(_HomeTab.values[index]),
-      destinations: const [
-        NavigationDestination(
-          icon: Icon(Icons.inbox_outlined),
-          selectedIcon: Icon(Icons.inbox),
-          label: 'Inbox',
-        ),
-        NavigationDestination(
-          icon: Icon(Icons.receipt_long_outlined),
-          selectedIcon: Icon(Icons.receipt_long),
-          label: 'Transactions',
-        ),
-      ],
     ),
   );
 
@@ -1220,14 +1248,6 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
         ],
       ),
       actions: [
-        if (_tab == _HomeTab.inbox)
-          IconButton(
-            onPressed: _account == null || _loading || _opening
-                ? null
-                : _refresh,
-            icon: const Icon(Icons.refresh),
-            tooltip: 'Refresh inbox',
-          ),
         Padding(
           padding: const EdgeInsets.only(right: 12),
           child: PopupMenuButton<ThemeMode>(
@@ -1268,7 +1288,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     return PopScope(
       canPop: false,
       child: Scaffold(
-        appBar: AppBar(title: const Text('Capture transactions')),
+        appBar: AppBar(title: const Text('Scan mailbox')),
         body: SafeArea(
           child: Center(
             child: ConstrainedBox(
@@ -1311,133 +1331,144 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     );
   }
 
-  Widget _inboxView() {
+  Widget _inboxView() => SafeArea(
+    top: false,
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _inboxHeader(),
+        Expanded(child: _inboxMessages()),
+      ],
+    ),
+  );
+
+  Widget _inboxHeader() {
     final textTheme = Theme.of(context).textTheme;
-    final editing = _ruleAwaitingSample;
     final hasMailbox = _account != null;
     final searchDates = _search.dates;
-    return ListView(
-      padding: const EdgeInsets.fromLTRB(20, 10, 20, 20),
-      children: [
-        Row(
-          children: [
-            Expanded(
-              child: Text(
-                'Inbox',
-                style: textTheme.headlineMedium?.copyWith(
-                  fontWeight: FontWeight.w700,
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(20, 10, 20, 8),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (hasMailbox) ...[
+            Row(
+              children: [
+                Expanded(
+                  child: DropdownMenu<String>(
+                    key: ValueKey(_account?.id),
+                    leadingIcon: const Icon(Icons.mail_outline),
+                    initialSelection: _account?.id,
+                    expandedInsets: EdgeInsets.zero,
+                    inputDecorationTheme: const InputDecorationThemeData(
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.all(Radius.circular(999)),
+                      ),
+                    ),
+                    label: const Text('Mailbox'),
+                    enabled: !_opening,
+                    onSelected: (id) {
+                      final mailbox = _accounts
+                          .where((item) => item.id == id)
+                          .firstOrNull;
+                      if (mailbox != null) unawaited(_switchMailbox(mailbox));
+                    },
+                    dropdownMenuEntries: [
+                      for (final account in _accounts)
+                        DropdownMenuEntry(
+                          value: account.id,
+                          label: '${account.username} · ${account.host}',
+                        ),
+                    ],
+                  ),
                 ),
-              ),
+                const SizedBox(width: 8),
+                IconButton(
+                  tooltip: 'Disconnect mailbox',
+                  onPressed: _opening ? null : _disconnectMailbox,
+                  icon: const Icon(Icons.link_off),
+                ),
+              ],
             ),
-            FilledButton.tonalIcon(
-              onPressed: _opening ? null : _addMailbox,
-              icon: const Icon(Icons.add, size: 19),
-              label: const Text('Add mailbox'),
-            ),
+            const SizedBox(height: 12),
           ],
-        ),
-        if (hasMailbox) ...[
-          const SizedBox(height: 16),
           Row(
             children: [
+              if (hasMailbox) ...[
+                Expanded(
+                  child: Align(
+                    alignment: AlignmentDirectional.centerStart,
+                    child: OutlinedButton.icon(
+                      onPressed: _loading || _opening ? null : _editInboxSearch,
+                      icon: const Icon(Icons.search),
+                      label: const Text('Search emails'),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+              ],
               Expanded(
-                child: DropdownMenu<String>(
-                  key: ValueKey(_account?.id),
-                  leadingIcon: const Icon(Icons.mail_outline),
-                  initialSelection: _account?.id,
-                  expandedInsets: EdgeInsets.zero,
-                  label: const Text('Mailbox'),
-                  enabled: !_opening,
-                  onSelected: (id) {
-                    final mailbox = _accounts
-                        .where((item) => item.id == id)
-                        .firstOrNull;
-                    if (mailbox != null) unawaited(_switchMailbox(mailbox));
-                  },
-                  dropdownMenuEntries: [
-                    for (final account in _accounts)
-                      DropdownMenuEntry(
-                        value: account.id,
-                        label: '${account.username} · ${account.host}',
-                      ),
-                  ],
+                child: Align(
+                  alignment: AlignmentDirectional.centerEnd,
+                  child: FilledButton.tonalIcon(
+                    onPressed: _opening ? null : _addMailbox,
+                    icon: const Icon(Icons.add, size: 19),
+                    label: const Text('Add mailbox'),
+                  ),
                 ),
-              ),
-              IconButton(
-                tooltip: 'Disconnect mailbox',
-                onPressed: _opening ? null : _disconnectMailbox,
-                icon: const Icon(Icons.link_off),
               ),
             ],
           ),
-          const SizedBox(height: 12),
-          Wrap(
-            spacing: 8,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: [
-              OutlinedButton.icon(
-                onPressed: _loading || _opening ? null : _editInboxSearch,
-                icon: const Icon(Icons.search),
-                label: const Text('Search emails'),
-              ),
-              if (!_search.isEmpty)
-                TextButton(
-                  onPressed: _loading || _opening
-                      ? null
-                      : () => _applyInboxSearch(const InboxSearch()),
-                  child: const Text('Clear search'),
+          if (hasMailbox && !_search.isEmpty)
+            Row(
+              children: [
+                Expanded(
+                  flex: 2,
+                  child: Text(
+                    [
+                      if (_search.sender.isNotEmpty) _search.sender,
+                      if (_search.subject.isNotEmpty) '“${_search.subject}”',
+                      if (searchDates != null)
+                        formatInboxDateRange(context, searchDates),
+                    ].join(' · '),
+                    maxLines: 2,
+                    overflow: TextOverflow.ellipsis,
+                    style: textTheme.bodySmall,
+                  ),
                 ),
-            ],
-          ),
-          if (!_search.isEmpty)
-            Text(
-              [
-                if (_search.sender.isNotEmpty) _search.sender,
-                if (_search.subject.isNotEmpty) '“${_search.subject}”',
-                if (searchDates != null)
-                  formatInboxDateRange(context, searchDates),
-              ].join(' · '),
-              style: textTheme.bodySmall,
+                const SizedBox(width: 8),
+                Flexible(
+                  child: Align(
+                    alignment: AlignmentDirectional.centerEnd,
+                    child: TextButton(
+                      onPressed: _loading || _opening
+                          ? null
+                          : () => _applyInboxSearch(const InboxSearch()),
+                      child: const Text('Clear search'),
+                    ),
+                  ),
+                ),
+              ],
             ),
-          if (editing == null) ...[
-            const SizedBox(height: 12),
-            Align(
-              alignment: Alignment.centerLeft,
-              child: FilledButton.tonalIcon(
-                onPressed: _loading || _opening || _rules.isEmpty
-                    ? null
-                    : _captureTransactions,
-                icon: const Icon(Icons.receipt_long_outlined),
-                label: const Text('Capture transactions'),
+          if (_loading && hasMailbox)
+            Semantics(
+              liveRegion: true,
+              child: Text(
+                _search.isEmpty ? 'Loading inbox…' : 'Searching emails…',
               ),
             ),
-            if (_rules.isEmpty)
-              const Text(
-                'Open an email and select Create rule to start capturing transactions.',
-              ),
-          ],
+          if (_loading || _opening) const LinearProgressIndicator(),
         ],
-        const SizedBox(height: 18),
-        if (editing != null) ...[
-          Text(
-            'Select the original email from ${editing.sender} to edit this rule.',
-          ),
-          Align(
-            alignment: Alignment.centerRight,
-            child: TextButton(
-              onPressed: _opening ? null : _returnToEmailRules,
-              child: const Text('Cancel email selection'),
-            ),
-          ),
-        ],
-        if (_loading && hasMailbox)
-          Semantics(
-            liveRegion: true,
-            child: Text(
-              _search.isEmpty ? 'Loading inbox…' : 'Searching emails…',
-            ),
-          ),
-        if (_loading || _opening) const LinearProgressIndicator(),
+      ),
+    );
+  }
+
+  Widget _inboxMessages() {
+    final textTheme = Theme.of(context).textTheme;
+    final hasMailbox = _account != null;
+    return ListView(
+      padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
+      children: [
         if (!_loading && !hasMailbox)
           const _Empty(
             icon: Icons.mail_outline,
@@ -1491,10 +1522,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
                   Icons.chevron_right,
                   color: Theme.of(context).colorScheme.primary,
                 ),
-                enabled:
-                    !_opening &&
-                    !_loading &&
-                    (editing == null || editing.sender == header.sender),
+                enabled: !_opening && !_loading,
                 onTap: () => _openMessage(header),
               ),
           ]),
@@ -1524,38 +1552,58 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     );
   }
 
-  Widget _emailRulesList(
-    List<MailRule> rules, {
-    required ValueChanged<MailRule> onEdit,
-    required ValueChanged<MailRule> onDelete,
-  }) => ListView(
+  Widget _emailRulesList({required VoidCallback onScan}) => ListView(
     padding: const EdgeInsets.fromLTRB(20, 10, 20, 20),
     children: [
-      if (rules.isEmpty)
+      Wrap(
+        spacing: 8,
+        runSpacing: 8,
+        children: [
+          FilledButton.icon(
+            onPressed: _opening ? null : _showInbox,
+            icon: const Icon(Icons.add),
+            label: const Text('Create & test rules'),
+          ),
+          FilledButton.tonalIcon(
+            onPressed: _opening || _accounts.isEmpty || _rules.isEmpty
+                ? null
+                : onScan,
+            icon: const Icon(Icons.manage_search),
+            label: const Text('Scan mailbox'),
+          ),
+        ],
+      ),
+      const SizedBox(height: 12),
+      if (_accounts.isEmpty && _rules.isNotEmpty)
+        const Padding(
+          padding: EdgeInsets.only(bottom: 12),
+          child: Text('Connect a mailbox to scan it.'),
+        ),
+      if (_rules.isEmpty)
         const _Empty(
           icon: Icons.rule_folder_outlined,
           title: 'No rules yet',
-          description: 'Open an email from the inbox and select Create rule.',
+          description: 'Choose a sample email to create your first rule.',
         )
       else
         _panel([
-          for (final rule in rules)
+          for (final rule in _rules)
             ListTile(
               leading: const Icon(Icons.rule),
               title: Text(rule.name),
               subtitle: Text(rule.sender),
-              onTap: () => onEdit(rule),
+              onTap: () => _openRuleEditor(rule),
               trailing: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
                   IconButton(
                     tooltip: 'Edit ${rule.name}',
-                    onPressed: () => onEdit(rule),
+                    onPressed: () => _openRuleEditor(rule),
                     icon: const Icon(Icons.edit_outlined),
                   ),
                   IconButton(
                     tooltip: 'Delete ${rule.name}',
-                    onPressed: () => onDelete(rule),
+                    onPressed: () => _removeRule(rule),
                     icon: const Icon(Icons.delete_outline),
                   ),
                 ],
@@ -1583,6 +1631,97 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
       ],
     ),
   );
+}
+
+class _ScanMailboxDialog extends StatefulWidget {
+  const _ScanMailboxDialog({
+    required this.accounts,
+    required this.initialAccount,
+  });
+
+  final List<MailboxAccount> accounts;
+  final MailboxAccount initialAccount;
+
+  @override
+  State<_ScanMailboxDialog> createState() => _ScanMailboxDialogState();
+}
+
+class _ScanMailboxDialogState extends State<_ScanMailboxDialog> {
+  late MailboxAccount _account = widget.initialAccount;
+  late final _today = DateUtils.dateOnly(DateTime.now());
+  late var _range = DateTimeRange(
+    start: DateTime(_today.year, _today.month),
+    end: _today,
+  );
+
+  Future<void> _chooseDates() async {
+    final range = await showDateRangePicker(
+      context: context,
+      firstDate: DateTime(1),
+      lastDate: _today,
+      initialDateRange: _range,
+      helpText: 'Email sent date range',
+      saveText: 'Apply',
+      confirmText: 'Apply',
+    );
+    if (mounted && range != null) setState(() => _range = range);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final dates = MaterialLocalizations.of(context);
+    return AlertDialog(
+      title: const Text('Scan mailbox'),
+      scrollable: true,
+      content: SizedBox(
+        width: 360,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            DropdownMenu<MailboxAccount>(
+              leadingIcon: const Icon(Icons.mail_outline),
+              initialSelection: widget.initialAccount,
+              expandedInsets: EdgeInsets.zero,
+              label: const Text('Mailbox'),
+              selectOnly: true,
+              onSelected: (account) {
+                if (account != null) _account = account;
+              },
+              dropdownMenuEntries: [
+                for (final account in widget.accounts)
+                  DropdownMenuEntry(
+                    value: account,
+                    label: '${account.username} · ${account.host}',
+                  ),
+              ],
+            ),
+            const SizedBox(height: 16),
+            OutlinedButton.icon(
+              onPressed: _chooseDates,
+              icon: const Icon(Icons.date_range_outlined),
+              label: const Text('Email sent date range'),
+            ),
+            Text(
+              '${dates.formatMediumDate(_range.start)} – '
+              '${dates.formatMediumDate(_range.end)}',
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: () =>
+              Navigator.of(context).pop((account: _account, range: _range)),
+          child: const Text('Scan'),
+        ),
+      ],
+    );
+  }
 }
 
 class _Empty extends StatelessWidget {

@@ -4,27 +4,27 @@ Standalone Flutter test app for turning bank and wallet emails into structured t
 
 ## Try the rule workflow
 
-1. Connect a mailbox and open a bank or wallet receipt from your inbox.
-2. Select **Create rule** and choose **Debit** or **Credit**. Long-press to label the amount and merchant, and optionally the payment instrument. Select just the amount, such as `1,250.50` from `INR 1,250.50`. Mark changing text such as a reference number as **Ignore text**.
-3. Save the rule. Open another receipt and choose **Test rules** to check what it extracts. **Save transaction** writes one record to SQLite per matching email.
+1. From the **App menu**, open **Email rules** and select **Create & test rules**. In the Inbox, open a bank or wallet receipt to preview its email.
+2. Select **Create rule** in the email preview and choose **Debit** or **Credit**. Long-press to label the amount and merchant, and optionally the payment instrument. Select just the amount, such as `1,250.50` from `INR 1,250.50`. Mark changing text such as a reference number as **Ignore text**.
+3. Save the rule to return to **Email rules**. To check what it extracts, open the Inbox again with **Create & test rules**, open another receipt, and choose **Test rules**. **Save transaction** writes one record to SQLite per matching email.
 
-Use **Rules → Edit** to reopen the original email and change its labels or ignored text. Rules created before the app saved email samples ask you to select the original message in the inbox once. Saving changes keeps the existing rule and stores the sample on the device.
+Use **Edit** on a rule in **Email rules** to open its stored email and change its labels or ignored text.
 
 **Transaction date** and **Transaction time** are optional labels. An invalid selection shows a warning on its label and uses the corresponding part of the email's sent timestamp when saving a transaction. Cointrail reads ambiguous numeric dates as day-first. A valid transaction time uses its explicit offset when supplied and the device's time zone otherwise.
 
-## Capture and view transactions
+## Scan mailboxes and view transactions
 
-In **Inbox**, select a connected mailbox and choose **Capture transactions**. Pick an inclusive range of email sent dates. Cointrail searches the mailbox for that period and shows its progress while applying your rules. Rules can assign a different transaction date from the email body. Repeating a capture preserves existing entries and saves any missing matches.
+In **Email rules**, choose **Scan mailbox**, select a connected mailbox and an inclusive range of email sent dates, and start the scan. Cointrail shows its progress while applying your rules, then returns to **Transactions** and reports how many entries were added. Rules can assign a different transaction date from the email body. Repeating a scan preserves existing entries and saves any missing matches.
 
-In **Transactions**, select a month and year to see entries grouped by device-local date. The total beside each date sums its debits. Credits remain visible in the list. Amounts are stored as exact hundredths and displayed to two decimal places. Use the delete button beside a transaction to remove its local record. You can capture it again from its email.
+**Transactions** is the home screen. Select a month and year to see entries grouped by device-local date. The total beside each date sums its debits. Credits remain visible in the list. Amounts are stored as exact hundredths and displayed to two decimal places. Use the delete button beside a transaction to remove its local record. You can capture it again from its email.
 
 ## Connect a mailbox
 
-Choose **Add mailbox** and enter its IMAP hostname, TLS port (usually 993), username, and password or provider-issued app password. The prototype supports read-only INBOX access over implicit TLS. Providers or accounts that require OAuth-only IMAP sign-in need a separate sign-in integration. Credentials are stored in Android Keystore-backed storage or iOS Keychain. Rules and saved transactions stay in the app's local SQLite database.
+Choose **Connect mailbox** on **Transactions** when no mailbox is connected, or **Add mailbox** in the Inbox. Enter the IMAP hostname, TLS port (usually 993), username, and password or provider-issued app password. The prototype supports read-only INBOX access over implicit TLS. Providers or accounts that require OAuth-only IMAP sign-in need a separate sign-in integration. Credentials are stored in Android Keystore-backed storage or iOS Keychain. Rules and saved transactions stay in the app's local SQLite database.
 
 For Gmail, use `imap.gmail.com` on port `993`, your full email address, and a [Google app password](https://support.google.com/accounts/answer/185833). App passwords require 2-Step Verification and may be unavailable on some accounts.
 
-Existing messages can be paged and tested manually. On Android, Cointrail requests a sync on launch, on resume, and on refresh. WorkManager also schedules a background check every 15 minutes when a network is available. Android decides when a scheduled check can run. The Inbox displays cached headers from the last successful check, including emails that produced no transaction. On iOS, live sync checks about every five minutes while the app is active, as well as on launch, resume, and refresh.
+In the Inbox, you can switch or disconnect mailboxes, search and page through messages, and use **Refresh inbox** to reload the list and request a sync. On Android, Cointrail also requests a sync on launch and resume. WorkManager schedules a background check every 15 minutes when a network is available. Android decides when a scheduled check can run. The Inbox displays cached headers from the last successful check, including emails that produced no transaction. On iOS, live sync checks about every five minutes while the app is active, as well as on launch, resume, and refresh.
 
 Cointrail compares new messages with rules for that sender and saves the first matching rule with the most fixed text. If two rules have equal amounts of fixed text, a stable rule ID breaks the tie. The raw message's SHA-256 hash is the transaction's primary key. The prototype limits individual messages to 10 MiB.
 
@@ -106,6 +106,6 @@ adb -s <device-id> logcat -s CointrailSync:I flutter:I CointrailStorage:E
 
 For automatic Android sync, `CointrailSync` logs scheduling requests, whether an app or scheduled request started or joined a run, and retry decisions. `sync.worker_completed` reports mailbox counts, recent-sync skips, failures, and duration. In a debug build, look for `sync.headers_fetched`, `sync.inbox_indexed`, and `inbox.cached_page_loaded` to trace header downloads and Inbox updates. These events contain aggregate counts and timings.
 
-In a debug build, run **Capture transactions** and filter for `capture.rule_evaluated` and `capture.message_outcome`. These events include the email sender, subject, and sent date when available. They report attempted rules and explain whether the email was saved, already saved, skipped, or failed. They omit message bodies and captured transaction values.
+In a debug build, run **Scan mailbox** and filter for `capture.rule_evaluated` and `capture.message_outcome`. These events include the email sender, subject, and sent date when available. They report attempted rules and explain whether the email was saved, already saved, skipped, or failed. They omit message bodies and captured transaction values.
 
 In a debug build, tap **Test rules** and filter for `rules.test_`. Each test run gets a `run` number. The `ruleId` matches the permanent ID shown on the **Edit rule** page, and `ruleName` shows the rule's current name. A failed template block reports the expected literal text from the saved rule or the expected field name, nearby field labels, and the email line reached by the matching prefix. The trace also reports rejected fields, invalid timestamps, timestamp fallbacks, and the final result for each rule.

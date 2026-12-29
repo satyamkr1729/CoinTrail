@@ -54,13 +54,6 @@ void main() {
       expect(values, isNotNull, reason: timestamp);
       expect(values!.transactionDate, date, reason: timestamp);
       expect(values.transactionTime, time, reason: timestamp);
-      final marks = restored.recoverMarks(message)!;
-      final captured = {
-        for (final mark in marks)
-          mark.field: message.body.substring(mark.start, mark.end),
-      };
-      expect(captured[RuleField.transactionDate], date, reason: timestamp);
-      expect(captured[RuleField.transactionTime], time, reason: timestamp);
     }
   });
 
@@ -92,7 +85,7 @@ void main() {
     final restored = MailRule.fromJson(
       jsonDecode(jsonEncode(original)) as Map<String, dynamic>,
     );
-    expect(restored.sample?.message.header.sentOffsetMinutes, 330);
+    expect(restored.sample.message.header.sentOffsetMinutes, 330);
 
     final store = _RecordingStore();
     final workspace = MailWorkspace(store);
@@ -179,9 +172,9 @@ void main() {
     final restored = MailRule.fromJson(
       jsonDecode(jsonEncode(rule)) as Map<String, dynamic>,
     );
-    expect(restored.sample?.message.hash, sample.hash);
-    expect(restored.sample?.message.body, sample.body);
-    expect(restored.sample?.marks.map((mark) => mark.field), [
+    expect(restored.sample.message.hash, sample.hash);
+    expect(restored.sample.message.body, sample.body);
+    expect(restored.sample.marks.map((mark) => mark.field), [
       RuleField.amount,
       RuleField.merchant,
       RuleField.instrument,
@@ -207,7 +200,7 @@ void main() {
   });
 
   test(
-    'An older rule recovers labels from the original and keeps its ID on edit',
+    'Editing a stored rule retains its ID and requires its original email',
     () {
       final northstar = demoMessages.first;
       final metro = demoMessages[1];
@@ -220,32 +213,24 @@ void main() {
           mark(northstar.body, '•• 4821', RuleField.instrument),
         ],
       );
-      final legacy = MailRule.fromJson(original.toJson()..remove('sample'));
-      expect(legacy.sample, isNull);
-      expect(legacy.recoverMarks(metro), isNull);
-
-      final recovered = legacy.recoverMarks(northstar)!;
-      expect(
-        recovered.map((mark) => northstar.body.substring(mark.start, mark.end)),
-        ['280.00', 'Northstar Coffee', '•• 4821'],
-      );
+      final restored = MailRule.fromJson(original.toJson());
       final updated = MailRule.fromSample(
-        name: 'Card payments',
-        sample: northstar,
+        name: 'Updated card payments',
+        sample: restored.sample.message,
         marks: [
-          ...recovered,
+          ...restored.sample.marks,
           mark(northstar.body, 'HB-10494', RuleField.ignore),
         ],
-        previous: legacy,
+        previous: restored,
       );
-      expect(updated.id, legacy.id);
+      expect(updated.id, original.id);
       expect(updated.match(metro)?.merchant, 'Metro Market');
-      expect(updated.sample?.message.hash, northstar.hash);
+      expect(updated.sample.message.hash, northstar.hash);
       expect(
         () => MailRule.fromSample(
           name: updated.name,
           sample: metro,
-          marks: recovered,
+          marks: updated.sample.marks,
           previous: updated,
         ),
         throwsFormatException,
