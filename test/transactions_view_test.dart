@@ -40,6 +40,8 @@ Future<void> _pumpView(
   VoidCallback? onAdd,
   ValueChanged<SavedTransaction>? onOpen,
   Future<bool> Function(List<SavedTransaction>)? onDelete,
+  Future<bool> Function(List<SavedTransaction>, TransactionCategory)?
+  onChangeCategories,
   VoidCallback? onConnectMailbox,
   bool busy = false,
 }) async {
@@ -59,6 +61,8 @@ Future<void> _pumpView(
             onAddTransaction: onAdd ?? () {},
             onOpenTransaction: onOpen ?? (_) {},
             onDeleteTransactions: onDelete ?? (_) async => false,
+            onChangeTransactionCategories:
+                onChangeCategories ?? (_, _) async => false,
             onConnectMailbox: onConnectMailbox,
             busy: busy,
             now: _now,
@@ -149,11 +153,23 @@ Finder _amount(String hash, String amount) => find.descendant(
   matching: find.text(amount),
 );
 
+final _cancelSelection = find.byTooltip('Cancel');
+final _changeSelectionCategory = find.byTooltip('Change category');
+final _deleteSelection = find.byTooltip('Delete');
 final _selectionPill = find.ancestor(
-  of: find.text('Cancel'),
+  of: _cancelSelection,
   matching: find.byWidgetPredicate(
     (widget) => widget is Material && widget.elevation > 0,
   ),
+);
+final _selectionButtons = find.descendant(
+  of: _selectionPill,
+  matching: find.byType(IconButton),
+);
+
+Finder _categoryOption(String label) => find.descendant(
+  of: find.byType(BottomSheet),
+  matching: find.widgetWithText(ListTile, label),
 );
 
 void main() {
@@ -462,8 +478,7 @@ void main() {
         find.byType(CategoryIcon),
         findsNWidgets(find.byType(ListTile).evaluate().length),
       );
-      expect(find.text('Delete'), findsNothing);
-      expect(find.text('Cancel'), findsNothing);
+      expect(_selectionPill, findsNothing);
     }
 
     await tester.tap(find.text('Bakery'));
@@ -475,7 +490,20 @@ void main() {
     await tester.pumpAndSettle();
     expect(checked(), unorderedEquals([true, false]));
     expect(find.byType(CategoryIcon), findsNothing);
-    expect(find.text('Delete'), findsOneWidget);
+    expect(_cancelSelection, findsOneWidget);
+    expect(_changeSelectionCategory, findsOneWidget);
+    expect(_deleteSelection, findsOneWidget);
+    expect(find.text('Cancel'), findsNothing);
+    expect(find.text('Change category'), findsNothing);
+    expect(find.text('Delete'), findsNothing);
+    expect(
+      tester.getCenter(_cancelSelection).dx,
+      lessThan(tester.getCenter(_changeSelectionCategory).dx),
+    );
+    expect(
+      tester.getCenter(_changeSelectionCategory).dx,
+      lessThan(tester.getCenter(_deleteSelection).dx),
+    );
     expect(find.textContaining('selected'), findsNothing);
     await tester.tap(find.text('Bakery'));
     await tester.pumpAndSettle();
@@ -488,16 +516,11 @@ void main() {
     expect(opened, ['Bakery']);
     expect(checked(), [true, true]);
 
-    await tester.tap(find.text('Delete'));
+    await tester.tap(_deleteSelection);
     await tester.pump();
-    final buttons = tester.widgetList<ButtonStyleButton>(
-      find.descendant(
-        of: _selectionPill,
-        matching: find.bySubtype<ButtonStyleButton>(),
-      ),
-    );
-    expect(buttons, hasLength(2));
-    expect(buttons.map((button) => button.enabled), everyElement(isFalse));
+    final buttons = tester.widgetList<IconButton>(_selectionButtons);
+    expect(buttons, hasLength(3));
+    expect(buttons.map((button) => button.onPressed), everyElement(isNull));
     await tester.tap(find.text('Bakery'));
     await tester.pump();
     expect(checked(), [true, true]);
@@ -508,7 +531,7 @@ void main() {
     ]);
     expect(checked(), [true, true]);
 
-    await tester.tap(find.text('Cancel'));
+    await tester.tap(_cancelSelection);
     await tester.pumpAndSettle();
     expectNoSelection();
 
@@ -516,7 +539,7 @@ void main() {
     deletion = Completer<bool>()..complete(true);
     await tester.longPress(find.text('Market'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Delete'));
+    await tester.tap(_deleteSelection);
     await tester.pumpAndSettle();
     expect(attempts.last, {'Market'});
     expect(find.text('Market'), findsNothing);
@@ -525,6 +548,122 @@ void main() {
     await _choose(tester, 'Filter by date', 'Current month');
     expect(find.text('Bakery'), findsOneWidget);
     expect(find.text('Grocer'), findsOneWidget);
+  });
+
+  testWidgets('Changes the category for the selected rows and allows retry', (
+    tester,
+  ) async {
+    final attempts = <(Set<String>, TransactionCategory)>[];
+    var change = Completer<bool>();
+    final exits = _recordAppExits(tester);
+    await _pumpView(
+      tester,
+      [
+        _transaction('Bakery', _now, 100),
+        _transaction('Grocer', _now, 200),
+        _transaction('Market', _now, 300),
+      ],
+      onChangeCategories: (selection, category) {
+        attempts.add((selection.map((item) => item.hash).toSet(), category));
+        return change.future;
+      },
+    );
+
+    Future<void> pickGroceries() async {
+      await tester.tap(_changeSelectionCategory);
+      await tester.pumpAndSettle();
+      expect(find.text('Change category'), findsOneWidget);
+      final groceries = _categoryOption('Groceries');
+      expect(
+        find.descendant(of: groceries, matching: find.byType(CategoryIcon)),
+        findsOneWidget,
+      );
+      await tester.tap(groceries);
+      await tester.pumpAndSettle();
+      expect(find.byType(BottomSheet), findsNothing);
+    }
+
+    await tester.longPress(find.text('Bakery'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Grocer'));
+    await tester.pumpAndSettle();
+    await pickGroceries();
+    expect(attempts, hasLength(1));
+    expect(attempts.single.$1, unorderedEquals(['Bakery', 'Grocer']));
+    expect(attempts.single.$2, TransactionCategory.groceries);
+    expect(
+      tester
+          .widgetList<IconButton>(_selectionButtons)
+          .map((button) => button.onPressed),
+      everyElement(isNull),
+    );
+
+    await _goBack(tester);
+    expect(exits, isEmpty);
+    expect(_selectionPill, findsOneWidget);
+    change.complete(false);
+    await tester.pumpAndSettle();
+    expect(_selectionPill, findsOneWidget);
+
+    change = Completer<bool>();
+    await pickGroceries();
+    expect(attempts, hasLength(2));
+    expect(attempts.last.$1, unorderedEquals(['Bakery', 'Grocer']));
+    expect(attempts.last.$2, TransactionCategory.groceries);
+    change.complete(true);
+    await tester.pumpAndSettle();
+    expect(_selectionPill, findsNothing);
+    expect(find.byType(Checkbox), findsNothing);
+  });
+
+  testWidgets('Offers compatible categories and preserves selection on Back', (
+    tester,
+  ) async {
+    final attempts = <TransactionCategory>[];
+    await _pumpView(
+      tester,
+      [
+        _transaction('Bakery', _now, 100),
+        _transaction(
+          'Employer',
+          _now,
+          200,
+          direction: TransactionDirection.credit,
+        ),
+      ],
+      onChangeCategories: (selection, category) async {
+        attempts.add(category);
+        return true;
+      },
+    );
+    await tester.longPress(find.text('Bakery'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Employer'));
+    await tester.pumpAndSettle();
+    await tester.tap(_changeSelectionCategory);
+    await tester.pumpAndSettle();
+
+    expect(_categoryOption('Others'), findsOneWidget);
+    expect(_categoryOption('Groceries'), findsNothing);
+    expect(_categoryOption('Salary'), findsNothing);
+    await _goBack(tester);
+    expect(find.byType(BottomSheet), findsNothing);
+    expect(attempts, isEmpty);
+    expect(
+      tester
+          .widgetList<Checkbox>(find.byType(Checkbox))
+          .map((checkbox) => checkbox.value),
+      everyElement(isTrue),
+    );
+
+    await tester.tap(find.text('Bakery'));
+    await tester.pumpAndSettle();
+    await tester.tap(_changeSelectionCategory);
+    await tester.pumpAndSettle();
+    expect(_categoryOption('Salary'), findsOneWidget);
+    expect(_categoryOption('Refunds'), findsOneWidget);
+    expect(_categoryOption('Others'), findsOneWidget);
+    expect(_categoryOption('Groceries'), findsNothing);
   });
 
   testWidgets('Clears the selection when the search or a filter changes', (
@@ -542,7 +681,7 @@ void main() {
       await change();
       expect(find.text('Bakery'), findsOneWidget);
       expect(find.byType(Checkbox), findsNothing);
-      expect(find.text('Delete'), findsNothing);
+      expect(_selectionPill, findsNothing);
     }
   });
 
@@ -567,8 +706,7 @@ void main() {
 
     await _goBack(tester);
     expect(find.byType(Checkbox), findsNothing);
-    expect(find.text('Cancel'), findsNothing);
-    expect(find.text('Delete'), findsNothing);
+    expect(_selectionPill, findsNothing);
     expect(exits, isEmpty);
     expect(
       logs.single,
@@ -588,7 +726,7 @@ void main() {
     ], onDelete: (_) => deletion.future);
     await tester.longPress(find.text('Bakery'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Delete'));
+    await tester.tap(_deleteSelection);
     await tester.pump();
 
     await _goBack(tester);

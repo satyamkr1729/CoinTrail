@@ -161,7 +161,7 @@ void main() {
     await tester.longPress(find.text('Weekly groceries'));
     await tester.pumpAndSettle();
     await tap(find.text('Bookshop'));
-    await tap(find.text('Delete'));
+    await tap(find.byTooltip('Delete'));
     expect(find.text('Delete 2 transactions?'), findsOneWidget);
     expect(find.text('Remove the selected transactions?'), findsOneWidget);
     await tap(
@@ -170,7 +170,7 @@ void main() {
         matching: find.text('Cancel'),
       ),
     );
-    await tap(find.text('Cancel'));
+    await tap(find.byTooltip('Cancel'));
 
     await tap(find.text('Weekly groceries'));
     await tap(find.text('Delete transaction'));
@@ -281,7 +281,7 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('Grocer'));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Delete'));
+    await tester.tap(find.byTooltip('Delete'));
     await tester.pumpAndSettle();
     expect(find.text('Delete 2 transactions?'), findsOneWidget);
     await tester.tap(
@@ -298,7 +298,7 @@ void main() {
       [true, true],
     );
     expect(transactions, hasLength(2));
-    await tester.tap(find.text('Cancel'));
+    await tester.tap(find.byTooltip('Cancel'));
     await tester.pumpAndSettle();
     expect(find.byType(Checkbox), findsNothing);
 
@@ -471,6 +471,133 @@ void main() {
     expect(find.text('Email body unavailable.'), findsOneWidget);
   });
 
+  testWidgets('Retries and applies a category to the selected transactions', (
+    tester,
+  ) async {
+    tester.view
+      ..devicePixelRatio = 1
+      ..physicalSize = const Size(420, 800);
+    addTearDown(tester.view.reset);
+
+    final now = DateTime.now();
+    final date = DateTime(now.year, now.month, now.day, 12);
+    Map<String, Object?> transaction(String hash, String category) => {
+      'hash': hash,
+      'merchant': 'Bookshop',
+      'amountMinor': 8000,
+      'occurredAtUtcUs': date.microsecondsSinceEpoch,
+      'direction': 'debit',
+      'category': category,
+      'description': 'Description for $hash',
+      'paymentInstrument': 'Card',
+      'captureMetadata': jsonEncode({
+        'subject': 'Receipt',
+        'sender': 'bank@example.test',
+        'ruleName': 'Card payment',
+        'ruleId': 'rule-1',
+      }),
+    };
+
+    const selected = ['receipt', 'manual:purchase'];
+    const unselected = 'other-receipt';
+    final original = {
+      selected.first: transaction(selected.first, 'shopping'),
+      selected.last: transaction(selected.last, 'daily_consumables'),
+      unselected: transaction(unselected, 'others'),
+    };
+    final stored = original.map((hash, row) => MapEntry(hash, Map.of(row)));
+    final writes = <Map<String, Object?>>[];
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(CointrailStore.channel, (call) async {
+      switch (call.method) {
+        case 'listValues':
+          return <String>[];
+        case 'listTransactions':
+          return stored.values.toList();
+        case 'updateTransactionCategories':
+          final fields = (call.arguments as Map).cast<String, Object?>();
+          writes.add(fields);
+          if (writes.length == 1) {
+            throw PlatformException(code: 'storage_error');
+          }
+          for (final hash in fields['hashes'] as List) {
+            stored[hash]!['category'] = fields['category'];
+          }
+          return null;
+        default:
+          throw StateError('Unexpected storage request: ${call.method}');
+      }
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(CointrailStore.channel, null),
+    );
+
+    Finder row(String hash) => find.byKey(ValueKey(hash));
+    Finder inRow(String hash, Finder finder) =>
+        find.descendant(of: row(hash), matching: finder);
+    final changeCategory = find.byTooltip('Change category');
+
+    Future<void> chooseGroceries() async {
+      await tester.tap(changeCategory);
+      await tester.pumpAndSettle();
+      final sheet = find.byType(BottomSheet);
+      expect(
+        find.descendant(of: sheet, matching: find.text('Change category')),
+        findsOneWidget,
+      );
+      await tester.tap(
+        find.descendant(of: sheet, matching: find.text('Groceries')),
+      );
+      await tester.pumpAndSettle();
+    }
+
+    await tester.pumpWidget(const MyApp());
+    await tester.pumpAndSettle();
+    await tester.longPress(row(selected.first));
+    await tester.pumpAndSettle();
+    await tester.tap(row(selected.last));
+    await tester.pumpAndSettle();
+    await chooseGroceries();
+
+    expect(writes, hasLength(1));
+    expect(stored, original);
+    expect(inRow(selected.first, find.text('Shopping')), findsOneWidget);
+    expect(
+      inRow(selected.last, find.text('Daily Consumables')),
+      findsOneWidget,
+    );
+    for (final hash in selected) {
+      expect(
+        tester.widget<Checkbox>(inRow(hash, find.byType(Checkbox))).value,
+        isTrue,
+      );
+    }
+    expect(
+      find.textContaining('category could not be changed. Try again.'),
+      findsOneWidget,
+    );
+
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
+    await chooseGroceries();
+
+    expect(writes, hasLength(2));
+    for (final write in writes) {
+      expect(write.keys, unorderedEquals(['hashes', 'category']));
+      expect(write['hashes'], unorderedEquals(selected));
+      expect(write['category'], 'groceries');
+    }
+    expect(changeCategory, findsNothing);
+    expect(find.byType(Checkbox), findsNothing);
+    for (final hash in selected) {
+      expect(stored[hash], {...original[hash]!, 'category': 'groceries'});
+      expect(inRow(hash, find.text('Groceries')), findsOneWidget);
+    }
+    expect(stored[unselected], original[unselected]);
+    expect(inRow(unselected, find.text('Others')), findsOneWidget);
+  });
+
   testWidgets('Closes the dialog and menu on Back before the selection', (
     tester,
   ) async {
@@ -517,7 +644,7 @@ void main() {
 
     void expectSelected() {
       expect(tester.widget<Checkbox>(find.byType(Checkbox)).value, isTrue);
-      expect(find.text('Delete'), findsOneWidget);
+      expect(find.byTooltip('Delete'), findsOneWidget);
       expect(exits, isEmpty);
     }
 
@@ -527,7 +654,7 @@ void main() {
     await tester.pumpAndSettle();
     expectSelected();
 
-    await tester.tap(find.text('Delete'));
+    await tester.tap(find.byTooltip('Delete'));
     await tester.pumpAndSettle();
     expect(find.byType(AlertDialog), findsOneWidget);
     await goBack();
@@ -543,7 +670,7 @@ void main() {
 
     await goBack();
     expect(find.byType(Checkbox), findsNothing);
-    expect(find.text('Delete'), findsNothing);
+    expect(find.byTooltip('Delete'), findsNothing);
     expect(exits, isEmpty);
 
     await goBack();

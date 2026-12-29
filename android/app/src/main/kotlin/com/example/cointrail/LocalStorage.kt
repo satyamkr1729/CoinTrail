@@ -75,6 +75,13 @@ internal class LocalStorage private constructor(context: Context) :
                     updateTransaction(required("hash"), transactionValues(call))
                     null
                 }
+                "updateTransactionCategories" -> {
+                    updateTransactionCategories(
+                        requireNotNull(call.argument<List<String>>("hashes")),
+                        required("category"),
+                    )
+                    null
+                }
                 "readTransactionEmailBody" -> readTransactionEmailBody(required("hash"))
                 "deleteTransactions" -> {
                     deleteTransactions(requireNotNull(call.argument<List<String>>("hashes")))
@@ -185,6 +192,23 @@ internal class LocalStorage private constructor(context: Context) :
 
     private fun updateTransaction(hash: String, values: ContentValues) {
         check(writableDatabase.update("transactions", values, "hash = ?", arrayOf(hash)) == 1)
+    }
+
+    private fun updateTransactionCategories(hashes: List<String>, category: String) {
+        val db = writableDatabase
+        db.beginTransactionNonExclusive()
+        try {
+            db.compileStatement("UPDATE transactions SET category = ? WHERE hash = ?").use { statement ->
+                statement.bindString(1, category)
+                for (hash in hashes) {
+                    statement.bindString(2, hash)
+                    check(statement.executeUpdateDelete() == 1)
+                }
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
     }
 
     private fun readTransactionEmailBody(hash: String): String? {

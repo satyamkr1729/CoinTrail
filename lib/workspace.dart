@@ -301,6 +301,14 @@ class CointrailStore {
   Future<void> updateTransaction(SavedTransaction transaction) => channel
       .invokeMethod<void>('updateTransaction', transaction._editableFields());
 
+  Future<void> updateTransactionCategories(
+    Iterable<String> hashes,
+    TransactionCategory category,
+  ) => channel.invokeMethod<void>('updateTransactionCategories', {
+    'hashes': hashes.toList(),
+    'category': category.id,
+  });
+
   Future<String?> readTransactionEmailBody(String hash) =>
       channel.invokeMethod<String>('readTransactionEmailBody', {'hash': hash});
 

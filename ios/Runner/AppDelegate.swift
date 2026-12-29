@@ -138,6 +138,19 @@ private final class CointrailStorage {
         bindings: editableTransactionFields() + [.text(required("hash"))])
       guard sqlite3_changes(try openDatabase()) == 1 else { throw Failure.database }
       return nil
+    case "updateTransactionCategories":
+      guard let hashes = arguments?["hashes"] as? [String] else { throw Failure.invalidArguments }
+      let category = try required("category")
+      let db = try openDatabase()
+      try inTransaction {
+        for hash in hashes {
+          try execute(
+            "UPDATE transactions SET category = ? WHERE hash = ?",
+            bindings: [.text(category), .text(hash)])
+          guard sqlite3_changes(db) == 1 else { throw Failure.database }
+        }
+      }
+      return nil
     case "readTransactionEmailBody":
       return try withStatement(
         "SELECT email_body FROM transactions WHERE hash = ?", bindings: [.text(required("hash"))]

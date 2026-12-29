@@ -4,6 +4,7 @@ import 'app_log.dart';
 import 'category_icon.dart';
 import 'inbox_search.dart';
 import 'rules.dart';
+import 'transaction_category.dart';
 import 'workspace.dart';
 
 enum TransactionPeriod {
@@ -108,6 +109,7 @@ class TransactionsView extends StatefulWidget {
     required this.onFilterChanged,
     required this.onAddTransaction,
     required this.onOpenTransaction,
+    required this.onChangeTransactionCategories,
     required this.onDeleteTransactions,
     this.onConnectMailbox,
     this.busy = false,
@@ -120,6 +122,8 @@ class TransactionsView extends StatefulWidget {
   final ValueChanged<TransactionFilter> onFilterChanged;
   final VoidCallback onAddTransaction;
   final ValueChanged<SavedTransaction> onOpenTransaction;
+  final Future<bool> Function(List<SavedTransaction>, TransactionCategory)
+  onChangeTransactionCategories;
   final Future<bool> Function(List<SavedTransaction>) onDeleteTransactions;
   final VoidCallback? onConnectMailbox;
   final bool busy;
@@ -133,9 +137,9 @@ class TransactionsView extends StatefulWidget {
 class _TransactionsViewState extends State<TransactionsView> {
   late final _search = TextEditingController(text: widget.filter.query);
   final _selected = <String>{};
-  bool _deleting = false;
+  bool _actingOnSelection = false;
 
-  bool get _busy => widget.busy || _deleting;
+  bool get _busy => widget.busy || _actingOnSelection;
   DateTime get _now => widget.now ?? DateTime.now();
 
   @override
@@ -156,13 +160,61 @@ class _TransactionsViewState extends State<TransactionsView> {
     });
   }
 
-  Future<void> _deleteSelected(List<SavedTransaction> transactions) async {
-    setState(() => _deleting = true);
+  Future<void> _runSelectionAction(Future<bool> Function() action) async {
+    if (_busy) return;
+    setState(() => _actingOnSelection = true);
     try {
-      if (await widget.onDeleteTransactions(transactions)) _selected.clear();
+      if (await action() && mounted) _selected.clear();
     } finally {
-      if (mounted) setState(() => _deleting = false);
+      if (mounted) setState(() => _actingOnSelection = false);
     }
+  }
+
+  Future<bool> _changeSelectedCategory(List<SavedTransaction> selection) async {
+    final directions = selection
+        .map((transaction) => transaction.direction)
+        .toSet();
+    final categories = TransactionCategory.values.where(
+      (category) => directions.every(category.supportsDirection),
+    );
+    FocusScope.of(context).unfocus();
+    AppLog.debug('transactions.category_picker_opened', {
+      'selected': selection.length,
+      'directions': directions.length,
+    });
+    final category = await showModalBottomSheet<TransactionCategory>(
+      context: context,
+      isScrollControlled: true,
+      showDragHandle: true,
+      useSafeArea: true,
+      builder: (context) => SafeArea(
+        top: false,
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.only(bottom: 12),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+                child: Text(
+                  'Change category',
+                  style: Theme.of(context).textTheme.titleLarge,
+                ),
+              ),
+              for (final category in categories)
+                ListTile(
+                  leading: CategoryIcon(category),
+                  title: Text(category.label),
+                  onTap: () => Navigator.of(context).pop(category),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+    if (category == null || !mounted) return false;
+    return widget.onChangeTransactionCategories(selection, category);
   }
 
   void _handleBack(bool didPop, Object? _) {
@@ -242,7 +294,7 @@ class _TransactionsViewState extends State<TransactionsView> {
         .toList();
 
     return PopScope(
-      canPop: selection.isEmpty && !_deleting,
+      canPop: selection.isEmpty && !_actingOnSelection,
       onPopInvokedWithResult: _handleBack,
       child: LayoutBuilder(
         builder: (context, constraints) => Column(
@@ -490,19 +542,34 @@ class _TransactionsViewState extends State<TransactionsView> {
         child: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
-            TextButton(
+            IconButton(
+              tooltip: 'Cancel',
               onPressed: _busy ? null : () => setState(_selected.clear),
-              child: const Text('Cancel'),
+              icon: const Icon(Icons.close),
             ),
             const SizedBox(width: 6),
-            FilledButton.icon(
-              style: FilledButton.styleFrom(
+            IconButton(
+              tooltip: 'Change category',
+              onPressed: _busy
+                  ? null
+                  : () => _runSelectionAction(
+                      () => _changeSelectedCategory(selection),
+                    ),
+              icon: const Icon(Icons.category_outlined),
+            ),
+            const SizedBox(width: 6),
+            IconButton.filled(
+              tooltip: 'Delete',
+              style: IconButton.styleFrom(
                 backgroundColor: colors.error,
                 foregroundColor: colors.onError,
               ),
-              onPressed: _busy ? null : () => _deleteSelected(selection),
+              onPressed: _busy
+                  ? null
+                  : () => _runSelectionAction(
+                      () => widget.onDeleteTransactions(selection),
+                    ),
               icon: const Icon(Icons.delete_outline),
-              label: const Text('Delete'),
             ),
           ],
         ),

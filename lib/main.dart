@@ -15,6 +15,7 @@ import 'mail_content.dart';
 import 'mail_sync.dart';
 import 'rule_editor.dart';
 import 'rules.dart';
+import 'transaction_category.dart';
 import 'transaction_details_page.dart';
 import 'transactions_view.dart';
 import 'workspace.dart';
@@ -953,6 +954,30 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     ],
   );
 
+  Future<bool> _changeTransactionCategories(
+    List<SavedTransaction> transactions,
+    TransactionCategory category,
+  ) async {
+    final hashes = transactions.map((transaction) => transaction.hash).toSet();
+    if (hashes.isEmpty) return false;
+    return _writeTransactions(
+      operation: 'change_category',
+      successEvent: 'transaction.category_changed',
+      write: () {
+        AppLog.debug('transaction.change_category_started', {
+          'count': hashes.length,
+          'categoryId': category.id,
+        });
+        return widget.store.updateTransactionCategories(hashes, category);
+      },
+      apply: () => _transactions = [
+        for (final item in _transactions)
+          hashes.contains(item.hash) ? item.copyWith(category: category) : item,
+      ],
+      errorMessage: 'The selected transactions’ category could not be changed. Try again.',
+    );
+  }
+
   Future<bool> _deleteTransactions(List<SavedTransaction> transactions) async {
     final count = transactions.length;
     if (count == 0 || _writingTransactions) return false;
@@ -1266,6 +1291,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
                     setState(() => _transactionFilter = filter),
                 onAddTransaction: _openAddTransaction,
                 onOpenTransaction: _openTransaction,
+                onChangeTransactionCategories: _changeTransactionCategories,
                 onDeleteTransactions: _deleteTransactions,
                 onConnectMailbox:
                     _accounts.isEmpty && _storageError == null && !_opening
