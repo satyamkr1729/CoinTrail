@@ -328,18 +328,26 @@ class _TransactionsViewState extends State<TransactionsView> {
     );
   }
 
+  static const _searchBorder = OutlineInputBorder(
+    borderRadius: BorderRadius.all(Radius.circular(24)),
+  );
+  static final _idleSearchBorder = _searchBorder.copyWith(
+    borderSide: BorderSide.none,
+  );
+
   Widget _searchField() => TextField(
     controller: _search,
     enabled: !_busy,
     textInputAction: TextInputAction.search,
     onChanged: (query) => _changeFilter(widget.filter.withQuery(query)),
+    onTapOutside: (_) => FocusManager.instance.primaryFocus?.unfocus(),
     decoration: InputDecoration(
-      border: const OutlineInputBorder(
-        borderRadius: BorderRadius.all(Radius.circular(24)),
-      ),
+      border: _searchBorder,
+      enabledBorder: _idleSearchBorder,
+      disabledBorder: _idleSearchBorder,
       hintText: 'Search description or merchant',
       filled: true,
-      fillColor: Theme.of(context).colorScheme.surfaceContainerLow,
+      fillColor: Theme.of(context).colorScheme.surfaceContainerHigh,
       isDense: true,
       prefixIcon: const Icon(Icons.search, size: 20),
       suffixIcon: _search.text.isEmpty
@@ -547,23 +555,23 @@ class _SummaryCard extends StatelessWidget {
         borderRadius: BorderRadius.circular(14),
         side: BorderSide(color: theme.colorScheme.outlineVariant),
       ),
-      child: Padding(
-        padding: const EdgeInsets.all(14),
+      child: Container(
+        constraints: const BoxConstraints(minHeight: 48),
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 4),
         child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisAlignment: MainAxisAlignment.center,
           children: [
             Text(
               label,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
-              style: theme.textTheme.labelLarge,
+              style: theme.textTheme.labelSmall,
             ),
-            const SizedBox(height: 4),
             FittedBox(
               fit: BoxFit.scaleDown,
               child: Text(
                 amount,
-                style: theme.textTheme.titleLarge?.copyWith(
+                style: theme.textTheme.titleMedium?.copyWith(
                   color: color,
                   fontWeight: FontWeight.w700,
                 ),

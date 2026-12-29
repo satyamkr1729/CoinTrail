@@ -39,6 +39,7 @@ Future<void> _pumpView(
   ValueChanged<SavedTransaction>? onOpen,
   Future<bool> Function(List<SavedTransaction>)? onDelete,
   VoidCallback? onConnectMailbox,
+  bool busy = false,
 }) async {
   tester.view
     ..devicePixelRatio = 1
@@ -56,6 +57,7 @@ Future<void> _pumpView(
             onOpenTransaction: onOpen ?? (_) {},
             onDeleteTransactions: onDelete ?? (_) async => false,
             onConnectMailbox: onConnectMailbox,
+            busy: busy,
             now: _now,
           ),
         ),
@@ -610,6 +612,155 @@ void main() {
       expect(_selectionPill, findsNothing);
     });
   }
+
+  for (final size in const [Size(800, 600), Size(320, 640)]) {
+    testWidgets('Sizes summary cards like the filter pills at '
+        '${size.width}x${size.height}', (tester) async {
+      await _pumpView(tester, [
+        _transaction('Bakery', _now, 12345678),
+        _transaction(
+          'Salary',
+          _now,
+          12345678,
+          direction: TransactionDirection.credit,
+        ),
+      ], size: size);
+      for (final tooltip in ['Filter by date', 'Filter by type']) {
+        final pill = find.descendant(
+          of: find.byTooltip(tooltip),
+          matching: find.byWidgetPredicate(
+            (widget) => widget is Container && widget.decoration != null,
+          ),
+        );
+        expect(tester.getSize(pill).height, 48, reason: tooltip);
+      }
+      for (final label in ['Money in', 'Total Spends']) {
+        final card = find.descendant(
+          of: find.ancestor(of: find.text(label), matching: find.byType(Card)),
+          matching: find.byType(Material),
+        );
+        expect(tester.getSize(card).height, 48, reason: label);
+        for (final text in [find.text(label), _summaryAmount(label)]) {
+          expect(
+            tester.getCenter(text).dx,
+            moreOrLessEquals(tester.getCenter(card).dx),
+            reason: label,
+          );
+        }
+      }
+    });
+  }
+
+  testWidgets('Drops search focus on outside touches but not on clear', (
+    tester,
+  ) async {
+    final opened = <String>[];
+    await _pumpView(tester, [
+      _transaction('Bakery', _now, 100),
+      for (var day = 1; day <= 14; day++)
+        _transaction('Shop $day', DateTime(2026, 1, day), 100),
+    ], onOpen: (transaction) => opened.add(transaction.hash));
+    final field = find.byType(TextField);
+    void expectFocus(bool focused) {
+      final editable = tester.widget<EditableText>(find.byType(EditableText));
+      expect(editable.focusNode.hasFocus, focused);
+      expect(tester.testTextInput.isVisible, focused);
+    }
+
+    Future<void> focus() async {
+      await tester.tap(field);
+      await tester.pumpAndSettle();
+      expectFocus(true);
+    }
+
+    expectFocus(false);
+    await focus();
+    await _search(tester, 'bak');
+    await tester.tap(find.text('Transactions'));
+    await tester.pumpAndSettle();
+    expectFocus(false);
+    expect(tester.widget<TextField>(field).controller!.text, 'bak');
+    expect(find.byType(ListTile), findsOneWidget);
+    expect(find.text('Bakery'), findsOneWidget);
+
+    await focus();
+    await tester.tap(find.text('Bakery'));
+    await tester.pumpAndSettle();
+    expectFocus(false);
+    expect(opened, ['Bakery']);
+
+    await focus();
+    await tester.tap(find.byTooltip('Clear transaction search'));
+    await tester.pumpAndSettle();
+    expectFocus(true);
+    expect(tester.widget<TextField>(field).controller!.text, isEmpty);
+    expect(find.text('Shop 14'), findsOneWidget);
+
+    final summaryTop = tester.getTopLeft(find.text('Money in')).dy;
+    final drag = await tester.startGesture(
+      tester.getCenter(find.byType(ListView)),
+    );
+    await drag.moveBy(const Offset(0, -40));
+    await tester.pump();
+    expect(tester.getTopLeft(find.text('Money in')).dy, lessThan(summaryTop));
+    expectFocus(false);
+    await drag.up();
+    await tester.pumpAndSettle();
+    expect(opened, ['Bakery']);
+  });
+
+  testWidgets('Outlines the search box only while focused', (tester) async {
+    final border = find
+        .descendant(
+          of: find.byType(InputDecorator),
+          matching: find.byType(CustomPaint),
+        )
+        .first;
+    List<(RRect, Paint)> visibleOutlines() {
+      final outlines = <(RRect, Paint)>[];
+      var fills = 0;
+      expect(
+        border,
+        paints..everything((method, arguments) {
+          if (method != #drawRRect && method != #drawPath) return true;
+          final paint = arguments[1] as Paint;
+          if (paint.style == PaintingStyle.fill) {
+            fills++;
+          } else if (paint.color.a > 0) {
+            outlines.add((arguments[0] as RRect, paint));
+          }
+          return true;
+        }),
+      );
+      expect(fills, 1);
+      return outlines;
+    }
+
+    await _pumpView(tester, []);
+    expect(visibleOutlines(), isEmpty);
+
+    await tester.tap(find.byType(TextField));
+    await tester.pumpAndSettle();
+    final (outline, paint) = visibleOutlines().single;
+    final colors = Theme.of(tester.element(border)).colorScheme;
+    expect(paint.color, isSameColorAs(colors.primary));
+    expect(paint.strokeWidth, 2);
+    expect(
+      outline,
+      RRect.fromRectAndRadius(
+        Offset.zero & tester.getSize(border),
+        const Radius.circular(24),
+      ).deflate(1),
+    );
+
+    await tester.tap(find.text('Transactions'));
+    await tester.pumpAndSettle();
+    expect(visibleOutlines(), isEmpty);
+
+    await _pumpView(tester, [], busy: true);
+    expect(tester.widget<TextField>(find.byType(TextField)).enabled, isFalse);
+    expect(visibleOutlines(), isEmpty);
+  });
 
   testWidgets('Logs filter changes without private values', (tester) async {
     final logs = <String>[];
