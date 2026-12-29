@@ -810,8 +810,9 @@ void main() {
       tester,
     ) async {
       final colors = ColorScheme.fromSeed(
-        seedColor: const Color(0xff12655c),
+        seedColor: const Color(0xff1565c0),
         brightness: brightness,
+        dynamicSchemeVariant: DynamicSchemeVariant.vibrant,
       );
       await tester.pumpWidget(
         MaterialApp(

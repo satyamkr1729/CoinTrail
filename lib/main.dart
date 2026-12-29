@@ -61,6 +61,7 @@ class _MyAppState extends State<MyApp> {
     var mode = ThemeMode.system;
     try {
       mode = await widget.store.themeMode();
+      AppLog.debug('appearance.loaded', {'mode': mode.name});
     } catch (error, stack) {
       // Follow the device appearance when the preference cannot be read.
       AppLog.error('appearance.load_failed', error, stack);
@@ -77,6 +78,7 @@ class _MyAppState extends State<MyApp> {
     setState(() => _savingTheme = true);
     try {
       await widget.store.setThemeMode(mode);
+      AppLog.info('appearance.changed', {'mode': mode.name});
       if (mounted) setState(() => _themeMode = mode);
     } finally {
       if (mounted) setState(() => _savingTheme = false);
@@ -84,13 +86,14 @@ class _MyAppState extends State<MyApp> {
   }
 
   static ThemeData _theme(Brightness brightness) {
-    const seed = Color(0xff12655c);
+    const seed = Color(0xff1565c0);
     final isLight = brightness == Brightness.light;
     final colors = ColorScheme.fromSeed(
       seedColor: seed,
       brightness: brightness,
+      dynamicSchemeVariant: DynamicSchemeVariant.vibrant,
       primary: isLight ? seed : null,
-      surface: isLight ? const Color(0xfff7f8f5) : null,
+      surface: isLight ? const Color(0xfff7f9fd) : null,
       surfaceContainerLow: isLight ? Colors.white : null,
     );
     return ThemeData(

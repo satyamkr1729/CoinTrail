@@ -809,10 +809,16 @@ TextStyle _fieldStyle(RuleField field, ColorScheme colors) => switch (field) {
             color: Color(0xff442000),
             backgroundColor: Color(0xffffbd94),
           ),
-  RuleField.instrument => TextStyle(
-    color: colors.onTertiaryContainer,
-    backgroundColor: colors.tertiaryContainer,
-  ),
+  RuleField.instrument =>
+    colors.brightness == Brightness.dark
+        ? const TextStyle(
+            color: Color(0xffb8f0e8),
+            backgroundColor: Color(0xff00504a),
+          )
+        : const TextStyle(
+            color: Color(0xff00201d),
+            backgroundColor: Color(0xffb8ede6),
+          ),
   RuleField.transactionDate =>
     colors.brightness == Brightness.dark
         ? const TextStyle(
