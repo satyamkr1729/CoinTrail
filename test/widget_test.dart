@@ -507,6 +507,79 @@ void main() {
     expect(appearance(), Brightness.light);
   });
 
+  testWidgets('Uses neutral greys with readable text in dark mode', (
+    tester,
+  ) async {
+    final theme = await _storedTheme(tester, ThemeMode.dark);
+    final colors = theme.colorScheme;
+    expect(theme.brightness, Brightness.dark);
+    expect(theme.scaffoldBackgroundColor, const Color(0xff1a1a1a));
+    expect(colors.surface, const Color(0xff1a1a1a));
+    expect(colors.surfaceContainerLowest, const Color(0xff2c2c2c));
+    expect(colors.surfaceContainerLow, const Color(0xff2c2c2c));
+    expect(colors.surfaceContainer, const Color(0xff323232));
+    expect(colors.surfaceContainerHigh, const Color(0xff383838));
+    expect(colors.surfaceContainerHighest, const Color(0xff424242));
+    expect(colors.outlineVariant, const Color(0xff505050));
+
+    for (final text in [colors.onSurface, colors.onSurfaceVariant]) {
+      for (final surface in [
+        colors.surface,
+        colors.surfaceContainerLowest,
+        colors.surfaceContainerLow,
+        colors.surfaceContainer,
+        colors.surfaceContainerHigh,
+        colors.surfaceContainerHighest,
+      ]) {
+        final contrast =
+            (text.computeLuminance() + 0.05) /
+            (surface.computeLuminance() + 0.05);
+        expect(
+          contrast,
+          greaterThanOrEqualTo(4.5),
+          reason: '$text on $surface',
+        );
+      }
+    }
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: theme,
+        home: Scaffold(
+          appBar: AppBar(),
+          body: ListView(children: const [SizedBox(height: 2000)]),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    Color appBarColor() => tester
+        .widget<PhysicalModel>(
+          find.descendant(
+            of: find.byType(AppBar),
+            matching: find.byType(PhysicalModel),
+          ),
+        )
+        .color;
+    expect(appBarColor(), const Color(0xff1a1a1a));
+    await tester.drag(find.byType(ListView), const Offset(0, -300));
+    await tester.pumpAndSettle();
+    expect(appBarColor(), const Color(0xff323232));
+  });
+
+  testWidgets('Keeps the existing colours in light mode', (tester) async {
+    final dispatcher = tester.binding.platformDispatcher;
+    dispatcher.platformBrightnessTestValue = Brightness.dark;
+    addTearDown(dispatcher.clearPlatformBrightnessTestValue);
+
+    final theme = await _storedTheme(tester, ThemeMode.light);
+    final colors = theme.colorScheme;
+    expect(theme.brightness, Brightness.light);
+    expect(colors.primary, const Color(0xff1565c0));
+    expect(colors.surface, const Color(0xfff7f9fd));
+    expect(theme.scaffoldBackgroundColor, const Color(0xfff7f9fd));
+    expect(colors.surfaceContainerLow, Colors.white);
+  });
+
   testWidgets('Shows Transactions and offers to connect the first mailbox', (
     tester,
   ) async {
@@ -944,6 +1017,29 @@ void main() {
     expect(drawer, findsNothing);
     expect(find.text('Transactions'), findsOneWidget);
   });
+}
+
+Future<ThemeData> _storedTheme(WidgetTester tester, ThemeMode mode) async {
+  final messenger =
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+  messenger.setMockMethodCallHandler(
+    CointrailStore.channel,
+    (call) async => switch (call.method) {
+      'listValues' => [
+        if (call.arguments['prefix'] == 'settings/theme')
+          jsonEncode({'mode': mode.name}),
+      ],
+      'listTransactions' => <String>[],
+      _ => throw StateError('Unexpected storage request: ${call.method}'),
+    },
+  );
+  addTearDown(
+    () => messenger.setMockMethodCallHandler(CointrailStore.channel, null),
+  );
+
+  await tester.pumpWidget(const MyApp());
+  await tester.pumpAndSettle();
+  return Theme.of(tester.element(find.text('Cointrail')));
 }
 
 Future<void> _openEmailRules(WidgetTester tester) async {
