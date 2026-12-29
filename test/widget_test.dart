@@ -99,7 +99,15 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.text('Transactions'), findsOneWidget);
     expect(find.byType(NavigationBar), findsNothing);
-    expect(find.text('120.00'), findsOneWidget);
+    Finder cardAmount(String label, String amount) => find.descendant(
+      of: find.widgetWithText(Card, label),
+      matching: find.text(amount),
+    );
+    expect(cardAmount('Total Spends', '120.00'), findsOneWidget);
+    expect(
+      find.bySemanticsLabel(RegExp(r'Daily expenditure 120\.00$')),
+      findsOneWidget,
+    );
     await tester.longPress(find.text('Bookshop'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Grocer'));
@@ -114,10 +122,16 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    expect(find.text('2 selected'), findsOneWidget);
+    expect(
+      tester
+          .widgetList<Checkbox>(find.byType(Checkbox))
+          .map((checkbox) => checkbox.value),
+      [true, true],
+    );
     expect(transactions, hasLength(2));
     await tester.tap(find.text('Cancel'));
     await tester.pumpAndSettle();
+    expect(find.byType(Checkbox), findsNothing);
 
     await tester.tap(find.text('Bookshop'));
     await tester.pumpAndSettle();
@@ -257,7 +271,12 @@ void main() {
     expect(find.text('Books for class'), findsNothing);
     expect(find.text('Grocer'), findsOneWidget);
     expect(find.text('120.00'), findsNothing);
-    expect(find.text('40.00'), findsNWidgets(2));
+    expect(cardAmount('Grocer', '40.00'), findsOneWidget);
+    expect(cardAmount('Total Spends', '40.00'), findsOneWidget);
+    expect(
+      find.bySemanticsLabel(RegExp(r'Daily expenditure 40\.00$')),
+      findsOneWidget,
+    );
 
     await tester.pump(const Duration(seconds: 5));
     await tester.pumpAndSettle();
@@ -599,6 +618,22 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
+      final dateFilter = find.byTooltip('Filter by date');
+      final typeFilter = find.byTooltip('Filter by type');
+      await tester.tap(dateFilter);
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.widgetWithText(CheckedPopupMenuItem<void>, 'Last month'),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(typeFilter);
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.widgetWithText(CheckedPopupMenuItem<void>, 'Debit'),
+      );
+      await tester.pumpAndSettle();
+      await tester.enterText(find.byType(TextField), 'coffee');
+      await tester.pumpAndSettle();
       await _openEmailRules(tester);
       await tester.tap(find.text('Scan mailbox'));
       await tester.pumpAndSettle();
@@ -641,6 +676,10 @@ void main() {
       expect(searched.isCompleted, isTrue);
       expect(find.text('Searching for emails…'), findsOneWidget);
       expect(find.widgetWithText(AppBar, 'Scan mailbox'), findsOneWidget);
+      expect(
+        find.byTooltip('Filter by date', skipOffstage: false),
+        findsNothing,
+      );
       expect(find.byType(NavigationBar), findsNothing);
       expect(
         commands[otherAccount.id]!.where(
@@ -663,6 +702,15 @@ void main() {
       const summary = '0 transactions added';
       expect(find.widgetWithText(SnackBar, summary), findsOneWidget);
       expect(find.text('Transactions'), findsOneWidget);
+      expect(
+        find.descendant(of: dateFilter, matching: find.text('Last month')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: typeFilter, matching: find.text('Debit')),
+        findsOneWidget,
+      );
+      expect(find.widgetWithText(TextField, 'coffee'), findsOneWidget);
       await tester.pump(const Duration(seconds: 5));
       await tester.pumpAndSettle();
       expect(find.text(summary), findsNothing);

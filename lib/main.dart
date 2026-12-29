@@ -174,7 +174,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   final _emailRules = ValueNotifier<List<MailRule>>(const []);
   CategoryRuleSettings? _categorySettings;
   List<SavedTransaction> _transactions = [];
-  DateTime? _selectedTransactionMonth;
+  TransactionFilter _transactionFilter = const TransactionFilter();
   List<MailHeader> _headers = [];
   List<int> _uids = [];
   MailboxAccount? _account;
@@ -1199,9 +1199,9 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
               )
             : TransactionsView(
                 transactions: _transactions,
-                selectedMonth: _selectedTransactionMonth,
-                onMonthSelected: (month) =>
-                    setState(() => _selectedTransactionMonth = month),
+                filter: _transactionFilter,
+                onFilterChanged: (filter) =>
+                    setState(() => _transactionFilter = filter),
                 onOpenTransaction: _openTransaction,
                 onDeleteTransactions: _deleteTransactions,
                 onConnectMailbox:

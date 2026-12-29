@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:cointrail/rules.dart';
 import 'package:cointrail/transaction_category.dart';
 import 'package:cointrail/transaction_details_page.dart';
@@ -5,6 +7,8 @@ import 'package:cointrail/transactions_view.dart';
 import 'package:cointrail/workspace.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
+
+final _now = DateTime(2026, 1, 15);
 
 SavedTransaction _transaction(
   String merchant,
@@ -25,18 +29,117 @@ SavedTransaction _transaction(
   description: description,
 );
 
+Future<void> _pumpView(
+  WidgetTester tester,
+  List<SavedTransaction> transactions, {
+  TransactionFilter filter = const TransactionFilter(),
+  Size size = const Size(800, 600),
+  Brightness brightness = Brightness.light,
+  ValueChanged<SavedTransaction>? onOpen,
+  Future<bool> Function(List<SavedTransaction>)? onDelete,
+  VoidCallback? onConnectMailbox,
+}) async {
+  tester.view
+    ..devicePixelRatio = 1
+    ..physicalSize = size;
+  addTearDown(tester.view.reset);
+  await tester.pumpWidget(
+    MaterialApp(
+      theme: ThemeData(brightness: brightness),
+      home: Scaffold(
+        body: StatefulBuilder(
+          builder: (context, setState) => TransactionsView(
+            transactions: transactions,
+            filter: filter,
+            onFilterChanged: (value) => setState(() => filter = value),
+            onOpenTransaction: onOpen ?? (_) {},
+            onDeleteTransactions: onDelete ?? (_) async => false,
+            onConnectMailbox: onConnectMailbox,
+            now: _now,
+          ),
+        ),
+      ),
+    ),
+  );
+  await tester.pumpAndSettle();
+}
+
+Future<void> _choose(WidgetTester tester, String tooltip, String option) async {
+  await tester.tap(find.byTooltip(tooltip));
+  await tester.pumpAndSettle();
+  final item = find.widgetWithText(CheckedPopupMenuItem<void>, option);
+  await tester.ensureVisible(item);
+  await tester.pumpAndSettle();
+  await tester.tap(item);
+  await tester.pumpAndSettle();
+}
+
+Future<void> _enterDateRange(
+  WidgetTester tester,
+  String start,
+  String end, {
+  required String action,
+}) async {
+  await _choose(tester, 'Filter by date', 'Date range');
+  await tester.tap(find.byTooltip('Switch to input'));
+  await tester.pumpAndSettle();
+  final fields = find.descendant(
+    of: find.byType(DateRangePickerDialog),
+    matching: find.byType(TextField),
+  );
+  await tester.enterText(fields.first, start);
+  await tester.enterText(fields.last, end);
+  await tester.tap(find.text(action));
+  await tester.pumpAndSettle();
+}
+
+Future<void> _search(WidgetTester tester, String query) async {
+  await tester.enterText(find.byType(TextField), query);
+  await tester.pumpAndSettle();
+}
+
+Finder _summaryAmount(String label) => find
+    .descendant(
+      of: find.ancestor(of: find.text(label), matching: find.byType(Card)),
+      matching: find.byType(Text),
+    )
+    .last;
+
+void _expectSummary(
+  WidgetTester tester, {
+  required String moneyIn,
+  required String spends,
+}) {
+  expect(tester.widget<Text>(_summaryAmount('Money in')).data, moneyIn);
+  expect(tester.widget<Text>(_summaryAmount('Total Spends')).data, spends);
+}
+
+Finder _dayTotal([String amount = '']) => find.byWidgetPredicate(
+  (widget) =>
+      widget is Text &&
+      (widget.semanticsLabel?.startsWith('Daily expenditure $amount') ?? false),
+);
+
+Finder _amount(String hash, String amount) => find.descendant(
+  of: find.byKey(ValueKey(hash)),
+  matching: find.text(amount),
+);
+
+final _selectionPill = find.ancestor(
+  of: find.text('Cancel'),
+  matching: find.byWidgetPredicate(
+    (widget) => widget is Material && widget.elevation > 0,
+  ),
+);
+
 void main() {
   testWidgets('Groups transactions by local day and totals only debits', (
     tester,
   ) async {
-    final now = DateTime.now();
-    final month = DateTime(now.year, now.month - 1);
-    final previousMonth = DateTime(now.year, now.month - 2);
-    final newerDay = DateTime(month.year, month.month, 12);
-    final olderDay = DateTime(month.year, month.month, 11);
+    final newerDay = DateTime(2026, 1, 12);
     const refundMerchantName =
         'Independent books and stationery shop with a lengthy merchant name';
-    final transactions = [
+    await _pumpView(tester, [
       _transaction('Books', newerDay.add(const Duration(minutes: 15)), 10),
       _transaction('Lunch', newerDay.add(const Duration(hours: 15)), 20),
       _transaction(
@@ -47,41 +150,21 @@ void main() {
         category: TransactionCategory.refunds,
         description: 'Returned books',
       ),
-      _transaction('Market', olderDay, 155),
-      _transaction('Past receipt', previousMonth, 57),
-    ];
-    DateTime? selectedMonth;
-    await tester.pumpWidget(
-      MaterialApp(
-        home: Scaffold(
-          body: StatefulBuilder(
-            builder: (context, setState) => TransactionsView(
-              transactions: transactions,
-              selectedMonth: selectedMonth,
-              onMonthSelected: (month) => setState(() => selectedMonth = month),
-              onDeleteTransactions: (_) async => false,
-              onOpenTransaction: (_) {},
-            ),
-          ),
-        ),
-      ),
-    );
-    await tester.pumpAndSettle();
+      _transaction('Market', DateTime(2026, 1, 11), 155),
+      _transaction('Past receipt', DateTime(2025, 12, 31), 57),
+    ]);
 
-    final dropdown = find.byType(DropdownMenu<DateTime>);
-    final localizations = MaterialLocalizations.of(tester.element(dropdown));
-    final newerHeading = find.text(localizations.formatFullDate(newerDay));
-    final olderHeading = find.text(localizations.formatFullDate(olderDay));
     expect(
-      tester.getTopLeft(newerHeading).dy,
-      lessThan(tester.getTopLeft(olderHeading).dy),
+      tester.getTopLeft(find.text('Mon, Jan 12')).dy,
+      lessThan(tester.getTopLeft(find.text('Sun, Jan 11')).dy),
     );
     expect(
       tester.getTopLeft(find.text('Returned books')).dy,
       lessThan(tester.getTopLeft(find.text('Lunch')).dy),
     );
-    expect(find.text('0.30'), findsOneWidget);
-    expect(find.text('1.00'), findsOneWidget);
+    expect(_dayTotal('0.30'), findsOneWidget);
+    expect(_dayTotal('1.55'), findsOneWidget);
+    _expectSummary(tester, moneyIn: '1.00', spends: '1.85');
     final refundCard = find.ancestor(
       of: find.text('Returned books'),
       matching: find.byType(Card),
@@ -95,7 +178,7 @@ void main() {
     expect(tester.widget(refundCard), isNot(same(tester.widget(lunchCard))));
     final refundMerchant = find.descendant(
       of: refundCard,
-      matching: find.text(refundMerchantName),
+      matching: find.text('Independen…'),
     );
     final refundCategory = find.descendant(
       of: refundCard,
@@ -140,115 +223,416 @@ void main() {
     expect(find.textContaining('Bank transfers'), findsNothing);
     expect(find.textContaining('bank@example.test'), findsNothing);
     expect(find.text('Past receipt'), findsNothing);
-
-    await tester.tap(dropdown);
-    await tester.pumpAndSettle();
-    await tester.tap(
-      find.text(localizations.formatMonthYear(previousMonth)).last,
-    );
-    await tester.pumpAndSettle();
-    expect(selectedMonth, previousMonth);
-    expect(find.text('Past receipt'), findsOneWidget);
-    expect(find.text('Books'), findsNothing);
-
-    await tester.tap(dropdown);
-    await tester.pumpAndSettle();
-    await tester.tap(find.text(localizations.formatMonthYear(now)).last);
-    await tester.pumpAndSettle();
-    expect(find.text('No transactions for this month.'), findsOneWidget);
   });
+
+  testWidgets('Shortens merchants over 10 characters below a description', (
+    tester,
+  ) async {
+    await _pumpView(tester, [
+      _transaction('Ten Chars!', _now, 100, description: 'Exact fit'),
+      _transaction('Starbucks Coffee', _now, 200, description: 'Latte'),
+      _transaction('Neighbourhood Grocer', _now, 300),
+    ]);
+    expect(find.text('Ten Chars!'), findsOneWidget);
+    expect(find.text('Starbucks…'), findsOneWidget);
+    expect(find.text('Neighbourhood Grocer'), findsOneWidget);
+  });
+
+  testWidgets('Filters by month and year across a January boundary', (
+    tester,
+  ) async {
+    await _pumpView(tester, [
+      _transaction('This month', DateTime(2026, 1, 1), 100),
+      _transaction('Later this year', DateTime(2026, 3, 1), 200),
+      _transaction('December end', DateTime(2025, 12, 31, 23, 59), 300),
+      _transaction('December start', DateTime(2025, 12, 1), 400),
+      _transaction('November', DateTime(2025, 11, 30, 23, 59), 500),
+      _transaction('Year-old December', DateTime(2024, 12, 15), 600),
+    ]);
+    expect(find.text('Current month'), findsOneWidget);
+    expect(find.byType(ListTile), findsOneWidget);
+    expect(find.text('This month'), findsOneWidget);
+    _expectSummary(tester, moneyIn: '0.00', spends: '1.00');
+
+    await _choose(tester, 'Filter by date', 'Last month');
+    expect(find.text('Last month'), findsOneWidget);
+    expect(find.byType(ListTile), findsNWidgets(2));
+    expect(find.text('December end'), findsOneWidget);
+    expect(find.text('December start'), findsOneWidget);
+    _expectSummary(tester, moneyIn: '0.00', spends: '7.00');
+
+    await _choose(tester, 'Filter by date', 'Current year');
+    expect(find.byType(ListTile), findsNWidgets(2));
+    expect(find.text('This month'), findsOneWidget);
+    expect(find.text('Later this year'), findsOneWidget);
+    _expectSummary(tester, moneyIn: '0.00', spends: '3.00');
+  });
+
+  testWidgets('Shows an empty current month instead of an older one', (
+    tester,
+  ) async {
+    await _pumpView(tester, [
+      _transaction('Past receipt', DateTime(2025, 12, 31), 57),
+    ]);
+    expect(find.text('Current month'), findsOneWidget);
+    expect(find.text('No transactions for this period.'), findsOneWidget);
+    expect(find.text('Past receipt'), findsNothing);
+    _expectSummary(tester, moneyIn: '0.00', spends: '0.00');
+  });
+
+  testWidgets('Applies an inclusive date range and keeps it when cancelled', (
+    tester,
+  ) async {
+    await _pumpView(tester, [
+      _transaction('Before', DateTime(2026, 1, 4, 23, 59), 100),
+      _transaction('First', DateTime(2026, 1, 5), 200),
+      _transaction('Last', DateTime(2026, 1, 7, 23, 59), 300),
+      _transaction('After', DateTime(2026, 1, 8), 400),
+    ]);
+    await _enterDateRange(tester, '01/05/2026', '01/07/2026', action: 'Cancel');
+    expect(find.text('Current month'), findsOneWidget);
+    expect(find.text('After'), findsOneWidget);
+
+    await _enterDateRange(tester, '01/05/2026', '01/07/2026', action: 'Apply');
+    void expectRange() {
+      expect(find.text('Jan 5, 2026 – Jan 7, 2026'), findsOneWidget);
+      expect(find.byType(ListTile), findsNWidgets(2));
+      expect(find.text('First'), findsOneWidget);
+      expect(find.text('Last'), findsOneWidget);
+      _expectSummary(tester, moneyIn: '0.00', spends: '5.00');
+    }
+
+    expectRange();
+    await _enterDateRange(tester, '01/01/2026', '01/31/2026', action: 'Cancel');
+    expectRange();
+  });
+
+  testWidgets('Searches and filters by type without changing the summary', (
+    tester,
+  ) async {
+    await _pumpView(tester, [
+      _transaction(
+        'Corner Bakery',
+        DateTime(2026, 1, 12),
+        250,
+        description: 'Birthday cake',
+      ),
+      _transaction('Grocer', DateTime(2026, 1, 12), 400),
+      _transaction(
+        'Employer',
+        DateTime(2026, 1, 11),
+        9000,
+        direction: TransactionDirection.credit,
+      ),
+    ]);
+    void expectListed(Set<String> hashes) {
+      expect(
+        tester
+            .widgetList<ListTile>(find.byType(ListTile))
+            .map((tile) => (tile.key! as ValueKey<String>).value)
+            .toSet(),
+        hashes,
+      );
+      _expectSummary(tester, moneyIn: '90.00', spends: '6.50');
+    }
+
+    expectListed({'Corner Bakery', 'Grocer', 'Employer'});
+    await _search(tester, 'bAKERY');
+    expectListed({'Corner Bakery'});
+    expect(_dayTotal('2.50'), findsOneWidget);
+    await _search(tester, 'birthday CAKE');
+    expectListed({'Corner Bakery'});
+
+    await _choose(tester, 'Filter by type', 'Credit');
+    expectListed({});
+    expect(
+      find.text('No transactions match your search or filter.'),
+      findsOneWidget,
+    );
+    await tester.tap(find.byTooltip('Clear transaction search'));
+    await tester.pumpAndSettle();
+    expectListed({'Employer'});
+    await _choose(tester, 'Filter by type', 'Debit');
+    expectListed({'Corner Bakery', 'Grocer'});
+    await _choose(tester, 'Filter by type', 'All');
+    expectListed({'Corner Bakery', 'Grocer', 'Employer'});
+  });
+
+  for (final (brightness, debit, credit) in const [
+    (Brightness.light, Color(0xffb3261e), Color(0xff1b5e20)),
+    (Brightness.dark, Color(0xffffb4ab), Color(0xff8cd98e)),
+  ]) {
+    testWidgets('Colors amounts by direction in ${brightness.name} mode', (
+      tester,
+    ) async {
+      await _pumpView(tester, [
+        _transaction('Books', DateTime(2026, 1, 12), 10),
+        _transaction('Lunch', DateTime(2026, 1, 12), 20),
+        _transaction(
+          'Refund',
+          DateTime(2026, 1, 12),
+          40,
+          direction: TransactionDirection.credit,
+        ),
+        _transaction(
+          'Salary',
+          DateTime(2026, 1, 11),
+          100,
+          direction: TransactionDirection.credit,
+        ),
+      ], brightness: brightness);
+      TextStyle style(Finder finder) => tester.widget<Text>(finder).style!;
+
+      expect(style(_amount('Books', '0.10')).color, debit);
+      expect(style(_amount('Books', '0.10')).fontSize, 18);
+      expect(style(_amount('Salary', '1.00')).color, credit);
+      expect(style(_amount('Salary', '1.00')).fontSize, 18);
+      expect(style(_summaryAmount('Money in')).color, credit);
+      expect(style(_summaryAmount('Total Spends')).color, debit);
+
+      expect(find.text('Sun, Jan 11'), findsOneWidget);
+      expect(_dayTotal(), findsOneWidget);
+      expect(tester.widget<Text>(_dayTotal()).data, '0.30');
+      expect(style(_dayTotal()).color, debit);
+      expect(
+        tester.getCenter(_dayTotal()).dy,
+        closeTo(tester.getCenter(find.text('Mon, Jan 12')).dy, 1),
+      );
+      expect(
+        tester.getTopRight(_dayTotal()).dx,
+        closeTo(tester.getTopRight(find.byKey(const ValueKey('Books'))).dx, 4),
+      );
+    });
+  }
 
   testWidgets('Selects rows for bulk deletion and keeps failed selections', (
     tester,
   ) async {
-    final now = DateTime.now();
-    final month = DateTime(now.year, now.month);
-    final earlier = DateTime(now.year, now.month - 1);
     final transactions = [
-      _transaction('Bakery', month, 100),
-      _transaction('Grocer', month, 200),
-      _transaction('Market', earlier, 300),
+      _transaction('Bakery', _now, 100),
+      _transaction('Grocer', _now, 200),
+      _transaction('Market', DateTime(2025, 12, 31), 300),
     ];
     final opened = <String>[];
     final attempts = <Set<String>>[];
-    DateTime? selectedMonth;
-    var canDelete = false;
-    await tester.pumpWidget(
-      MaterialApp(
-        home: Scaffold(
-          body: StatefulBuilder(
-            builder: (context, setState) => TransactionsView(
-              transactions: transactions,
-              selectedMonth: selectedMonth,
-              onMonthSelected: (month) => setState(() => selectedMonth = month),
-              onOpenTransaction: (transaction) => opened.add(transaction.hash),
-              onDeleteTransactions: (selection) async {
-                final hashes = selection.map((item) => item.hash).toSet();
-                attempts.add(hashes);
-                if (!canDelete) return false;
-                setState(() {
-                  transactions.removeWhere(
-                    (item) => hashes.contains(item.hash),
-                  );
-                });
-                return true;
-              },
-            ),
-          ),
-        ),
-      ),
+    var deletion = Completer<bool>();
+    await _pumpView(
+      tester,
+      transactions,
+      onOpen: (transaction) => opened.add(transaction.hash),
+      onDelete: (selection) async {
+        final hashes = selection.map((item) => item.hash).toSet();
+        attempts.add(hashes);
+        if (!await deletion.future) return false;
+        transactions.removeWhere((item) => hashes.contains(item.hash));
+        return true;
+      },
     );
+    List<bool?> checked() => tester
+        .widgetList<Checkbox>(find.byType(Checkbox))
+        .map((checkbox) => checkbox.value)
+        .toList();
+    void expectNoSelection() {
+      expect(find.byType(Checkbox), findsNothing);
+      expect(find.text('Delete'), findsNothing);
+      expect(find.text('Cancel'), findsNothing);
+    }
+
     await tester.tap(find.text('Bakery'));
     expect(opened, ['Bakery']);
-    expect(find.text('Delete'), findsNothing);
+    expectNoSelection();
     expect(find.text('Select'), findsNothing);
+
     await tester.longPress(find.text('Bakery'));
     await tester.pumpAndSettle();
-    expect(find.text('1 selected'), findsOneWidget);
+    expect(checked(), unorderedEquals([true, false]));
     expect(find.text('Delete'), findsOneWidget);
+    expect(find.textContaining('selected'), findsNothing);
     await tester.tap(find.text('Bakery'));
     await tester.pumpAndSettle();
-    expect(find.text('0 selected'), findsOneWidget);
-    expect(find.text('Delete'), findsNothing);
-    await tester.tap(find.text('Bakery'));
-    await tester.tap(find.text('Grocer'));
+    expectNoSelection();
+
+    await tester.longPress(find.text('Bakery'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byType(Checkbox).last);
     await tester.pumpAndSettle();
     expect(opened, ['Bakery']);
-    expect(find.text('2 selected'), findsOneWidget);
+    expect(checked(), [true, true]);
 
     await tester.tap(find.text('Delete'));
+    await tester.pump();
+    final buttons = tester.widgetList<ButtonStyleButton>(
+      find.descendant(
+        of: _selectionPill,
+        matching: find.bySubtype<ButtonStyleButton>(),
+      ),
+    );
+    expect(buttons, hasLength(2));
+    expect(buttons.map((button) => button.enabled), everyElement(isFalse));
+    await tester.tap(find.text('Bakery'));
+    await tester.pump();
+    expect(checked(), [true, true]);
+    deletion.complete(false);
     await tester.pumpAndSettle();
     expect(attempts, [
       {'Bakery', 'Grocer'},
     ]);
-    expect(find.text('2 selected'), findsOneWidget);
+    expect(checked(), [true, true]);
 
     await tester.tap(find.text('Cancel'));
     await tester.pumpAndSettle();
-    expect(find.textContaining('selected'), findsNothing);
-    await tester.longPress(find.text('Bakery'));
-    await tester.pumpAndSettle();
+    expectNoSelection();
 
-    final dropdown = find.byType(DropdownMenu<DateTime>);
-    final localizations = MaterialLocalizations.of(tester.element(dropdown));
-    await tester.tap(dropdown);
-    await tester.pumpAndSettle();
-    await tester.tap(find.text(localizations.formatMonthYear(earlier)).last);
-    await tester.pumpAndSettle();
-    expect(find.text('Delete'), findsNothing);
-    expect(find.text('2 selected'), findsNothing);
-
-    canDelete = true;
+    await _choose(tester, 'Filter by date', 'Last month');
+    deletion = Completer<bool>()..complete(true);
     await tester.longPress(find.text('Market'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Delete'));
     await tester.pumpAndSettle();
     expect(attempts.last, {'Market'});
     expect(find.text('Market'), findsNothing);
-    expect(find.text('Delete'), findsNothing);
-    expect(find.textContaining('selected'), findsNothing);
+    expectNoSelection();
+    expect(find.text('No transactions for this period.'), findsOneWidget);
+    await _choose(tester, 'Filter by date', 'Current month');
     expect(find.text('Bakery'), findsOneWidget);
     expect(find.text('Grocer'), findsOneWidget);
+  });
+
+  testWidgets('Clears the selection when the search or a filter changes', (
+    tester,
+  ) async {
+    await _pumpView(tester, [_transaction('Bakery', _now, 100)]);
+    for (final change in [
+      () => _search(tester, 'bak'),
+      () => _choose(tester, 'Filter by type', 'Debit'),
+      () => _choose(tester, 'Filter by date', 'Current year'),
+    ]) {
+      await tester.longPress(find.byType(ListTile));
+      await tester.pumpAndSettle();
+      expect(find.byType(Checkbox), findsOneWidget);
+      await change();
+      expect(find.text('Bakery'), findsOneWidget);
+      expect(find.byType(Checkbox), findsNothing);
+      expect(find.text('Delete'), findsNothing);
+    }
+  });
+
+  testWidgets('Keeps the header and selection pill fixed while scrolling', (
+    tester,
+  ) async {
+    await _pumpView(tester, [
+      for (var day = 1; day <= 15; day++)
+        _transaction('Shop $day', DateTime(2026, 1, day), 100),
+    ], onConnectMailbox: () {});
+    await tester.longPress(find.text('Shop 15'));
+    await tester.pumpAndSettle();
+    final pill = tester.getRect(_selectionPill);
+    expect(pill.center.dx, 400);
+    expect(pill.bottom, 584);
+    final header = [
+      find.text('Transactions'),
+      find.text('Connect mailbox'),
+      find.byType(TextField),
+      find.byTooltip('Filter by date'),
+      find.byTooltip('Filter by type'),
+    ];
+    final headerRects = header.map(tester.getRect).toList();
+    final summaryTop = tester.getTopLeft(find.text('Money in')).dy;
+
+    await tester.drag(find.byType(ListView), const Offset(0, -40));
+    await tester.pumpAndSettle();
+    expect(tester.getTopLeft(find.text('Money in')).dy, lessThan(summaryTop));
+    final position = tester
+        .state<ScrollableState>(
+          find.descendant(
+            of: find.byType(ListView),
+            matching: find.byType(Scrollable),
+          ),
+        )
+        .position;
+    while (position.extentAfter > 0) {
+      position.jumpTo(position.maxScrollExtent);
+      await tester.pumpAndSettle();
+    }
+
+    expect(header.map(tester.getRect), headerRects);
+    expect(tester.getRect(_selectionPill), pill);
+    expect(
+      tester.getRect(find.byKey(const ValueKey('Shop 1'))).bottom,
+      lessThanOrEqualTo(pill.top),
+    );
+  });
+
+  for (final size in const [Size(320, 640), Size(640, 120)]) {
+    testWidgets('Fits a ${size.width}x${size.height} surface', (tester) async {
+      await _pumpView(
+        tester,
+        [
+          _transaction(
+            'Shop with a lengthy merchant name',
+            _now,
+            12345678,
+            description: 'A lengthy description of the purchase',
+          ),
+        ],
+        filter: TransactionFilter(
+          period: TransactionPeriod.dateRange,
+          dates: DateTimeRange(
+            start: DateTime(2025, 12, 20),
+            end: DateTime(2026, 1, 20),
+          ),
+        ),
+        onConnectMailbox: () {},
+      );
+      await tester.longPress(find.byType(ListTile));
+      await tester.pumpAndSettle();
+
+      tester.view.physicalSize = size;
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(find.text('Dec 20, 2025 – Jan 20, 2026'), findsOneWidget);
+      expect(_selectionPill, findsOneWidget);
+      await tester.ensureVisible(find.byTooltip('Filter by type'));
+      await tester.pumpAndSettle();
+      await _choose(tester, 'Filter by type', 'Debit');
+      expect(tester.takeException(), isNull);
+      expect(_selectionPill, findsNothing);
+    });
+  }
+
+  testWidgets('Logs filter changes without private values', (tester) async {
+    final logs = <String>[];
+    final previousDebugPrint = debugPrint;
+    debugPrint = (message, {wrapWidth}) => logs.add(message ?? '');
+    addTearDown(() => debugPrint = previousDebugPrint);
+    await _pumpView(tester, [
+      _transaction('Bakery', _now, 4321, description: 'Birthday cake'),
+    ]);
+
+    await _search(tester, 'birthday');
+    expect(
+      logs.single,
+      allOf(
+        contains('DEBUG transactions.filter_changed'),
+        contains('"searchActive":true'),
+        contains('"results":1'),
+      ),
+    );
+    await _choose(tester, 'Filter by type', 'Debit');
+    expect(logs.last, contains('"direction":"debit"'));
+    expect(logs.join(), isNot(contains('transactions.date_filter_applied')));
+    await _choose(tester, 'Filter by date', 'Current year');
+    expect(
+      logs.last,
+      allOf(
+        contains('INFO transactions.date_filter_applied'),
+        contains('"period":"currentYear"'),
+      ),
+    );
+    final output = logs.join('\n').toLowerCase();
+    for (final private in ['birthday', 'cake', 'bakery', '4321', '43.21']) {
+      expect(output, isNot(contains(private)));
+    }
   });
 
   testWidgets('Keeps details editable when the source body fails to load', (
