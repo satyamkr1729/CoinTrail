@@ -14,6 +14,175 @@ import 'package:material_ui/material_ui.dart';
 import 'fixtures/sample_mail.dart';
 
 void main() {
+  testWidgets('Creates, reloads, edits, and deletes a manual transaction', (
+    tester,
+  ) async {
+    tester.view
+      ..devicePixelRatio = 1
+      ..physicalSize = const Size(420, 800);
+    addTearDown(tester.view.reset);
+    final logs = <String>[];
+    final previousDebugPrint = debugPrint;
+    debugPrint = (message, {wrapWidth}) => logs.add(message ?? '');
+    addTearDown(() => debugPrint = previousDebugPrint);
+
+    final stored = <String, Map<String, Object?>>{
+      'receipt': {
+        'hash': 'receipt',
+        'merchant': 'Bookshop',
+        'amountMinor': 8000,
+        'occurredAtUtcUs': DateTime.now().microsecondsSinceEpoch,
+        'direction': 'debit',
+        'category': 'others',
+        'description': '',
+        'captureMetadata': jsonEncode({
+          'subject': 'Receipt',
+          'sender': 'bank@example.test',
+          'ruleName': 'Card payment',
+        }),
+      },
+    };
+    final inserts = <Map<String, Object?>>[];
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(CointrailStore.channel, (call) async {
+      switch (call.method) {
+        case 'listValues':
+          return <String>[];
+        case 'listTransactions':
+          return stored.values.toList();
+        case 'insertTransaction':
+          final row = (call.arguments as Map).cast<String, Object?>();
+          inserts.add(row);
+          if (inserts.length == 1) return false;
+          stored[row['hash'] as String] = Map.of(row)..remove('emailBody');
+          return true;
+        case 'updateTransaction':
+          final row = (call.arguments as Map).cast<String, Object?>();
+          stored[row['hash']]!.addAll(row);
+          return null;
+        case 'deleteTransactions':
+          for (final hash in call.arguments['hashes'] as List) {
+            stored.remove(hash);
+          }
+          return null;
+        default:
+          throw StateError('Unexpected storage request: ${call.method}');
+      }
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(CointrailStore.channel, null),
+    );
+
+    Future<void> tap(Finder finder) async {
+      await tester.ensureVisible(finder);
+      await tester.tap(finder);
+      await tester.pumpAndSettle();
+    }
+
+    await tester.pumpWidget(const MyApp());
+    await tester.pumpAndSettle();
+    final add = find.byTooltip('Add transaction');
+    expect(find.text('Connect mailbox'), findsOneWidget);
+    await tester.enterText(find.byType(TextField), 'coffee');
+    await tap(add);
+    expect(find.text('Add transaction'), findsOneWidget);
+    expect(find.text('Original Email'), findsNothing);
+    expect(find.text('Delete transaction'), findsNothing);
+
+    final save = find.widgetWithText(FilledButton, 'Save');
+    final merchant = find.widgetWithText(TextFormField, 'Merchant');
+    final amount = find.widgetWithText(TextFormField, 'Amount');
+    final category = find.byType(DropdownButtonFormField<TransactionCategory>);
+    await tap(category);
+    await tap(find.text('Groceries').hitTestable().last);
+    await tester.ensureVisible(find.text('Transaction time'));
+    await tap(save);
+    expect(inserts, isEmpty);
+    expect(find.text('Enter a merchant.'), findsOneWidget);
+    expect(find.text('Enter an amount such as 1,250.50.'), findsOneWidget);
+
+    await tester.ensureVisible(merchant);
+    await tester.enterText(merchant, 'Corner Market');
+    await tester.ensureVisible(amount);
+    await tester.enterText(amount, '18.40');
+    await tap(save);
+    expect(inserts, hasLength(1));
+    expect(stored, hasLength(1));
+    expect(
+      find.text('The transaction could not be saved. Try again.'),
+      findsOneWidget,
+    );
+    expect(find.text('Corner Market'), findsOneWidget);
+    await tap(save);
+
+    final inserted = inserts.last;
+    final hash = inserted['hash'] as String;
+    expect(hash, startsWith('manual:'));
+    expect(inserted, inserts.first);
+    expect(inserted['emailBody'], isNull);
+    expect(inserted['amountMinor'], 1840);
+    expect(inserted['category'], 'groceries');
+    expect(stored, hasLength(2));
+    expect(
+      logs,
+      contains(startsWith('Cointrail DEBUG transaction.create_started')),
+    );
+    expect(logs, contains(startsWith('Cointrail INFO transaction.created')));
+    expect(
+      logs,
+      contains(startsWith('Cointrail ERROR transaction.create_failed')),
+    );
+    expect(
+      find.text('Transaction saved outside the current view.'),
+      findsOneWidget,
+    );
+    expect(find.text('coffee'), findsOneWidget);
+    expect(find.text('Corner Market'), findsNothing);
+
+    await tap(find.byTooltip('Clear transaction search'));
+    expect(find.text('Corner Market'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox.shrink());
+    await tester.pumpWidget(const MyApp());
+    await tester.pumpAndSettle();
+    await tap(find.text('Corner Market'));
+    expect(find.text('Transaction details'), findsOneWidget);
+    expect(find.text('Original Email'), findsNothing);
+    expect(find.text('Delete transaction'), findsOneWidget);
+    final description = find.widgetWithText(
+      TextFormField,
+      'Description (optional)',
+    );
+    await tester.ensureVisible(description);
+    await tester.enterText(description, 'Weekly groceries');
+    await tap(save);
+    expect(stored[hash]?['description'], 'Weekly groceries');
+
+    await tester.longPress(find.text('Weekly groceries'));
+    await tester.pumpAndSettle();
+    await tap(find.text('Bookshop'));
+    await tap(find.text('Delete'));
+    expect(find.text('Delete 2 transactions?'), findsOneWidget);
+    expect(find.text('Remove the selected transactions?'), findsOneWidget);
+    await tap(
+      find.descendant(
+        of: find.byType(AlertDialog),
+        matching: find.text('Cancel'),
+      ),
+    );
+    await tap(find.text('Cancel'));
+
+    await tap(find.text('Weekly groceries'));
+    await tap(find.text('Delete transaction'));
+    expect(
+      find.text('Remove the 18.40 transaction for Corner Market?'),
+      findsOneWidget,
+    );
+    await tap(find.widgetWithText(FilledButton, 'Delete'));
+    expect(stored.keys, ['receipt']);
+    expect(find.text('Weekly groceries'), findsNothing);
+  });
+
   testWidgets('Edits transaction details and deletes a confirmed transaction', (
     tester,
   ) async {

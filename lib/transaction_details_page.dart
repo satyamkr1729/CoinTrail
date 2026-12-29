@@ -12,19 +12,28 @@ class TransactionDetailsPage extends StatefulWidget {
     required this.transaction,
     required this.readEmailBody,
     required this.onSave,
-    required this.onDelete,
+    required Future<bool> Function() this.onDelete,
   });
 
+  const TransactionDetailsPage.add({
+    super.key,
+    required this.transaction,
+    required this.onSave,
+  }) : readEmailBody = null,
+       onDelete = null;
+
   final SavedTransaction transaction;
-  final Future<String?> Function() readEmailBody;
+  final Future<String?> Function()? readEmailBody;
   final Future<bool> Function(SavedTransaction) onSave;
-  final Future<bool> Function() onDelete;
+  final Future<bool> Function()? onDelete;
 
   @override
   State<TransactionDetailsPage> createState() => _TransactionDetailsPageState();
 }
 
 class _TransactionDetailsPageState extends State<TransactionDetailsPage> {
+  static const _merchantRequired = 'Enter a merchant.';
+  static const _amountInvalid = 'Enter an amount such as 1,250.50.';
   static const _categoryRequired = 'Choose a category.';
 
   final _form = GlobalKey<FormState>();
@@ -42,26 +51,31 @@ class _TransactionDetailsPageState extends State<TransactionDetailsPage> {
   bool _showOriginalEmail = false;
 
   SavedTransaction get _original => widget.transaction;
+  bool get _adding => widget.onDelete == null;
 
   bool get _dirty =>
       _description.text.trim() != _original.description ||
       _merchant.text.trim() != _original.values.merchant ||
-      parseAmountMinor(_amount.text) != _original.values.amountMinor ||
+      (_adding
+          ? _amount.text.trim().isNotEmpty
+          : parseAmountMinor(_amount.text) != _original.values.amountMinor) ||
       _instrument.text.trim() != (_original.values.instrument ?? '') ||
       !_date.isAtSameMomentAs(_original.date) ||
       _direction != _original.direction ||
-      _category != _original.category;
+      _category != (_adding ? null : _original.category);
 
   @override
   void initState() {
     super.initState();
     _description = TextEditingController(text: _original.description);
     _merchant = TextEditingController(text: _original.values.merchant);
-    _amount = TextEditingController(text: _original.values.amount);
+    _amount = TextEditingController(
+      text: _adding ? '' : _original.values.amount,
+    );
     _instrument = TextEditingController(text: _original.values.instrument);
     _date = _original.date;
     _direction = _original.direction;
-    _category = _original.category;
+    _category = _adding ? null : _original.category;
   }
 
   @override
@@ -81,7 +95,11 @@ class _TransactionDetailsPageState extends State<TransactionDetailsPage> {
         context: context,
         builder: (context) => AlertDialog(
           title: const Text('Discard changes?'),
-          content: const Text('Your transaction edits will be lost.'),
+          content: Text(
+            _adding
+                ? 'Your new transaction will be lost.'
+                : 'Your transaction edits will be lost.',
+          ),
           actions: [
             TextButton(
               onPressed: () => Navigator.pop(context),
@@ -96,7 +114,9 @@ class _TransactionDetailsPageState extends State<TransactionDetailsPage> {
       );
       _confirmingDiscard = false;
       if (discard != true || !mounted) return;
-      AppLog.info('transaction.edit_discarded');
+      AppLog.info(
+        _adding ? 'transaction.add_discarded' : 'transaction.edit_discarded',
+      );
     }
     Navigator.pop(context);
   }
@@ -148,15 +168,28 @@ class _TransactionDetailsPageState extends State<TransactionDetailsPage> {
   Future<void> _save() async {
     if (_working) return;
     final formValid = _form.currentState!.validate();
+    final merchant = _merchant.text.trim();
+    final amountMinor = parseAmountMinor(_amount.text);
     final category = _category;
-    if (!formValid || category == null) {
-      AppLog.debug('transaction.edit_validation_failed', {
-        'categoryMissing': category == null,
-      });
-      // The category field can be outside the list's viewport during a save.
+    if (!formValid ||
+        merchant.isEmpty ||
+        amountMinor == null ||
+        category == null) {
+      AppLog.debug(
+        _adding
+            ? 'transaction.add_validation_failed'
+            : 'transaction.edit_validation_failed',
+        {'categoryMissing': category == null},
+      );
+      // Fields outside the list's viewport may not have been validated by the form.
       if (formValid) {
+        final message = merchant.isEmpty
+            ? _merchantRequired
+            : amountMinor == null
+            ? _amountInvalid
+            : _categoryRequired;
         ScaffoldMessenger.of(context)
-            .showSnackBar(const SnackBar(content: Text(_categoryRequired)));
+            .showSnackBar(SnackBar(content: Text(message)));
       }
       return;
     }
@@ -165,8 +198,8 @@ class _TransactionDetailsPageState extends State<TransactionDetailsPage> {
     final updated = _original.copyWith(
       description: _description.text.trim(),
       values: RuleValues(
-        amountMinor: parseAmountMinor(_amount.text)!,
-        merchant: _merchant.text.trim(),
+        amountMinor: amountMinor,
+        merchant: merchant,
         instrument: instrument.isEmpty ? null : instrument,
       ),
       date: _date,
@@ -180,7 +213,7 @@ class _TransactionDetailsPageState extends State<TransactionDetailsPage> {
     final saved = await widget.onSave(updated);
     if (!mounted) return;
     if (saved) {
-      Navigator.pop(context);
+      Navigator.pop(context, _adding ? updated : null);
     } else {
       setState(() {
         _working = false;
@@ -189,11 +222,11 @@ class _TransactionDetailsPageState extends State<TransactionDetailsPage> {
     }
   }
 
-  Future<void> _delete() async {
+  Future<void> _delete(Future<bool> Function() onDelete) async {
     if (_working) return;
     FocusScope.of(context).unfocus();
     setState(() => _working = true);
-    final deleted = await widget.onDelete();
+    final deleted = await onDelete();
     if (!mounted) return;
     if (deleted) {
       Navigator.pop(context);
@@ -229,7 +262,7 @@ class _TransactionDetailsPageState extends State<TransactionDetailsPage> {
       child: Scaffold(
         appBar: AppBar(
           leading: BackButton(onPressed: _requestClose),
-          title: const Text('Transaction details'),
+          title: Text(_adding ? 'Add transaction' : 'Transaction details'),
         ),
         body: Center(
           child: ConstrainedBox(
@@ -247,9 +280,8 @@ class _TransactionDetailsPageState extends State<TransactionDetailsPage> {
                       labelText: 'Merchant',
                       prefixIcon: Icon(Icons.storefront_outlined),
                     ),
-                    validator: (value) => (value ?? '').trim().isEmpty
-                        ? 'Enter a merchant.'
-                        : null,
+                    validator: (value) =>
+                        (value ?? '').trim().isEmpty ? _merchantRequired : null,
                   ),
                   const SizedBox(height: 16),
                   TextFormField(
@@ -263,7 +295,7 @@ class _TransactionDetailsPageState extends State<TransactionDetailsPage> {
                       prefixIcon: Icon(Icons.payments_outlined),
                     ),
                     validator: (value) => parseAmountMinor(value ?? '') == null
-                        ? 'Enter an amount such as 1,250.50.'
+                        ? _amountInvalid
                         : null,
                   ),
                   const SizedBox(height: 16),
@@ -358,66 +390,68 @@ class _TransactionDetailsPageState extends State<TransactionDetailsPage> {
                     subtitle: Text(time),
                     onTap: _working ? null : _pickTime,
                   ),
-                  const SizedBox(height: 20),
-                  ExpansionTile(
-                    title: const Text('Original Email'),
-                    backgroundColor: emailSurface,
-                    collapsedBackgroundColor: emailSurface,
-                    shape: emailShape,
-                    collapsedShape: emailShape,
-                    clipBehavior: Clip.antiAlias,
-                    tilePadding: const EdgeInsets.symmetric(horizontal: 16),
-                    childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-                    expandedCrossAxisAlignment: CrossAxisAlignment.stretch,
-                    initiallyExpanded: _showOriginalEmail,
-                    onExpansionChanged: (expanded) =>
-                        _showOriginalEmail = expanded,
-                    children: [
-                      SelectableText.rich(
-                        TextSpan(
-                          children: [
-                            const TextSpan(
-                              text: 'Sender: ',
-                              style: emailLabelStyle,
-                            ),
-                            TextSpan(
-                              text: _original.sender.isEmpty
-                                  ? 'Unknown sender'
-                                  : _original.sender,
-                              style: emailValueStyle,
-                            ),
-                          ],
+                  if (widget.readEmailBody case final readEmailBody?) ...[
+                    const SizedBox(height: 20),
+                    ExpansionTile(
+                      title: const Text('Original Email'),
+                      backgroundColor: emailSurface,
+                      collapsedBackgroundColor: emailSurface,
+                      shape: emailShape,
+                      collapsedShape: emailShape,
+                      clipBehavior: Clip.antiAlias,
+                      tilePadding: const EdgeInsets.symmetric(horizontal: 16),
+                      childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+                      expandedCrossAxisAlignment: CrossAxisAlignment.stretch,
+                      initiallyExpanded: _showOriginalEmail,
+                      onExpansionChanged: (expanded) =>
+                          _showOriginalEmail = expanded,
+                      children: [
+                        SelectableText.rich(
+                          TextSpan(
+                            children: [
+                              const TextSpan(
+                                text: 'Sender: ',
+                                style: emailLabelStyle,
+                              ),
+                              TextSpan(
+                                text: _original.sender.isEmpty
+                                    ? 'Unknown sender'
+                                    : _original.sender,
+                                style: emailValueStyle,
+                              ),
+                            ],
+                          ),
                         ),
-                      ),
-                      SelectableText.rich(
-                        TextSpan(
-                          children: [
-                            const TextSpan(
-                              text: 'Subject: ',
-                              style: emailLabelStyle,
-                            ),
-                            TextSpan(
-                              text: _original.subject.isEmpty
-                                  ? '(No subject)'
-                                  : _original.subject,
-                              style: emailValueStyle,
-                            ),
-                          ],
+                        SelectableText.rich(
+                          TextSpan(
+                            children: [
+                              const TextSpan(
+                                text: 'Subject: ',
+                                style: emailLabelStyle,
+                              ),
+                              TextSpan(
+                                text: _original.subject.isEmpty
+                                    ? '(No subject)'
+                                    : _original.subject,
+                                style: emailValueStyle,
+                              ),
+                            ],
+                          ),
                         ),
-                      ),
-                      const SizedBox(height: 16),
-                      const SelectableText(
-                        'Message Body:',
-                        style: emailLabelStyle,
-                      ),
-                      const SizedBox(height: 16),
-                      _OriginalEmailBody(
-                        load: () => _emailBody ??= Future<String?>.sync(
-                          widget.readEmailBody,
+                        const SizedBox(height: 16),
+                        const SelectableText(
+                          'Message Body:',
+                          style: emailLabelStyle,
                         ),
-                      ),
-                    ],
-                  ),
+                        const SizedBox(height: 16),
+                        _OriginalEmailBody(
+                          load: () => _emailBody ??= Future<String?>.sync(
+                            readEmailBody,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
                 ],
               ),
             ),
@@ -443,19 +477,22 @@ class _TransactionDetailsPageState extends State<TransactionDetailsPage> {
                     ),
                   ),
                 Wrap(
-                  alignment: WrapAlignment.spaceBetween,
+                  alignment: _adding
+                      ? WrapAlignment.end
+                      : WrapAlignment.spaceBetween,
                   crossAxisAlignment: WrapCrossAlignment.center,
                   spacing: 12,
                   runSpacing: 8,
                   children: [
-                    TextButton.icon(
-                      onPressed: _working ? null : _delete,
-                      style: TextButton.styleFrom(
-                        foregroundColor: theme.colorScheme.error,
+                    if (widget.onDelete case final onDelete?)
+                      TextButton.icon(
+                        onPressed: _working ? null : () => _delete(onDelete),
+                        style: TextButton.styleFrom(
+                          foregroundColor: theme.colorScheme.error,
+                        ),
+                        icon: const Icon(Icons.delete_outline),
+                        label: const Text('Delete transaction'),
                       ),
-                      icon: const Icon(Icons.delete_outline),
-                      label: const Text('Delete transaction'),
-                    ),
                     FilledButton(
                       onPressed: _working ? null : _save,
                       child: const Text('Save'),

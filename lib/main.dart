@@ -888,13 +888,45 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     if (mounted) setState(() => _transactions = transactions);
   }
 
+  Future<void> _openAddTransaction() async {
+    FocusManager.instance.primaryFocus?.unfocus();
+    final draft = SavedTransaction.manualDraft(DateTime.now());
+    final saved = await Navigator.of(context).push<SavedTransaction>(
+      MaterialPageRoute(
+        builder: (_) => TransactionDetailsPage.add(
+          transaction: draft,
+          onSave: _createTransaction,
+        ),
+      ),
+    );
+    if (!mounted || saved == null) return;
+    if (!_transactionFilter.includesDate(saved.date, DateTime.now()) ||
+        !_transactionFilter.matches(saved)) {
+      _notice('Transaction saved outside the current view.');
+    }
+  }
+
+  Future<bool> _createTransaction(SavedTransaction transaction) =>
+      _writeTransactions(
+        operation: 'create',
+        successEvent: 'transaction.created',
+        write: () async {
+          AppLog.debug('transaction.create_started');
+          if (!await widget.store.saveTransaction(transaction)) {
+            throw StateError('The transaction was not inserted.');
+          }
+        },
+        apply: () => _transactions = [transaction, ..._transactions],
+      );
+
   void _openTransaction(SavedTransaction transaction) {
     Navigator.of(context).push<void>(
       MaterialPageRoute(
         builder: (_) => TransactionDetailsPage(
           transaction: transaction,
-          readEmailBody: () =>
-              widget.store.readTransactionEmailBody(transaction.hash),
+          readEmailBody: transaction.isManual
+              ? null
+              : () => widget.store.readTransactionEmailBody(transaction.hash),
           onSave: (updated) => _saveTransactionEdits(transaction, updated),
           onDelete: () => _deleteTransactions([transaction]),
         ),
@@ -925,6 +957,13 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     final count = transactions.length;
     if (count == 0 || _writingTransactions) return false;
     final transaction = transactions.first;
+    final removal = count == 1
+        ? 'Remove the ${transaction.values.amount} transaction for '
+              '${transaction.values.merchant}?'
+        : 'Remove the selected transactions?';
+    final recapture = count == 1
+        ? 'You can capture it again from the email.'
+        : 'You can capture them again from their emails.';
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => AlertDialog(
@@ -932,10 +971,9 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
           count == 1 ? 'Delete transaction?' : 'Delete $count transactions?',
         ),
         content: Text(
-          count == 1
-              ? 'Remove the ${transaction.values.amount} transaction for '
-                    '${transaction.values.merchant}? You can capture it again from the email.'
-              : 'Remove the selected transactions? You can capture them again from their emails.',
+          transactions.any((item) => item.isManual)
+              ? removal
+              : '$removal $recapture',
         ),
         actions: [
           TextButton(
@@ -1226,6 +1264,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
                 filter: _transactionFilter,
                 onFilterChanged: (filter) =>
                     setState(() => _transactionFilter = filter),
+                onAddTransaction: _openAddTransaction,
                 onOpenTransaction: _openTransaction,
                 onDeleteTransactions: _deleteTransactions,
                 onConnectMailbox:

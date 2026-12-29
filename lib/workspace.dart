@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart' show ThemeMode;
+import 'package:uuid/uuid.dart';
 
 import 'app_log.dart';
 import 'imap.dart';
@@ -38,6 +39,17 @@ class SavedTransaction {
     this.emailBody,
   });
 
+  factory SavedTransaction.manualDraft(DateTime date) => SavedTransaction(
+    hash: '$_manualPrefix${const Uuid().v4()}',
+    subject: '',
+    sender: '',
+    ruleName: '',
+    values: const RuleValues(amountMinor: 0, merchant: ''),
+    date: date,
+  );
+
+  static const _manualPrefix = 'manual:';
+
   final String hash;
   final String subject;
   final String sender;
@@ -49,6 +61,8 @@ class SavedTransaction {
   final String description;
   final String? ruleId;
   final String? emailBody;
+
+  bool get isManual => hash.startsWith(_manualPrefix);
 
   SavedTransaction copyWith({
     RuleValues? values,

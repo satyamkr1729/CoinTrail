@@ -36,6 +36,7 @@ Future<void> _pumpView(
   TransactionFilter filter = const TransactionFilter(),
   Size size = const Size(800, 600),
   Brightness brightness = Brightness.light,
+  VoidCallback? onAdd,
   ValueChanged<SavedTransaction>? onOpen,
   Future<bool> Function(List<SavedTransaction>)? onDelete,
   VoidCallback? onConnectMailbox,
@@ -54,6 +55,7 @@ Future<void> _pumpView(
             transactions: transactions,
             filter: filter,
             onFilterChanged: (value) => setState(() => filter = value),
+            onAddTransaction: onAdd ?? () {},
             onOpenTransaction: onOpen ?? (_) {},
             onDeleteTransactions: onDelete ?? (_) async => false,
             onConnectMailbox: onConnectMailbox,
@@ -569,6 +571,55 @@ void main() {
       tester.getRect(find.byKey(const ValueKey('Shop 1'))).bottom,
       lessThanOrEqualTo(pill.top),
     );
+  });
+
+  testWidgets('Keeps filter labels full size and Add at the right edge', (
+    tester,
+  ) async {
+    var opens = 0;
+    await _pumpView(
+      tester,
+      [],
+      filter: TransactionFilter(
+        period: TransactionPeriod.dateRange,
+        dates: DateTimeRange(
+          start: DateTime(2025, 12, 20),
+          end: DateTime(2026, 1, 20),
+        ),
+      ),
+      onAdd: () => opens++,
+    );
+    final add = find.byTooltip('Add transaction');
+    final date = find.byTooltip('Filter by date');
+    final type = find.byTooltip('Filter by type');
+    final dateLabel = find.text('Dec 20, 2025 – Jan 20, 2026');
+    final search = find.byType(TextField);
+    expect(tester.getRect(add).left, greaterThan(tester.getRect(type).right));
+    expect(tester.getCenter(add).dy, tester.getCenter(type).dy);
+    expect(tester.getRect(add).right, tester.getRect(search).right);
+
+    tester.view.physicalSize = const Size(320, 640);
+    tester.platformDispatcher.textScaleFactorTestValue = 2;
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(tester.getRect(add).right, tester.getRect(search).right);
+    expect(tester.getRect(type).top, greaterThan(tester.getRect(date).bottom));
+    expect(
+      find.descendant(of: date, matching: find.byType(FittedBox)),
+      findsNothing,
+    );
+    expect(
+      tester.widget<Text>(dateLabel).style?.fontSize,
+      tester.widget<Text>(find.text('All')).style?.fontSize,
+    );
+    await tester.tap(add);
+    expect(opens, 1);
+
+    tester.platformDispatcher.clearTextScaleFactorTestValue();
+    await _pumpView(tester, [], busy: true, onAdd: () => opens++);
+    await tester.tap(add);
+    expect(opens, 1);
   });
 
   for (final size in const [Size(320, 640), Size(640, 120)]) {

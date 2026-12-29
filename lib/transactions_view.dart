@@ -106,6 +106,7 @@ class TransactionsView extends StatefulWidget {
     required this.transactions,
     required this.filter,
     required this.onFilterChanged,
+    required this.onAddTransaction,
     required this.onOpenTransaction,
     required this.onDeleteTransactions,
     this.onConnectMailbox,
@@ -117,6 +118,7 @@ class TransactionsView extends StatefulWidget {
   final List<SavedTransaction> transactions;
   final TransactionFilter filter;
   final ValueChanged<TransactionFilter> onFilterChanged;
+  final VoidCallback onAddTransaction;
   final ValueChanged<SavedTransaction> onOpenTransaction;
   final Future<bool> Function(List<SavedTransaction>) onDeleteTransactions;
   final VoidCallback? onConnectMailbox;
@@ -178,11 +180,17 @@ class _TransactionsViewState extends State<TransactionsView> {
   }
 
   void _changePeriod(TransactionPeriod period, [DateTimeRange? dates]) {
-    _changeFilter(widget.filter.withPeriod(period, dates));
-    AppLog.info('transactions.date_filter_applied', {'period': period.name});
+    final previous = widget.filter;
+    _changeFilter(previous.withPeriod(period, dates));
+    AppLog.info('transactions.date_filter_applied', {
+      'period': period.name,
+      'previousPeriod': previous.period.name,
+    });
   }
 
   Future<void> _pickDateRange() async {
+    final fields = {'replacingRange': widget.filter.dates != null};
+    AppLog.debug('transactions.date_range_opened', fields);
     try {
       final dates = await showDateRangePicker(
         context: context,
@@ -197,7 +205,7 @@ class _TransactionsViewState extends State<TransactionsView> {
       if (dates == null || !mounted) return;
       _changePeriod(TransactionPeriod.dateRange, dates);
     } catch (error, stack) {
-      AppLog.error('transactions.date_range_failed', error, stack);
+      AppLog.error('transactions.date_range_failed', error, stack, fields);
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
@@ -281,46 +289,62 @@ class _TransactionsViewState extends State<TransactionsView> {
         _searchField(),
         const SizedBox(height: 10),
         Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            Flexible(
-              child: _FilterPill(
-                icon: Icons.calendar_month_outlined,
-                label: filter.dates == null
-                    ? filter.period.label
-                    : formatInboxDateRange(context, filter.dates!),
-                tooltip: 'Filter by date',
-                enabled: !_busy,
-                options: [
-                  for (final period in TransactionPeriod.values)
-                    (
-                      label: period.label,
-                      selected: period == filter.period,
-                      onSelected: period == TransactionPeriod.dateRange
-                          ? _pickDateRange
-                          : () => _changePeriod(period),
-                    ),
+            Expanded(
+              child: Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  _FilterPill(
+                    icon: Icons.calendar_month_outlined,
+                    label: filter.dates == null
+                        ? filter.period.label
+                        : formatInboxDateRange(context, filter.dates!),
+                    tooltip: 'Filter by date',
+                    enabled: !_busy,
+                    options: [
+                      for (final period in TransactionPeriod.values)
+                        (
+                          label: period.label,
+                          selected: period == filter.period,
+                          onSelected: period == TransactionPeriod.dateRange
+                              ? _pickDateRange
+                              : () => _changePeriod(period),
+                        ),
+                    ],
+                  ),
+                  _FilterPill(
+                    icon: Icons.swap_vert,
+                    label: filter.direction?.label ?? 'All',
+                    tooltip: 'Filter by type',
+                    enabled: !_busy,
+                    options: [
+                      for (final direction in [
+                        null,
+                        TransactionDirection.credit,
+                        TransactionDirection.debit,
+                      ])
+                        (
+                          label: direction?.label ?? 'All',
+                          selected: direction == filter.direction,
+                          onSelected: () =>
+                              _changeFilter(filter.withDirection(direction)),
+                        ),
+                    ],
+                  ),
                 ],
               ),
             ),
             const SizedBox(width: 8),
-            _FilterPill(
-              icon: Icons.swap_vert,
-              label: filter.direction?.label ?? 'All',
-              tooltip: 'Filter by type',
-              enabled: !_busy,
-              options: [
-                for (final direction in [
-                  null,
-                  TransactionDirection.credit,
-                  TransactionDirection.debit,
-                ])
-                  (
-                    label: direction?.label ?? 'All',
-                    selected: direction == filter.direction,
-                    onSelected: () =>
-                        _changeFilter(filter.withDirection(direction)),
-                  ),
-              ],
+            IconButton.filledTonal(
+              tooltip: 'Add transaction',
+              style: IconButton.styleFrom(minimumSize: const Size.square(48)),
+              onPressed: _busy || widget.storageError != null
+                  ? null
+                  : widget.onAddTransaction,
+              icon: const Icon(Icons.add),
             ),
           ],
         ),
@@ -504,7 +528,7 @@ class _FilterPill extends StatelessWidget {
       ],
       child: Container(
         constraints: const BoxConstraints(minHeight: 48),
-        padding: const EdgeInsets.symmetric(horizontal: 12),
+        padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 3),
         decoration: ShapeDecoration(
           shape: StadiumBorder(side: BorderSide(color: colors.outline)),
         ),
@@ -514,14 +538,9 @@ class _FilterPill extends StatelessWidget {
             Icon(icon, size: 20, color: foreground),
             const SizedBox(width: 8),
             Flexible(
-              child: FittedBox(
-                fit: BoxFit.scaleDown,
-                child: Text(
-                  label,
-                  style: theme.textTheme.labelLarge?.copyWith(
-                    color: foreground,
-                  ),
-                ),
+              child: Text(
+                label,
+                style: theme.textTheme.labelLarge?.copyWith(color: foreground),
               ),
             ),
             const SizedBox(width: 4),
