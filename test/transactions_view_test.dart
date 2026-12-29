@@ -278,6 +278,32 @@ void main() {
     expect(find.text('Neighbourhood Grocer'), findsOneWidget);
   });
 
+  testWidgets('Uses a medium weight only for the card title line', (
+    tester,
+  ) async {
+    await _pumpView(tester, [
+      _transaction('Cafe', _now, 100, description: 'Latte'),
+      _transaction(
+        'Grocer',
+        _now,
+        200,
+        category: TransactionCategory.groceries,
+      ),
+    ]);
+    FontWeight? weight(String text) => tester
+        .widget<RichText>(
+          find.descendant(of: find.text(text), matching: find.byType(RichText)),
+        )
+        .text
+        .style
+        ?.fontWeight;
+    expect(weight('Latte'), FontWeight.w500);
+    expect(weight('Grocer'), FontWeight.w500);
+    expect(weight('Cafe'), FontWeight.w400);
+    expect(weight('Others'), FontWeight.w400);
+    expect(weight('1.00'), FontWeight.w700);
+  });
+
   testWidgets('Filters by month and year across a January boundary', (
     tester,
   ) async {

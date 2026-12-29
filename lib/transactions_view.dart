@@ -810,7 +810,7 @@ class _TransactionCard extends StatelessWidget {
           description.isEmpty ? merchant : description,
           maxLines: 1,
           overflow: TextOverflow.ellipsis,
-          style: const TextStyle(fontSize: 15),
+          style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w500),
         ),
         subtitle: DefaultTextStyle.merge(
           style: const TextStyle(fontSize: 13),
