@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/services.dart';
@@ -445,7 +446,11 @@ class MailWorkspace {
     final session = await connect(account, onProgress: showStage);
     try {
       showStage('Searching for emails…');
-      final uids = await session.searchSentDateRange(start, end);
+      final uids = await session.searchSentDateRange(
+        start,
+        end,
+        senders: bySender.keys.toList(),
+      );
       AppLog.debug('capture.search_completed', {'candidates': uids.length});
       var processed = 0;
       var saved = 0;
@@ -482,6 +487,7 @@ class MailWorkspace {
         },
       );
     } finally {
+      _logDownloads(session);
       session.close();
     }
   }
@@ -538,8 +544,17 @@ class MailWorkspace {
       );
       _logSync(uids.length, saved, !sameInbox, elapsed);
     } finally {
+      _logDownloads(session);
       session.close();
     }
+  }
+
+  void _logDownloads(ImapSession session) {
+    if (session.downloadedMessages == 0) return;
+    AppLog.info('mailbox.messages_downloaded', {
+      'messages': session.downloadedMessages,
+      'bytes': session.downloadedBytes,
+    });
   }
 
   Future<void> _syncCachedInbox(
@@ -708,7 +723,7 @@ class MailWorkspace {
     return bySender;
   }
 
-  static const _scanBatchSize = 20;
+  static const _scanBatchSize = 100;
 
   Future<void> _scan(
     ImapSession session,
@@ -751,58 +766,70 @@ class MailWorkspace {
     void Function(_CaptureOutcome)? onOutcome,
     Future<void> Function(SavedTransaction transaction)? onTransactionSaved,
   }) async {
-    for (final (index, uid) in batch.indexed) {
-      final header = headers[uid];
-      final email = logMessages
-          ? <String, Object>{
-              'emailPosition': offset + index + 1,
-              if (header != null) ...{
-                'sender': header.sender,
-                'subject': header.subject,
-                'sentDate': ?header.date?.toUtc().toIso8601String(),
-              },
-            }
-          : null;
-      final candidates = bySender[header?.sender];
-      if (candidates == null) {
-        _logCaptureOutcome(
-          email,
-          'skipped',
-          reason: header == null ? 'missing_header' : 'no_sender_rule',
-        );
-        onOutcome?.call(_CaptureOutcome.skipped);
-      } else {
-        final outcome = await _captureMessage(
-          session,
-          uid,
-          candidates,
-          categorySettings,
-          email: email,
-          onTransactionSaved: onTransactionSaved,
-        );
-        onOutcome?.call(outcome);
+    final downloads = StreamIterator(
+      session.messages([
+        for (final uid in batch)
+          if (bySender.containsKey(headers[uid]?.sender)) uid,
+      ]),
+    );
+    try {
+      for (final (index, uid) in batch.indexed) {
+        final header = headers[uid];
+        final email = logMessages
+            ? <String, Object>{
+                'emailPosition': offset + index + 1,
+                if (header != null) ...{
+                  'sender': header.sender,
+                  'subject': header.subject,
+                  'sentDate': ?header.date?.toUtc().toIso8601String(),
+                },
+              }
+            : null;
+        final candidates = bySender[header?.sender];
+        if (candidates == null) {
+          _logCaptureOutcome(
+            email,
+            'skipped',
+            reason: header == null ? 'missing_header' : 'no_sender_rule',
+          );
+          onOutcome?.call(_CaptureOutcome.skipped);
+        } else {
+          final outcome = await _captureMessage(
+            downloads,
+            candidates,
+            categorySettings,
+            email: email,
+            onTransactionSaved: onTransactionSaved,
+          );
+          onOutcome?.call(outcome);
+        }
       }
+    } finally {
+      await downloads.cancel();
     }
   }
 
+  /// Captures the next message from [downloads].
   Future<_CaptureOutcome> _captureMessage(
-    ImapSession session,
-    int uid,
+    StreamIterator<MailDownload> downloads,
     List<MailRule> rules,
     CategoryRuleSettings categorySettings, {
     Map<String, Object>? email,
     Future<void> Function(SavedTransaction transaction)? onTransactionSaved,
   }) async {
-    final MailMessage? message;
+    final MailDownload download;
     try {
-      message = await session.message(uid);
-    } on ImapMessageTooLarge {
-      _logCaptureOutcome(email, 'skipped', reason: 'message_too_large');
-      return _CaptureOutcome.skipped;
+      await downloads.moveNext();
+      download = downloads.current;
     } catch (_) {
       _logCaptureOutcome(email, 'failed', reason: 'message_fetch_failed');
       rethrow;
     }
+    if (download.tooLarge) {
+      _logCaptureOutcome(email, 'skipped', reason: 'message_too_large');
+      return _CaptureOutcome.skipped;
+    }
+    final message = download.message;
     if (message == null) {
       _logCaptureOutcome(email, 'skipped', reason: 'missing_message');
       return _CaptureOutcome.skipped;

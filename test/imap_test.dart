@@ -270,20 +270,235 @@ void main() {
     expect(logs.join('\n'), contains('"operation":"UID SEARCH"'));
     expect(logs.join('\n'), isNot(contains('Private search')));
   });
+
+  test('downloads several messages at once in the requested order', () async {
+    final commands = <String>[];
+    final session = await _searchSession((wire, reply) {
+      commands.add(wire.trimRight());
+      final tag = wire.split(' ').first;
+      if (wire.contains('RFC822.SIZE')) {
+        reply([7, 3, 5].map((uid) => _sizeReply(uid, 100)).join());
+      } else {
+        reply(_bodyReply(5, 'Five'));
+        reply('* 9 FETCH (FLAGS (\\Seen))\r\n');
+        reply(_bodyReply(99, 'Not requested'));
+        reply(_bodyReply(7, 'Seven ₹'));
+      }
+      reply('$tag OK done\r\n');
+    });
+
+    final downloads = await session.messages([7, 3, 5]).toList();
+    expect(_results(downloads), [
+      (7, 'Seven ₹', false),
+      (3, null, false),
+      (5, 'Five', false),
+    ]);
+    expect(downloads.first.message?.header.uid, 7);
+    expect(session.downloadedMessages, 2);
+    expect(commands, [
+      'A2 UID FETCH 7,3,5 (UID RFC822.SIZE)',
+      'A3 UID FETCH 7,3,5 (UID BODY.PEEK[])',
+    ]);
+  });
+
+  test('splits downloads by size and skips oversized messages', () async {
+    final commands = <String>[];
+    final session = await _downloadSession(commands, {
+      1: 3 * _megabyte,
+      2: 3 * _megabyte,
+      3: 10 * _megabyte + 1,
+      4: _megabyte,
+      5: null,
+      6: 100,
+    });
+
+    expect(_results(await session.messages([1, 2, 3, 4, 5, 6]).toList()), [
+      (1, 'Body 1', false),
+      (2, 'Body 2', false),
+      (3, null, true),
+      (4, 'Body 4', false),
+      (5, 'Body 5', false),
+      (6, 'Body 6', false),
+    ]);
+    expect(session.downloadedMessages, 5);
+    expect(commands, [
+      'A2 UID FETCH 1,2,3,4,5,6 (UID RFC822.SIZE)',
+      'A3 UID FETCH 1 (UID BODY.PEEK[])',
+      'A4 UID FETCH 2,4 (UID BODY.PEEK[])',
+      'A5 UID FETCH 5 (UID BODY.PEEK[])',
+      'A6 UID FETCH 6 (UID BODY.PEEK[])',
+    ]);
+  });
+
+  test('downloads the next group only when the listener reaches it', () async {
+    final commands = <String>[];
+    final session = await _downloadSession(commands, {
+      1: 2 * _megabyte,
+      2: 2 * _megabyte,
+      3: 2 * _megabyte,
+    });
+    final downloads = StreamIterator(session.messages([1, 2, 3]));
+    addTearDown(downloads.cancel);
+
+    for (final uid in [1, 2]) {
+      expect(await downloads.moveNext(), isTrue);
+      expect(downloads.current.uid, uid);
+      await pumpEventQueue();
+      expect(commands, [
+        'A2 UID FETCH 1,2,3 (UID RFC822.SIZE)',
+        'A3 UID FETCH 1,2 (UID BODY.PEEK[])',
+      ]);
+    }
+    expect(await downloads.moveNext(), isTrue);
+    expect(downloads.current.uid, 3);
+    expect(commands.last, 'A4 UID FETCH 3 (UID BODY.PEEK[])');
+    expect(await downloads.moveNext(), isFalse);
+  });
+
+  test('a malformed message does not affect the rest of its group', () async {
+    final session = await _searchSession((wire, reply) {
+      final tag = wire.split(' ').first;
+      if (wire.contains('RFC822.SIZE')) {
+        reply([1, 2, 3].map((uid) => _sizeReply(uid, 100)).join());
+      } else {
+        reply(_bodyReply(1, 'One'));
+        reply(_literalReply(2, '\x00\x01\x7Fÿþ) no headers {5}\r\nA3 NO\r\n'));
+        reply(_bodyReply(3, 'Three'));
+      }
+      reply('$tag OK done\r\n');
+    });
+
+    final downloads = await session.messages([1, 2, 3]).toList();
+    expect(_results(downloads), [
+      (1, 'One', false),
+      (2, '', false),
+      (3, 'Three', false),
+    ]);
+    expect(downloads[1].message?.header.sender, '');
+  });
+
+  test('reports a rejected download without logging email content', () async {
+    final logs = <String>[];
+    final previousDebugPrint = debugPrint;
+    debugPrint = (message, {wrapWidth}) => logs.add(message ?? '');
+    addTearDown(() => debugPrint = previousDebugPrint);
+    final session = await _searchSession((wire, reply) {
+      if (wire.contains('RFC822.SIZE')) {
+        reply('${_sizeReply(1, 100)}A2 OK done\r\n');
+      } else {
+        reply(_bodyReply(1, 'Private receipt'));
+        reply('A3 NO Private diagnostic\r\n');
+      }
+    });
+
+    await expectLater(
+      session.messages([1]).toList(),
+      throwsA(isA<ImapException>()),
+    );
+    expect(logs.join('\n'), contains('imap.messages_download_failed'));
+    expect(logs.join('\n'), isNot(contains('Private')));
+    expect(logs.join('\n'), isNot(contains('sender@example.test')));
+    expect(session.downloadedMessages, 0);
+  });
+
+  test('fails when the connection closes inside a message', () async {
+    final server = StreamController<Uint8List>();
+    final session = await _searchSession(server: server, (wire, reply) {
+      if (wire.contains('RFC822.SIZE')) {
+        reply('${_sizeReply(1, 100)}A2 OK done\r\n');
+      } else {
+        reply('* 1 FETCH (UID 1 BODY[] {100}\r\nFrom: sender@');
+        unawaited(server.close());
+      }
+    });
+
+    await expectLater(
+      session.messages([1]).toList(),
+      throwsA(isA<ImapException>()),
+    );
+  });
+
+  test('limits a sent date search to ASCII senders in batches', () async {
+    const range = 'UID SEARCH SENTSINCE 31-Dec-2026 SENTBEFORE 1-Jan-2027';
+    final commands = <String>[];
+    final session = await _searchSession((wire, reply) {
+      commands.add(wire.trimRight());
+      final tag = wire.split(' ').first;
+      final found = wire.contains('"s20@example.test"') ? '4 2' : '9 4';
+      reply('* SEARCH $found\r\n$tag OK done\r\n');
+    });
+    final day = DateTime(2026, 12, 31);
+    Future<List<int>> search(List<String> senders) =>
+        session.searchSentDateRange(day, day, senders: senders);
+
+    expect(await search(['a@example.test']), [4, 9]);
+    expect(await search(['a', 'b', 'c']), [4, 9]);
+    expect(await search(['a@example.test', 'é@example.test']), [4, 9]);
+    expect(commands, [
+      'A2 $range FROM "a@example.test"',
+      'A3 $range OR OR FROM "a" FROM "b" FROM "c"',
+      'A4 $range',
+    ]);
+
+    commands.clear();
+    final senders = [for (var i = 0; i < 21; i++) 's$i@example.test'];
+    expect(await search(senders), [2, 4, 9]);
+    final firstBatch = senders.take(20).map((sender) => 'FROM "$sender"');
+    expect(commands, [
+      'A5 $range ${'OR ' * 19}${firstBatch.join(' ')}',
+      'A6 $range FROM "s20@example.test"',
+    ]);
+  });
 }
 
+const _megabyte = 1024 * 1024;
+
+String _sizeReply(int uid, int size) =>
+    '* 1 FETCH (UID $uid RFC822.SIZE $size)\r\n';
+
+String _bodyReply(int uid, String body) =>
+    _literalReply(uid, 'From: sender@example.test\r\n\r\n$body');
+
+String _literalReply(int uid, String content) =>
+    '* 1 FETCH (UID $uid BODY[] {${utf8.encode(content).length}}\r\n'
+    '$content)\r\n';
+
+List<(int, String?, bool)> _results(List<MailDownload> downloads) => [
+  for (final download in downloads)
+    (download.uid, download.message?.body, download.tooLarge),
+];
+
+/// Reports [sizes], omitting null ones, and sends a short body for each UID
+/// requested.
+Future<ImapSession> _downloadSession(
+  List<String> commands,
+  Map<int, int?> sizes,
+) => _searchSession((wire, reply) {
+  commands.add(wire.trimRight());
+  final [tag, _, _, uids, ...] = wire.split(' ');
+  for (final uid in uids.split(',').map(int.parse)) {
+    if (wire.contains('BODY.PEEK[]')) {
+      reply(_bodyReply(uid, 'Body $uid'));
+    } else if (sizes[uid] case final size?) {
+      reply(_sizeReply(uid, size));
+    }
+  }
+  reply('$tag OK done\r\n');
+});
+
 Future<ImapSession> _searchSession(
-  void Function(String wire, void Function(String reply) respond) write,
-) async {
-  final server = StreamController<Uint8List>();
-  void reply(String wire) => server.add(Uint8List.fromList(utf8.encode(wire)));
+  void Function(String wire, void Function(String reply) respond) write, {
+  StreamController<Uint8List>? server,
+}) async {
+  final input = server ?? StreamController<Uint8List>();
+  void reply(String wire) => input.add(Uint8List.fromList(utf8.encode(wire)));
 
   reply('* PREAUTH Test server\r\n');
   final session = await ImapSession.openTransport(
-    server.stream,
+    input.stream,
     username: 'me',
     password: 'secret',
-    disconnect: () => unawaited(server.close()),
+    disconnect: () => unawaited(input.close()),
     write: (bytes) {
       final wire = utf8.decode(bytes);
       if (wire == 'A1 EXAMINE INBOX\r\n') {

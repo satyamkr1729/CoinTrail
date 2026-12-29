@@ -195,7 +195,8 @@ void main() {
         requests.add(commands);
         return _openMailbox(
           commands,
-          {2: firstReceipt, 22: secondReceipt},
+          {2: firstReceipt, 102: secondReceipt},
+          searchUids: '2:102',
           onProgress: onProgress,
           onClose: () => closes++,
         );
@@ -214,10 +215,10 @@ void main() {
 
     await expectLater(capture(), throwsStateError);
     expect(closes, 1);
-    expect(progress.last.total, 21);
-    expect(progress.last.processed, 20);
+    expect(progress.last.total, 101);
+    expect(progress.last.processed, 100);
     expect(progress.last.saved, 1);
-    expect(progress.last.skipped, 19);
+    expect(progress.last.skipped, 99);
     final first = store.saved.values.single;
     expect(first.date, DateTime.utc(2026, 11, 29, 13));
     expect(first.values.amountMinor, 128015);
@@ -235,10 +236,10 @@ void main() {
     await capture();
     expect(closes, 2);
     expect(progress.first.total, isNull);
-    expect(progress.last.processed, 21);
+    expect(progress.last.processed, 101);
     expect(progress.last.saved, 1);
     expect(progress.last.duplicates, 1);
-    expect(progress.last.skipped, 19);
+    expect(progress.last.skipped, 99);
     expect(store.saved, hasLength(2));
     expect(store.saved[first.hash]?.category, TransactionCategory.groceries);
     expect(
@@ -254,19 +255,20 @@ void main() {
     expect(fallback, isNot(contains('categoryRulePosition')));
     expect(store.cursorAccesses, 0);
 
-    final firstBatch = List.generate(20, (index) => index + 2).join(',');
+    final firstBatch = List.generate(100, (index) => index + 2).join(',');
     for (final commands in requests) {
       expect(
         commands[2],
-        'UID SEARCH SENTSINCE 31-Dec-2026 SENTBEFORE 1-Jan-2027',
+        'UID SEARCH SENTSINCE 31-Dec-2026 SENTBEFORE 1-Jan-2027 '
+        'FROM "bank@example.test"',
       );
       expect(commands.where((command) => command.contains('HEADER.FIELDS')), [
         'UID FETCH $firstBatch (UID BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])',
-        'UID FETCH 22 (UID BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])',
+        'UID FETCH 102 (UID BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])',
       ]);
       expect(
         commands.where((command) => command.endsWith('(UID BODY.PEEK[])')),
-        ['UID FETCH 2 (UID BODY.PEEK[])', 'UID FETCH 22 (UID BODY.PEEK[])'],
+        ['UID FETCH 2 (UID BODY.PEEK[])', 'UID FETCH 102 (UID BODY.PEEK[])'],
       );
     }
   });
@@ -334,7 +336,12 @@ void main() {
           7: receipt.replaceFirst('97.25', 'Private invalid value'),
         },
         searchUids: '1:7',
-        headers: {2: null, 4: _receiptHeaders, 5: _receiptHeaders},
+        headers: {
+          2: null,
+          3: _receiptHeaders.replaceFirst('bank@', 'mybank@'),
+          4: _receiptHeaders,
+          5: _receiptHeaders,
+        },
         oversized: {5},
         onProgress: onProgress,
         onClose: () {},
@@ -489,16 +496,16 @@ void main() {
 
       final cache = InboxCache(store, shared: true);
       final commands = <String>[];
-      var lastUid = 22;
+      var lastUid = 102;
       final workspace = MailWorkspace(
         store,
         openSession: (account, password, {onProgress}) => _openMailbox(
           commands,
           {
             2: firstReceipt,
-            22: secondReceipt,
-            23: firstReceipt,
-            24: thirdReceipt,
+            102: secondReceipt,
+            103: firstReceipt,
+            104: thirdReceipt,
           },
           searchUids: '1:$lastUid',
           onClose: () {},
@@ -517,7 +524,7 @@ void main() {
         isCurrent: () => true,
       );
       expect(foreground?.headers.map((header) => header.uid), [
-        for (var uid = 22; uid >= 3; uid--) uid,
+        for (var uid = 102; uid >= 83; uid--) uid,
       ]);
       commands.clear();
 
@@ -530,21 +537,23 @@ void main() {
       );
       final initial = await cache.index(_account.id);
       expect(initial?.validity, 9);
-      expect(initial?.syncedThrough, 22);
-      expect(initial?.uids, List.generate(22, (index) => 22 - index));
-      expect((await cache.headers(_account.id, 9, [2, 3, 22])).keys, [
+      expect(initial?.syncedThrough, 102);
+      expect(initial?.uids, List.generate(102, (index) => 102 - index));
+      expect((await cache.headers(_account.id, 9, [2, 3, 102])).keys, [
         2,
         3,
-        22,
+        102,
       ]);
       expect(store.currentCursor.lastUid, 1);
       expect(store.saved, isEmpty);
       expect(reported, isEmpty);
+      final uncached = List.generate(81, (index) => index + 2).join(',');
       expect(commands.where((command) => command.startsWith('UID SEARCH')), [
         'UID SEARCH ALL',
       ]);
       expect(commands.where((command) => command.contains('HEADER.FIELDS')), [
-        'UID FETCH 2 (UID BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])',
+        'UID FETCH $uncached '
+            '(UID BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])',
       ]);
       expect(
         commands.where((command) => command.endsWith('(UID BODY.PEEK[])')),
@@ -562,7 +571,7 @@ void main() {
         ),
         throwsStateError,
       );
-      expect(store.currentCursor.lastUid, 21);
+      expect(store.currentCursor.lastUid, 101);
       expect(store.saved.values.single.values.merchant, 'First shop');
       expect(reported, [store.saved.values.single]);
       expect(
@@ -571,7 +580,7 @@ void main() {
       );
 
       commands.clear();
-      lastUid = 24;
+      lastUid = 104;
       await workspace.syncAccount(
         _account,
         rules,
@@ -580,9 +589,9 @@ void main() {
         onTransactionSaved: report,
       );
       final indexed = await cache.index(_account.id);
-      expect(indexed?.uids.first, 24);
-      expect(indexed?.syncedThrough, 24);
-      expect(store.currentCursor.lastUid, 24);
+      expect(indexed?.uids.first, 104);
+      expect(indexed?.syncedThrough, 104);
+      expect(store.currentCursor.lastUid, 104);
       expect(store.saved.values.map((txn) => txn.values.merchant), [
         'First shop',
         'Second shop',
@@ -610,18 +619,72 @@ void main() {
         'UID SEARCH ALL',
       ]);
       expect(commands.where((command) => command.contains('HEADER.FIELDS')), [
-        'UID FETCH 23,24 (UID BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])',
+        'UID FETCH 103,104 (UID BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])',
       ]);
       expect(
         commands.where((command) => command.endsWith('(UID BODY.PEEK[])')),
-        [
-          'UID FETCH 22 (UID BODY.PEEK[])',
-          'UID FETCH 23 (UID BODY.PEEK[])',
-          'UID FETCH 24 (UID BODY.PEEK[])',
-        ],
+        ['UID FETCH 102,103,104 (UID BODY.PEEK[])'],
       );
     },
   );
+
+  test('sync retries a batch that failed after saving some mail', () async {
+    final logs = _recordDebugLogs();
+    final receipt = _receipt('First shop', '1,280.15');
+    final store = _CaptureStore(initialCursor: const InboxCursor(9, 1));
+    final reported = <String>[];
+    final commands = <String>[];
+    final workspace = MailWorkspace(
+      store,
+      openSession: (account, password, {onProgress}) => _openMailbox(
+        commands,
+        {
+          2: receipt,
+          3: _receipt('Second shop', '900.25'),
+          4: _receipt('Third shop', '8.10'),
+        },
+        searchUids: '2:4',
+        onClose: () {},
+      ),
+    );
+    Future<void> sync() => workspace.syncAccount(
+      _account,
+      [_receiptRule(receipt, 'First shop', '1,280.15')],
+      categorySettings: CategoryRuleSettings(),
+      onTransactionSaved: (transaction) async =>
+          reported.add(transaction.values.merchant),
+    );
+
+    await expectLater(sync(), throwsStateError);
+    expect(store.currentCursor.lastUid, 1);
+    expect(reported, ['First shop']);
+
+    await sync();
+    expect(store.currentCursor.lastUid, 4);
+    expect(store.saved, hasLength(3));
+    expect(reported, ['First shop', 'Second shop', 'Third shop']);
+    expect(
+      commands.where(
+        (command) =>
+            command.contains('RFC822.SIZE') ||
+            command.endsWith('(UID BODY.PEEK[])'),
+      ),
+      [
+        for (var attempt = 0; attempt < 2; attempt++) ...[
+          'UID FETCH 2,3,4 (UID RFC822.SIZE)',
+          'UID FETCH 2,3,4 (UID BODY.PEEK[])',
+        ],
+      ],
+    );
+    expect(
+      logs.where(
+        (line) => line.startsWith(
+          'Cointrail INFO mailbox.messages_downloaded {"messages":3,',
+        ),
+      ),
+      hasLength(2),
+    );
+  });
 
   test('sync continues and checkpoints after a notification fails', () async {
     final logs = _recordDebugLogs();

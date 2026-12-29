@@ -70,6 +70,9 @@ typedef ImapConnector = Future<ImapSession> Function(
   ImapProgress? onProgress,
 });
 
+/// A null message that is not too large no longer exists on the server.
+typedef MailDownload = ({int uid, MailMessage? message, bool tooLarge});
+
 typedef _ImapResponse = ({String line, List<Uint8List?> literals});
 
 class ImapSession {
@@ -79,7 +82,9 @@ class ImapSession {
   static const _connectionTimeout = Duration(seconds: 12);
   static const _signInTimeout = Duration(seconds: 25);
   static const _maxMessageBytes = 10 * 1024 * 1024;
+  static const _maxGroupBytes = 4 * 1024 * 1024;
   static const _maxReplyBytes = 32 * 1024 * 1024;
+  static const _maxSearchSenders = 20;
   static const _maxUid = 4294967295;
   static const _searchMonths = [
     'Jan',
@@ -113,6 +118,8 @@ class ImapSession {
   final void Function() _disconnect;
   late final int uidValidity;
   late final int? uidNext;
+  int downloadedMessages = 0;
+  int downloadedBytes = 0;
   int _tag = 0;
   bool _closed = false;
   bool _commandRunning = false;
@@ -256,8 +263,31 @@ class ImapSession {
         : uids.where((uid) => uid > afterUid).toList();
   }
 
-  Future<List<int>> searchSentDateRange(DateTime start, DateTime end) {
-    return _search(_sentDateRange(start, end));
+  /// Returns candidate UIDs, limited to [senders] when the server can match
+  /// them. IMAP FROM matches substrings, so callers also check parsed headers.
+  Future<List<int>> searchSentDateRange(
+    DateTime start,
+    DateTime end, {
+    List<String> senders = const [],
+  }) async {
+    final range = _sentDateRange(start, end);
+    // Some servers reject searches containing non-ASCII text.
+    final filtered = senders.isNotEmpty && !senders.any(_nonAscii.hasMatch);
+    AppLog.debug('imap.sent_date_search', {
+      'senders': senders.length,
+      'senderFilter': filtered,
+    });
+    if (!filtered) return _search(range);
+    final found = <int>{};
+    for (var offset = 0; offset < senders.length; offset += _maxSearchSenders) {
+      final from = senders
+          .skip(offset)
+          .take(_maxSearchSenders)
+          .map((sender) => 'FROM ${_quote(sender)}')
+          .reduce((left, right) => 'OR $left $right');
+      found.addAll(await _search('$range $from'));
+    }
+    return found.toList()..sort();
   }
 
   /// Returns candidate UIDs. IMAP FROM matches substrings of the envelope,
@@ -426,30 +456,119 @@ class ImapSession {
   }
 
   Future<MailMessage?> message(int uid) async {
-    final sizes = await _command('UID FETCH $uid (UID RFC822.SIZE)');
-    final sizeField = RegExp(r'\bRFC822\.SIZE (\d+)\b', caseSensitive: false);
-    for (final reply in sizes.where((reply) => _fetch.hasMatch(reply.line))) {
-      if (int.tryParse(_uid.firstMatch(reply.line)?[1] ?? '') != uid) continue;
-      final bytes = int.tryParse(sizeField.firstMatch(reply.line)?[1] ?? '');
-      if (bytes != null && bytes > _maxMessageBytes) {
-        throw const ImapMessageTooLarge();
-      }
-    }
-    final replies = await _command(
-      'UID FETCH $uid (UID BODY.PEEK[])',
-      literalLimit: _maxMessageBytes,
-    );
-    for (final reply in replies.where((reply) => _fetch.hasMatch(reply.line))) {
-      if (int.tryParse(_uid.firstMatch(reply.line)?[1] ?? '') != uid ||
-          reply.literals.isEmpty) {
-        continue;
-      }
-      final bytes = reply.literals.first;
-      if (bytes == null) throw const ImapMessageTooLarge();
-      return Isolate.run(() => MailMessage.parse(uid, bytes));
-    }
-    return null;
+    final download = await messages([uid]).first;
+    if (download.tooLarge) throw const ImapMessageTooLarge();
+    return download.message;
   }
+
+  /// Yields one result per UID, in the order requested. Each size-limited group
+  /// is downloaded only once the listener reaches it.
+  Stream<MailDownload> messages(List<int> uids) async* {
+    if (uids.isEmpty) return;
+    final sizes = await _messageSizes(uids);
+    var start = 0;
+    while (start < uids.length) {
+      final group = <int>[];
+      final tooLarge = <int>{};
+      var groupBytes = 0;
+      var end = start;
+      for (; end < uids.length; end++) {
+        final uid = uids[end];
+        // Without a reported size, assume the largest so it is fetched alone.
+        final size = sizes[uid] ?? _maxMessageBytes;
+        if (size > _maxMessageBytes) {
+          tooLarge.add(uid);
+          continue;
+        }
+        if (group.isNotEmpty && groupBytes + size > _maxGroupBytes) break;
+        group.add(uid);
+        groupBytes += size;
+      }
+      final downloaded = await _downloadGroup(group, tooLarge);
+      for (final uid in uids.getRange(start, end)) {
+        yield (
+          uid: uid,
+          message: downloaded[uid],
+          tooLarge: tooLarge.contains(uid),
+        );
+      }
+      start = end;
+    }
+  }
+
+  Future<Map<int, int>> _messageSizes(List<int> uids) async {
+    final replies = await _command(
+      'UID FETCH ${uids.join(',')} (UID RFC822.SIZE)',
+    );
+    final sizeField = RegExp(r'\bRFC822\.SIZE (\d+)\b', caseSensitive: false);
+    final sizes = <int, int>{};
+    for (final reply in replies.where((reply) => _fetch.hasMatch(reply.line))) {
+      final uid = int.tryParse(_uid.firstMatch(reply.line)?[1] ?? '');
+      final size = int.tryParse(sizeField.firstMatch(reply.line)?[1] ?? '');
+      if (uid != null && size != null) sizes[uid] = size;
+    }
+    return sizes;
+  }
+
+  /// Adds messages that turn out to exceed the size limit to [tooLarge].
+  Future<Map<int, MailMessage>> _downloadGroup(
+    List<int> uids,
+    Set<int> tooLarge,
+  ) async {
+    final elapsed = Stopwatch()..start();
+    final requested = uids.toSet();
+    final raw = <int, Uint8List>{};
+    var bytes = 0;
+    var parsed = const <int, MailMessage>{};
+    if (uids.isNotEmpty) {
+      try {
+        final replies = await _command(
+          'UID FETCH ${uids.join(',')} (UID BODY.PEEK[])',
+          literalLimit: _maxMessageBytes,
+        );
+        for (final reply in replies.where(
+          (reply) => _fetch.hasMatch(reply.line),
+        )) {
+          final uid = int.tryParse(_uid.firstMatch(reply.line)?[1] ?? '');
+          if (!requested.contains(uid) || reply.literals.isEmpty) continue;
+          final content = reply.literals.first;
+          if (content == null) {
+            tooLarge.add(uid!);
+          } else {
+            raw[uid!] = content;
+          }
+        }
+        bytes = raw.values.fold(0, (total, content) => total + content.length);
+        if (raw.isNotEmpty) parsed = await _parseMessages(raw);
+      } catch (error, stack) {
+        AppLog.error('imap.messages_download_failed', error, stack, {
+          'requested': uids.length,
+          'received': raw.length,
+        });
+        rethrow;
+      }
+    }
+    downloadedMessages += parsed.length;
+    downloadedBytes += bytes;
+    AppLog.debug('imap.messages_downloaded', {
+      'requested': uids.length,
+      'received': parsed.length,
+      'tooLarge': tooLarge.length,
+      'bytes': bytes,
+      'elapsedMs': elapsed.elapsedMilliseconds,
+    });
+    return parsed;
+  }
+
+  // Static so the isolate closure cannot capture the session's socket.
+  static Future<Map<int, MailMessage>> _parseMessages(
+    Map<int, Uint8List> raw,
+  ) => Isolate.run(
+    () => {
+      for (final MapEntry(key: uid, value: bytes) in raw.entries)
+        uid: MailMessage.parse(uid, bytes),
+    },
+  );
 
   void close() {
     if (_closed) return;

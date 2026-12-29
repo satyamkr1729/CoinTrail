@@ -1141,7 +1141,10 @@ void main() {
         commands[otherAccount.id]!.where(
           (command) => command.contains('SENTSINCE'),
         ),
-        ['UID SEARCH SENTSINCE 1-Jun-2025 SENTBEFORE 3-Jun-2025'],
+        [
+          'UID SEARCH SENTSINCE 1-Jun-2025 SENTBEFORE 3-Jun-2025 '
+              'FROM "alerts@harborbank.example"',
+        ],
       );
       expect(
         (commands[account.id] ?? []).any(
