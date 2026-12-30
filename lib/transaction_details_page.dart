@@ -55,10 +55,19 @@ class _TransactionDetailsPageState extends State<TransactionDetailsPage> {
 
   SavedTransaction get _original => widget.transaction;
   bool get _adding => widget.onDelete == null;
+  bool get _hasUnavailableMerchant =>
+      !_adding && _original.values.merchant == RuleValues.unavailableMerchant;
+
+  String _merchantValue(String input) {
+    final merchant = input.trim();
+    return merchant.isEmpty && _hasUnavailableMerchant
+        ? RuleValues.unavailableMerchant
+        : merchant;
+  }
 
   bool get _dirty =>
       _description.text.trim() != _original.description ||
-      _merchant.text.trim() != _original.values.merchant ||
+      _merchantValue(_merchant.text) != _original.values.merchant ||
       (_adding
           ? _amount.text.trim().isNotEmpty
           : parseAmountMinor(_amount.text) != _original.values.amountMinor) ||
@@ -72,7 +81,9 @@ class _TransactionDetailsPageState extends State<TransactionDetailsPage> {
   void initState() {
     super.initState();
     _description = TextEditingController(text: _original.description);
-    _merchant = TextEditingController(text: _original.values.merchant);
+    _merchant = TextEditingController(
+      text: _hasUnavailableMerchant ? '' : _original.values.merchant,
+    );
     _amount = TextEditingController(
       text: _adding ? '' : _original.values.amount,
     );
@@ -173,7 +184,7 @@ class _TransactionDetailsPageState extends State<TransactionDetailsPage> {
   Future<void> _save() async {
     if (_working) return;
     final formValid = _form.currentState!.validate();
-    final merchant = _merchant.text.trim();
+    final merchant = _merchantValue(_merchant.text);
     final amountMinor = parseAmountMinor(_amount.text);
     final category = _category;
     if (!formValid ||
@@ -184,7 +195,11 @@ class _TransactionDetailsPageState extends State<TransactionDetailsPage> {
         _adding
             ? 'transaction.add_validation_failed'
             : 'transaction.edit_validation_failed',
-        {'categoryMissing': category == null},
+        {
+          'categoryMissing': category == null,
+          'merchantMissing': merchant.isEmpty,
+          'merchantUnavailable': merchant == RuleValues.unavailableMerchant,
+        },
       );
       // Fields outside the list's viewport may not have been validated by the form.
       if (formValid) {
@@ -282,12 +297,19 @@ class _TransactionDetailsPageState extends State<TransactionDetailsPage> {
                   TextFormField(
                     controller: _merchant,
                     enabled: !_working,
-                    decoration: const InputDecoration(
+                    decoration: InputDecoration(
                       labelText: 'Merchant',
-                      prefixIcon: Icon(Icons.storefront_outlined),
+                      hintText: _hasUnavailableMerchant
+                          ? RuleValues.unavailableMerchantDisplayName
+                          : null,
+                      floatingLabelBehavior: _hasUnavailableMerchant
+                          ? FloatingLabelBehavior.always
+                          : null,
+                      prefixIcon: const Icon(Icons.storefront_outlined),
                     ),
-                    validator: (value) =>
-                        (value ?? '').trim().isEmpty ? _merchantRequired : null,
+                    validator: (value) => _merchantValue(value ?? '').isEmpty
+                        ? _merchantRequired
+                        : null,
                   ),
                   const SizedBox(height: 16),
                   TextFormField(

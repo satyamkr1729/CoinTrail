@@ -686,6 +686,8 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     AppLog.info('rule.saved', {
       'ruleId': rule.id,
       'ruleName': rule.name,
+      'markedSources': [for (final source in rule.markedSources) source.name],
+      'merchantSource': rule.merchantSource,
       'paymentMode': rule.paymentMode.id,
       if (previous != null) 'previousPaymentMode': previous.paymentMode.id,
       'rules': rules.length,
@@ -992,7 +994,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     final transaction = transactions.first;
     final removal = count == 1
         ? 'Remove the ${transaction.values.amount} transaction for '
-              '${transaction.values.merchant}?'
+              '${transaction.values.merchantDisplayName}?'
         : 'Remove the selected transactions?';
     final recapture = count == 1
         ? 'You can capture it again from the email.'

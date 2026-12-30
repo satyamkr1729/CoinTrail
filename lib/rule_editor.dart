@@ -8,6 +8,11 @@ import 'payment_mode_field.dart';
 import 'rules.dart';
 import 'transaction_timestamp.dart';
 
+bool _hasReadableSubject(MailHeader header) {
+  final subject = header.subject.trim();
+  return subject.isNotEmpty && subject != '(No subject)';
+}
+
 class MessagePage extends StatefulWidget {
   const MessagePage({
     required this.message,
@@ -82,7 +87,8 @@ class _MessagePageState extends State<MessagePage> {
     final message = widget.message;
     final header = message.header;
     final canCreate =
-        message.body.trim().isNotEmpty && header.sender.isNotEmpty;
+        header.sender.isNotEmpty &&
+        (_hasReadableSubject(header) || message.body.trim().isNotEmpty);
     final theme = Theme.of(context);
     final date = header.date;
     return Scaffold(
@@ -164,6 +170,8 @@ class RuleEditorPage extends StatefulWidget {
   State<RuleEditorPage> createState() => _RuleEditorPageState();
 }
 
+typedef _SampleSelection = ({RuleTextSource source, TextSelection range});
+
 class _RuleEditorPageState extends State<RuleEditorPage> {
   late final _marks = [...widget.initialMarks];
   late final _configuredValues = <RuleField, String>{
@@ -177,44 +185,52 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
     text: widget.previous?.name ?? widget.message.header.subject,
   );
   final _nameFocus = FocusNode();
-  final _sampleFocus = FocusNode(skipTraversal: true);
-  TextSelection? _selection;
+  final _sampleFocus = {
+    for (final source in RuleTextSource.values)
+      source: FocusNode(skipTraversal: true),
+  };
+  _SampleSelection? _selection;
   bool _saving = false;
   String? _error;
 
   @override
   void initState() {
     super.initState();
-    _sampleFocus.addListener(_onSampleFocusChanged);
+    for (final source in RuleTextSource.values) {
+      _sampleFocus[source]!.addListener(() => _onSampleFocusChanged(source));
+    }
   }
 
   @override
   void dispose() {
     _name.dispose();
     _nameFocus.dispose();
-    _sampleFocus.dispose();
+    for (final focus in _sampleFocus.values) {
+      focus.dispose();
+    }
     super.dispose();
   }
 
-  void _onSampleFocusChanged() {
+  void _onSampleFocusChanged(RuleTextSource source) {
     // SelectableText clears its range on blur without a selection callback.
-    if (!_sampleFocus.hasFocus &&
-        _selection != null &&
+    if (!_sampleFocus[source]!.hasFocus &&
+        _selection?.source == source &&
         WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) {
       setState(() => _selection = null);
     }
   }
 
   void _onSampleSelectionChanged(
+    RuleTextSource source,
     TextSelection selection,
-    SelectionChangedCause? _,
   ) {
     final active =
         selection.isValid &&
             !selection.isCollapsed &&
-            selection.end <= widget.message.body.length
-        ? selection
+            selection.end <= source.textOf(widget.message).length
+        ? (source: source, range: selection)
         : null;
+    if (active == null && _selection?.source != source) return;
     if ((active == null) != (_selection == null)) {
       setState(() => _selection = active);
     } else {
@@ -222,11 +238,11 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
     }
   }
 
-  TextSelection? _takeSelection() {
+  _SampleSelection? _takeSelection() {
     final selection = _selection;
     if (selection == null || _saving) return null;
     setState(() => _selection = null);
-    _sampleFocus.unfocus();
+    _sampleFocus[selection.source]!.unfocus();
     return selection;
   }
 
@@ -234,7 +250,8 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
     final selection = _takeSelection();
     if (selection == null) return;
     AppLog.debug('rule.ignore_selection_requested', {
-      'selectionLength': selection.end - selection.start,
+      'source': selection.source.name,
+      'selectionLength': selection.range.end - selection.range.start,
       'labels': _marks.length,
     });
     _applyMark(selection, RuleField.ignore);
@@ -244,7 +261,8 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
     final selection = _takeSelection();
     if (selection == null) return;
     final field = await _openLabelDrawer({
-      'selectionLength': selection.end - selection.start,
+      'source': selection.source.name,
+      'selectionLength': selection.range.end - selection.range.start,
     });
     if (!mounted || field == null || _saving) return;
     _applyMark(selection, field);
@@ -332,7 +350,7 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
     final subtitle =
         disabledReason ??
         switch (field) {
-          RuleField.merchant => 'Who sent or received the payment',
+          RuleField.merchant => 'Optional. Who sent or received the payment',
           RuleField.instrument ||
           RuleField.transactionDate ||
           RuleField.transactionTime => 'Optional',
@@ -361,11 +379,11 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
     );
   }
 
-  void _applyMark(TextSelection selection, RuleField field) {
-    final selected = widget.message.body.substring(
-      selection.start,
-      selection.end,
-    );
+  void _applyMark(_SampleSelection selection, RuleField field) {
+    final (:source, :range) = selection;
+    final selected = source
+        .textOf(widget.message)
+        .substring(range.start, range.end);
     if (selected.trim().isEmpty) {
       setState(() => _error = 'Select some text first.');
       return;
@@ -376,10 +394,11 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
       setState(() => _error = amountSelectionError);
       return;
     }
-    final start = selection.start + selected.indexOf(value);
+    final start = range.start + selected.indexOf(value);
     final end = start + value.length;
     if (_marks.any(
       (mark) =>
+          mark.source == source &&
           (field == RuleField.ignore || mark.field != field) &&
           start < mark.end &&
           end > mark.start,
@@ -396,13 +415,17 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
         _marks.removeWhere((mark) => mark.field == field);
         _configuredValues.remove(field);
       }
-      _marks.add(TextMark(start, end, field));
-      _marks.sort((a, b) => a.start.compareTo(b.start));
+      _marks.add(TextMark(start, end, field, source: source));
+      _marks.sort((a, b) {
+        final bySource = a.source.index.compareTo(b.source.index);
+        return bySource == 0 ? a.start.compareTo(b.start) : bySource;
+      });
       _error = null;
     });
     AppLog.info('rule.label_applied', {
       'field': field.name,
-      'selectionLength': selection.end - selection.start,
+      'source': source.name,
+      'selectionLength': range.end - range.start,
       'labels': _marks.length,
       if (replacesConfiguredValue) 'replacedConfiguredValue': true,
     });
@@ -431,6 +454,10 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
         if (name.isNotEmpty) 'ruleName': name,
         'paymentMode': _paymentMode.id,
         'labels': _marks.length,
+        'markedSources': [
+          for (final source in _marks.map((mark) => mark.source).toSet())
+            source.name,
+        ],
         'configuredFields': _configuredFieldNames,
       });
       setState(() => _error = error.message.toString());
@@ -449,9 +476,11 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
         'ruleId': rule.id,
         'ruleName': rule.name,
         'paymentMode': rule.paymentMode.id,
+        'merchantSource': rule.merchantSource,
         if (widget.previous case final previous?)
           'previousPaymentMode': previous.paymentMode.id,
         'labels': _marks.length,
+        'markedSources': [for (final source in rule.markedSources) source.name],
         'configuredFields': [
           for (final field in rule.configuredValues.keys) field.name,
         ],
@@ -465,19 +494,20 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
     }
   }
 
-  TextSpan _highlightedBody() {
-    final body = widget.message.body;
+  TextSpan _highlightedSample(RuleTextSource source) {
+    final text = source.textOf(widget.message);
     final colors = Theme.of(context).colorScheme;
     final children = <TextSpan>[];
     var offset = 0;
     for (final mark in _marks) {
+      if (mark.source != source) continue;
       if (offset < mark.start) {
-        children.add(TextSpan(text: body.substring(offset, mark.start)));
+        children.add(TextSpan(text: text.substring(offset, mark.start)));
       }
       final style = _fieldStyle(mark.field, colors);
       children.add(
         TextSpan(
-          text: body.substring(mark.start, mark.end),
+          text: text.substring(mark.start, mark.end),
           // Flutter paints the active selection below the text background.
           style: style.copyWith(
             backgroundColor: style.backgroundColor?.withValues(alpha: 0.6),
@@ -486,14 +516,49 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
       );
       offset = mark.end;
     }
-    children.add(TextSpan(text: body.substring(offset)));
+    children.add(TextSpan(text: text.substring(offset)));
     return TextSpan(children: children);
+  }
+
+  Widget _samplePaper(RuleTextSource source, ThemeData theme) {
+    final isSubject = source == RuleTextSource.subject;
+    final canSelect = isSubject
+        ? _hasReadableSubject(widget.message.header)
+        : widget.message.body.trim().isNotEmpty;
+    return _EmailPaper(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            isSubject ? 'Subject' : 'Body',
+            style: theme.textTheme.labelMedium?.copyWith(
+              color: theme.colorScheme.onSurfaceVariant,
+            ),
+          ),
+          const SizedBox(height: 4),
+          if (canSelect)
+            SelectableText.rich(
+              _highlightedSample(source),
+              key: ValueKey('rule-sample-${source.name}'),
+              focusNode: _sampleFocus[source],
+              style: isSubject ? theme.textTheme.bodyLarge : _emailStyle,
+              onSelectionChanged: (range, _) =>
+                  _onSampleSelectionChanged(source, range),
+              contextMenuBuilder: _sampleContextMenu,
+            )
+          else
+            Text(isSubject ? '(No subject)' : 'No readable body text.'),
+        ],
+      ),
+    );
   }
 
   Widget _labelChip(TextMark mark, ColorScheme colors) {
     final field = mark.field;
     final style = _fieldStyle(field, colors);
-    final value = widget.message.body.substring(mark.start, mark.end);
+    final value = mark.source
+        .textOf(widget.message)
+        .substring(mark.start, mark.end);
     final warning = switch (field) {
       RuleField.transactionDate
           when !isValidTransactionDate(
@@ -520,7 +585,9 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
       onDeleted: _saving
           ? null
           : () {
-              if (_selection != null) _sampleFocus.unfocus();
+              if (_selection case final selection?) {
+                _sampleFocus[selection.source]!.unfocus();
+              }
               setState(() {
                 _selection = null;
                 _marks.remove(mark);
@@ -734,10 +801,11 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
                 const SizedBox(width: 8),
                 Expanded(
                   child: Text(
-                    'Select the amount and merchant in the email, then choose '
-                    'Label below. Payment instrument, transaction date, and '
-                    'transaction time are optional. Choose Ignore text for '
-                    'text you want to skip when matching.',
+                    'Select the amount in the subject or body, then choose '
+                    'Label. You can label the merchant or enter a value below. '
+                    'Merchant, payment instrument, date, and time are optional. '
+                    'Choose Ignore text for parts that can vary. '
+                    'Unmarked sections must match exactly.',
                     style: theme.textTheme.bodyMedium?.copyWith(
                       color: theme.colorScheme.onSurfaceVariant,
                       fontStyle: FontStyle.italic,
@@ -758,34 +826,9 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
               ),
             ],
             const SizedBox(height: 12),
-            _EmailPaper(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    'Subject',
-                    style: theme.textTheme.labelMedium?.copyWith(
-                      color: theme.colorScheme.onSurfaceVariant,
-                    ),
-                  ),
-                  const SizedBox(height: 4),
-                  Text(
-                    widget.message.header.subject,
-                    style: theme.textTheme.bodyLarge,
-                  ),
-                ],
-              ),
-            ),
+            _samplePaper(RuleTextSource.subject, theme),
             const SizedBox(height: 8),
-            _EmailPaper(
-              child: SelectableText.rich(
-                _highlightedBody(),
-                focusNode: _sampleFocus,
-                style: _emailStyle,
-                onSelectionChanged: _onSampleSelectionChanged,
-                contextMenuBuilder: _sampleContextMenu,
-              ),
-            ),
+            _samplePaper(RuleTextSource.body, theme),
             for (final field in _configuredValues.keys)
               _configuredValueRow(field, theme.colorScheme),
             const SizedBox(height: 12),
@@ -858,7 +901,12 @@ class _RulePreviewPageState extends State<_RulePreviewPage> {
     final results =
         <({MailRule rule, RuleValues? values, CategoryMatch? category})>[];
     for (final rule in widget.rules) {
-      final context = {'run': run, 'ruleId': rule.id, 'ruleName': rule.name};
+      final context = {
+        'run': run,
+        'ruleId': rule.id,
+        'ruleName': rule.name,
+        'merchantSource': rule.merchantSource,
+      };
       try {
         final values = rule.match(
           widget.message,
@@ -912,6 +960,7 @@ class _RulePreviewPageState extends State<_RulePreviewPage> {
       AppLog.error('transaction.manual_save_failed', error, stack, {
         'ruleId': rule.id,
         'ruleName': rule.name,
+        'merchantSource': rule.merchantSource,
       });
       if (mounted) {
         setState(() => _notice = 'Couldn’t save the transaction. Try again.');
@@ -970,7 +1019,7 @@ class _RulePreviewPageState extends State<_RulePreviewPage> {
                         ),
                         _ExtractedValue(
                           label: RuleField.merchant.label,
-                          value: values.merchant,
+                          value: values.merchantDisplayName,
                         ),
                         if (values.instrument case final instrument?)
                           _ExtractedValue(

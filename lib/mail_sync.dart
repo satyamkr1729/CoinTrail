@@ -121,7 +121,7 @@ class AndroidMailSync {
     AppLog.debug('sync.transaction_notification_requested');
     final posted = await channel.invokeMethod<bool>('notifyTransactionSaved', {
       'hash': transaction.hash,
-      'merchant': transaction.values.merchant,
+      'merchant': transaction.values.merchantDisplayName,
       'amount': transaction.values.amount,
       'direction': transaction.direction.name,
     });

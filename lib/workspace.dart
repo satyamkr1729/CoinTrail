@@ -849,6 +849,10 @@ class MailWorkspace {
       } catch (error, stack) {
         AppLog.error('capture.rule_evaluation_failed', error, stack, {
           'ruleId': rule.id,
+          'merchantSource': rule.merchantSource,
+          'markedSources': [
+            for (final source in rule.markedSources) source.name,
+          ],
         });
         _logCaptureOutcome(
           email,
@@ -875,6 +879,7 @@ class MailWorkspace {
       } catch (error, stack) {
         AppLog.error('capture.transaction_save_failed', error, stack, {
           'ruleId': rule.id,
+          'merchantSource': rule.merchantSource,
           ...match.categoryMatch.logFields,
         });
         _logCaptureOutcome(email, 'failed', reason: 'save_failed', rule: rule);
@@ -898,7 +903,8 @@ class MailWorkspace {
           rejection = {'reason': 'sender_mismatch'};
         case 'block_failed':
           rejection = {
-            'reason': 'template_mismatch',
+            'reason': fields['reason'] ?? 'template_mismatch',
+            'source': ?fields['source'],
             'block': ?fields['block'],
             'part': ?fields['part'],
             'afterField': ?fields['afterField'],
@@ -907,6 +913,7 @@ class MailWorkspace {
         case 'field_rejected':
           rejection = {
             'reason': ?fields['reason'],
+            'source': ?fields['source'],
             'field': ?fields['field'],
             'block': ?fields['block'],
           };
@@ -926,6 +933,7 @@ class MailWorkspace {
         'ruleId': rule.id,
         'ruleName': rule.name,
         'matched': match != null,
+        if (match != null) 'merchantSource': rule.merchantSource,
         if (match != null && rule.configuredValues.isNotEmpty)
           'configuredFields': [
             for (final field in rule.configuredValues.keys) field.name,

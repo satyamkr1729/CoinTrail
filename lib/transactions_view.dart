@@ -73,8 +73,10 @@ class TransactionFilter {
   bool matches(SavedTransaction transaction) {
     if (direction != null && transaction.direction != direction) return false;
     final text = query.trim().toLowerCase();
+    final values = transaction.values;
     return transaction.description.toLowerCase().contains(text) ||
-        transaction.values.merchant.toLowerCase().contains(text);
+        values.merchant.toLowerCase().contains(text) ||
+        values.merchantDisplayName.toLowerCase().contains(text);
   }
 }
 
@@ -777,7 +779,8 @@ class _TransactionCard extends StatelessWidget {
     final theme = Theme.of(context);
     final colors = theme.colorScheme;
     final description = transaction.description.trim();
-    final merchant = transaction.values.merchant;
+    final values = transaction.values;
+    final merchant = values.merchantDisplayName;
     final time = MaterialLocalizations.of(context).formatTimeOfDay(
       TimeOfDay.fromDateTime(transaction.date.toLocal()),
       alwaysUse24HourFormat: MediaQuery.alwaysUse24HourFormatOf(context),
@@ -818,7 +821,8 @@ class _TransactionCard extends StatelessWidget {
             children: [
               if (description.isNotEmpty) ...[
                 Text(
-                  merchant.characters.length > 10
+                  values.merchant != RuleValues.unavailableMerchant &&
+                          merchant.characters.length > 10
                       ? '${merchant.characters.take(10).string.trimRight()}…'
                       : merchant,
                   semanticsLabel: merchant,

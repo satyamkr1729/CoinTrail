@@ -278,6 +278,27 @@ void main() {
     expect(find.text('Neighbourhood Grocer'), findsOneWidget);
   });
 
+  testWidgets('Shows and searches the unavailable merchant label', (
+    tester,
+  ) async {
+    final transaction = _transaction('NA', _now, 100);
+    await _pumpView(tester, [transaction]);
+    final title = tester.widget<ListTile>(find.byType(ListTile)).title as Text;
+    expect(title.data, 'Not Available');
+
+    await _pumpView(tester, [
+      transaction.copyWith(description: 'Parking'),
+      _transaction('Grocer', _now, 200),
+    ]);
+    expect(find.text('Not Available'), findsOneWidget);
+    expect(find.text('Not Availa…'), findsNothing);
+    for (final query in ['not available', 'na']) {
+      await _search(tester, query);
+      expect(find.text('Parking'), findsOneWidget);
+      expect(find.text('Grocer'), findsNothing);
+    }
+  });
+
   testWidgets('Uses a medium weight only for the card title line', (
     tester,
   ) async {
@@ -1160,6 +1181,71 @@ void main() {
     await tester.pumpAndSettle();
     expect(saved, hasLength(2));
     expect(find.text('Open details'), findsOneWidget);
+  });
+
+  testWidgets('Preserves an unavailable merchant until a name is entered', (
+    tester,
+  ) async {
+    final transaction = _transaction('NA', _now, 100);
+    final saved = <SavedTransaction>[];
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Builder(
+          builder: (context) => Scaffold(
+            body: TextButton(
+              onPressed: () => Navigator.of(context).push<void>(
+                MaterialPageRoute(
+                  builder: (context) => TransactionDetailsPage(
+                    transaction: transaction,
+                    readEmailBody: () async => null,
+                    onSave: (transaction) async {
+                      saved.add(transaction);
+                      return true;
+                    },
+                    onDelete: () async => false,
+                  ),
+                ),
+              ),
+              child: const Text('Open details'),
+            ),
+          ),
+        ),
+      ),
+    );
+
+    Future<void> openDetails() async {
+      await tester.tap(find.text('Open details'));
+      await tester.pumpAndSettle();
+    }
+
+    final merchant = find.widgetWithText(TextFormField, 'Merchant');
+    final merchantInput = find.descendant(
+      of: merchant,
+      matching: find.byType(EditableText),
+    );
+    await openDetails();
+    expect(find.text('Not Available'), findsOneWidget);
+    expect(tester.widget<EditableText>(merchantInput).controller.text, isEmpty);
+    await tester.tap(find.byType(BackButton));
+    await tester.pumpAndSettle();
+    expect(find.text('Open details'), findsOneWidget);
+
+    await openDetails();
+    await tester.enterText(
+      find.widgetWithText(TextFormField, 'Amount'),
+      '4.25',
+    );
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+    expect(saved.single.values.merchant, 'NA');
+    expect(saved.single.values.amountMinor, 425);
+
+    await openDetails();
+    await tester.enterText(merchant, '  Local Cafe  ');
+    await tester.tap(find.text('Save'));
+    await tester.pumpAndSettle();
+    expect(saved, hasLength(2));
+    expect(saved.last.values.merchant, 'Local Cafe');
   });
 
   testWidgets('Requires a fresh category when direction changes', (

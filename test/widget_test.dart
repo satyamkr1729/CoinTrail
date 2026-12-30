@@ -231,7 +231,7 @@ void main() {
     };
 
     final transactions = {
-      'receipt-to-delete': receipt('receipt-to-delete', 'Bookshop', 8000),
+      'receipt-to-delete': receipt('receipt-to-delete', 'NA', 8000),
       'other-receipt': receipt('other-receipt', 'Grocer', 4000),
     };
     var failDelete = true;
@@ -257,6 +257,7 @@ void main() {
           final stored = transactions[fields['hash']]!;
           expect(fields, isNot(contains('captureMetadata')));
           expect(fields, isNot(contains('emailBody')));
+          expect(fields['merchant'], 'NA');
           expect(fields['category'], 'daily_consumables');
           expect(fields['paymentMode'], 'upi');
           if (failUpdate) {
@@ -300,7 +301,7 @@ void main() {
       find.bySemanticsLabel(RegExp(r'Daily expenditure 120\.00$')),
       findsOneWidget,
     );
-    await tester.longPress(find.text('Bookshop'));
+    await tester.longPress(find.text('Not Available'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Grocer'));
     await tester.pumpAndSettle();
@@ -325,7 +326,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byType(Checkbox), findsNothing);
 
-    await tester.tap(find.text('Bookshop'));
+    await tester.tap(find.text('Not Available'));
     await tester.pumpAndSettle();
     final mode = find.byType(DropdownButtonFormField<PaymentMode>);
     expect(
@@ -453,6 +454,10 @@ void main() {
     final delete = find.text('Delete transaction');
     await tester.tap(delete);
     await tester.pumpAndSettle();
+    expect(
+      find.textContaining('Remove the 80.00 transaction for Not Available?'),
+      findsOneWidget,
+    );
     await tester.tap(find.text('Cancel'));
     await tester.pumpAndSettle();
     expect(transactions, hasLength(2));
@@ -1356,19 +1361,16 @@ void main() {
     expect(find.byTooltip('Remove Amount label'), findsOneWidget);
     expect(find.byTooltip('Remove Ignore text label'), findsOneWidget);
     final editorScroll = find.byType(Scrollable).first;
-    final subject = find.widgetWithText(Column, 'Subject');
+    final subject = find.byKey(const ValueKey('rule-sample-subject'));
     await tester.scrollUntilVisible(subject, 120, scrollable: editorScroll);
     expect(
-      find.descendant(of: subject, matching: find.text(sample.header.subject)),
-      findsOneWidget,
+      tester.widget<SelectableText>(subject).textSpan!.toPlainText(),
+      sample.header.subject,
     );
-    await tester.scrollUntilVisible(
-      find.byType(SelectableText),
-      120,
-      scrollable: editorScroll,
-    );
+    final body = find.byKey(const ValueKey('rule-sample-body'));
+    await tester.scrollUntilVisible(body, 120, scrollable: editorScroll);
     final highlights = tester
-        .widget<SelectableText>(find.byType(SelectableText))
+        .widget<SelectableText>(body)
         .textSpan!
         .children!
         .whereType<TextSpan>();
@@ -1436,6 +1438,7 @@ void main() {
     );
     expect(saveLog, contains('"ruleId":"${rule.id}"'));
     expect(saveLog, contains('"ruleName":"${edited.name}"'));
+    expect(saveLog, contains('"markedSources":["body"]'));
     expect(edited.sample.message.hash, sample.hash);
     expect(edited.sample.marks.map((mark) => mark.toJson()), [
       for (final mark in rule.sample.marks) mark.toJson(),
@@ -1505,7 +1508,7 @@ Future<EditableTextState> _selectRuleWord(
   String word, {
   bool lastOccurrence = false,
 }) async {
-  final body = find.byType(SelectableText);
+  final body = find.byKey(const ValueKey('rule-sample-body'));
   if (body.evaluate().isEmpty) {
     await tester.scrollUntilVisible(
       body,

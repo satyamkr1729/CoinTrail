@@ -5,7 +5,7 @@ Standalone Flutter test app for turning bank and wallet emails into structured t
 ## Try the rule workflow
 
 1. From the **App menu**, open **Email rules** and select **Create & test rules**. In the Inbox, open a bank or wallet receipt to preview its email.
-2. Select **Create rule** in the email preview and choose **Debit** or **Credit**. Long-press to label the amount and merchant, and optionally the payment instrument. Select just the amount, such as `1,250.50` from `INR 1,250.50`. Mark changing text such as a reference number as **Ignore text**.
+2. Select **Create rule** in the email preview and choose **Debit** or **Credit**. Long-press to label the amount, selecting just the number, such as `1,250.50` from `INR 1,250.50`. You can label a merchant or payment instrument in the email or enter one under **Optional Label value**. Transactions without a merchant show **Not Available**. Mark changing text such as a reference number as **Ignore text**.
 3. Save the rule to return to **Email rules**. To check what it extracts, open the Inbox again with **Create & test rules**, open another receipt, and choose **Test rules**. **Save transaction** writes one record to SQLite per matching email.
 
 Use **Edit** on a rule in **Email rules** to open its stored email and change its labels or ignored text.

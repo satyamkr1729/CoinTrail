@@ -15,11 +15,7 @@ const _sample = MailMessage(
 );
 
 const _secondMessage = MailMessage(
-  header: MailHeader(
-    uid: 2,
-    sender: 'bank@example.com',
-    subject: 'Second alert',
-  ),
+  header: MailHeader(uid: 2, sender: 'bank@example.com', subject: 'Card alert'),
   body: 'Amount: 120\nPaid to: Cafe\nRef: xyz',
   hash: 'second',
 );
@@ -30,19 +26,26 @@ const _categoryRuleMarks = [
   TextMark(30, 33, RuleField.ignore),
 ];
 
-Future<EditableTextState> _selectWord(WidgetTester tester, String word) async {
-  final body = find.byType(SelectableText);
-  if (body.evaluate().isEmpty) {
+Finder _sampleText(RuleTextSource source) =>
+    find.byKey(ValueKey('rule-sample-${source.name}'));
+
+Future<EditableTextState> _selectWord(
+  WidgetTester tester,
+  String word, {
+  RuleTextSource source = RuleTextSource.body,
+}) async {
+  final sample = _sampleText(source);
+  if (sample.evaluate().isEmpty) {
     await tester.scrollUntilVisible(
-      body,
+      sample,
       100,
       scrollable: find.byType(Scrollable).first,
     );
   }
-  await tester.ensureVisible(body);
+  await tester.ensureVisible(sample);
   await tester.pumpAndSettle();
   final selectable = find.descendant(
-    of: body,
+    of: sample,
     matching: find.byType(EditableText),
   );
   final editable = tester.state<EditableTextState>(selectable);
@@ -71,8 +74,9 @@ Future<void> _labelWord(
   String word,
   RuleField field, {
   bool exactRange = false,
+  RuleTextSource source = RuleTextSource.body,
 }) async {
-  final editable = await _selectWord(tester, word);
+  final editable = await _selectWord(tester, word, source: source);
   if (exactRange) {
     final offset = editable.textEditingValue.text.indexOf(word);
     await _adjustSelection(
@@ -108,6 +112,7 @@ Future<void> _openRuleEditor(
   required MailMessage message,
   required Future<void> Function(MailRule) onSave,
   MailRule? previous,
+  List<TextMark> initialMarks = _categoryRuleMarks,
 }) async {
   await tester.pumpWidget(
     MaterialApp(
@@ -118,7 +123,7 @@ Future<void> _openRuleEditor(
               MaterialPageRoute(
                 builder: (_) => RuleEditorPage(
                   message: message,
-                  initialMarks: previous?.sample.marks ?? _categoryRuleMarks,
+                  initialMarks: previous?.sample.marks ?? initialMarks,
                   previous: previous,
                   onSave: onSave,
                 ),
@@ -269,6 +274,13 @@ void main() {
       final tile = tester.widget<ListTile>(_configuredValueOption(label));
       expect(tile.enabled, label == RuleField.instrument, reason: label.label);
     }
+    expect(
+      find.descendant(
+        of: _configuredValueOption(RuleField.merchant),
+        matching: find.text('Labeled in the email'),
+      ),
+      findsOneWidget,
+    );
     await tester.tap(_configuredValueOption(RuleField.transactionDate));
     await tester.pumpAndSettle();
     expect(find.byType(BottomSheet), findsOneWidget);
@@ -381,6 +393,119 @@ void main() {
     expect(saved!.match(message)?.instrument, 'Visa');
   });
 
+  testWidgets('configures a merchant and replaces it with a capture', (
+    tester,
+  ) async {
+    MailRule? saved;
+    Future<void> save(MailRule rule) async => saved = rule;
+    final merchant = _configuredValueOption(RuleField.merchant);
+    final field = find.byKey(const ValueKey('configured-value-merchant'));
+
+    await _openRuleEditor(
+      tester,
+      message: _sample,
+      initialMarks: _categoryRuleMarks
+          .where((mark) => mark.field != RuleField.merchant)
+          .toList(),
+      onSave: save,
+    );
+    await _openConfiguredValueDrawer(tester);
+    for (final field in RuleField.values.where(
+      (field) => field != RuleField.ignore,
+    )) {
+      final tile = tester.widget<ListTile>(_configuredValueOption(field));
+      expect(
+        tile.enabled,
+        field == RuleField.merchant || field == RuleField.instrument,
+        reason: field.label,
+      );
+    }
+    await tester.tap(merchant);
+    await tester.pumpAndSettle();
+    await _revealRuleEditorItem(tester, field);
+    await tester.enterText(field, '  Market  ');
+    await tester.tap(find.text('Save rule'));
+    await tester.pumpAndSettle();
+
+    final configured = MailRule.fromJson(saved!.toJson());
+    expect(configured.configuredValues, {RuleField.merchant: 'Market'});
+    expect(configured.match(_sample)?.merchant, 'Market');
+
+    await _openRuleEditor(
+      tester,
+      message: _sample,
+      previous: configured,
+      onSave: save,
+    );
+    await _revealRuleEditorItem(tester, field);
+    expect(
+      find.descendant(of: field, matching: find.text('Market')),
+      findsOneWidget,
+    );
+    await _labelWord(tester, 'Acme', RuleField.merchant);
+    expect(field, findsNothing);
+    await _openConfiguredValueDrawer(tester);
+    expect(tester.widget<ListTile>(merchant).enabled, isFalse);
+    await tester.tapAt(const Offset(20, 50));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Save changes'));
+    await tester.pumpAndSettle();
+
+    expect(saved!.id, configured.id);
+    expect(saved!.configuredValues, isEmpty);
+    expect(saved!.match(_secondMessage)?.merchant, 'Cafe');
+  });
+
+  testWidgets('saves a blank merchant value and previews the fallback', (
+    tester,
+  ) async {
+    const message = MailMessage(
+      header: MailHeader(
+        uid: 1,
+        sender: 'bank@example.com',
+        subject: 'Card alert',
+      ),
+      body: 'Amount: 50',
+      hash: 'amount-only',
+    );
+    MailRule? saved;
+    RuleValues? transaction;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: MessagePage(
+          message: message,
+          rules: const [],
+          categorySettings: CategoryRuleSettings(),
+          onSaveRule: (rule) async => saved = rule,
+          onSaveTransaction: (_, values, _) async {
+            transaction = values;
+            return true;
+          },
+        ),
+      ),
+    );
+    await tester.tap(find.text('Create rule'));
+    await tester.pumpAndSettle();
+    await _labelWord(tester, '50', RuleField.amount);
+    await _openConfiguredValueDrawer(tester);
+    await tester.tap(_configuredValueOption(RuleField.merchant));
+    await tester.pumpAndSettle();
+    final field = find.byKey(const ValueKey('configured-value-merchant'));
+    await _revealRuleEditorItem(tester, field);
+    await tester.enterText(field, '   ');
+    await tester.tap(find.text('Save rule'));
+    await tester.pumpAndSettle();
+
+    expect(saved!.configuredValues, isEmpty);
+    await tester.tap(find.text('Test rules'));
+    await tester.pumpAndSettle();
+    expect(find.text('Not Available'), findsOneWidget);
+    await tester.tap(find.text('Save transaction'));
+    await tester.pumpAndSettle();
+    expect(transaction?.merchant, RuleValues.unavailableMerchant);
+    expect(transaction?.merchantDisplayName, 'Not Available');
+  });
+
   testWidgets('Identifies rules in traces without logging captured values', (
     tester,
   ) async {
@@ -398,7 +523,11 @@ void main() {
       return MailRule.fromSample(
         name: name,
         sample: MailMessage(
-          header: MailHeader(uid: 4, sender: sender, subject: 'Private sample'),
+          header: MailHeader(
+            uid: 4,
+            sender: sender,
+            subject: _sample.header.subject,
+          ),
           body: body,
           hash: name,
         ),
@@ -475,12 +604,13 @@ void main() {
     );
     expect(saveFailure, contains('"ruleId":"${rules[0].id}"'));
     expect(saveFailure, contains('"ruleName":"${rules[0].name}"'));
+    expect(saveFailure, contains('"merchantSource":"captured"'));
     expect(
       logs.join('\n'),
       isNot(
         matches(
           RegExp(
-            r'Private sample|Private skipped rule|Private transaction failure|'
+            r'Card alert|Private skipped rule|Private transaction failure|'
             r'bank@example\.com|Cafe|Amount: 120|120\.00|"rule":',
           ),
         ),
@@ -535,7 +665,7 @@ void main() {
         );
         await tester.pumpAndSettle();
 
-        final body = find.byType(SelectableText);
+        final body = _sampleText(RuleTextSource.body);
         await tester.scrollUntilVisible(
           body,
           120,
@@ -602,7 +732,7 @@ void main() {
       await tester.pumpAndSettle();
       await _labelWord(tester, 'Acme', RuleField.merchant);
 
-      final body = find.byType(SelectableText);
+      final body = _sampleText(RuleTextSource.body);
       final editable = tester.state<EditableTextState>(
         find.descendant(of: body, matching: find.byType(EditableText)),
       );
@@ -719,7 +849,7 @@ void main() {
       await tester.tap(find.text('Create rule'));
       await tester.pumpAndSettle();
       final instructions = tester.widget<Text>(
-        find.textContaining('Select the amount and merchant in the email'),
+        find.textContaining('Select the amount in the subject or body'),
       );
       expect(instructions.style?.fontStyle, FontStyle.italic);
       expect(
@@ -729,18 +859,17 @@ void main() {
             .onSurfaceVariant,
       );
       expect(find.byIcon(Icons.pan_tool_alt_outlined), findsOneWidget);
-      final subject = find.widgetWithText(Column, 'Subject');
       expect(
-        find.descendant(
-          of: subject,
-          matching: find.text(_sample.header.subject),
-        ),
-        findsOneWidget,
+        tester
+            .widget<SelectableText>(_sampleText(RuleTextSource.subject))
+            .textSpan!
+            .toPlainText(),
+        _sample.header.subject,
       );
       await tester.tap(find.text('Save rule'));
       expect(saved, isNull);
       await tester.pumpAndSettle();
-      expect(find.text('Label the amount and the merchant.'), findsOneWidget);
+      expect(find.text('Label the amount.'), findsOneWidget);
 
       await _selectWord(tester, 'Acme');
       await tester.tap(find.text('Copy'));
@@ -833,6 +962,127 @@ void main() {
       TargetPlatform.iOS,
     }),
   );
+
+  testWidgets('creates and previews a subject rule for an empty-body email', (
+    tester,
+  ) async {
+    const subject = RuleTextSource.subject;
+    const message = MailMessage(
+      header: MailHeader(
+        uid: 1,
+        sender: 'bank@example.com',
+        subject: 'Paid 50 to Acme. Reference abcd',
+      ),
+      body: '',
+      hash: 'subject-first',
+    );
+    const next = MailMessage(
+      header: MailHeader(
+        uid: 2,
+        sender: 'bank@example.com',
+        subject: 'Paid 120 to Cafe. Reference wxyz',
+      ),
+      body: '',
+      hash: 'subject-second',
+    );
+    MailRule? saved;
+    Widget page(MailMessage sample, List<MailRule> rules) => MaterialApp(
+      key: ValueKey(sample.hash),
+      home: MessagePage(
+        message: sample,
+        rules: rules,
+        categorySettings: CategoryRuleSettings(),
+        onSaveRule: (rule) async => saved = rule,
+        onSaveTransaction: (_, _, _) async => false,
+      ),
+    );
+
+    await tester.pumpWidget(page(message, []));
+    await tester.tap(find.text('Create rule'));
+    await tester.pumpAndSettle();
+    expect(find.text('No readable body text.'), findsOneWidget);
+    await _labelWord(tester, '50', RuleField.amount, source: subject);
+    await _labelWord(tester, 'Acme', RuleField.merchant, source: subject);
+    await _labelWord(tester, 'abcd', RuleField.ignore, source: subject);
+    await tester.tap(find.text('Save rule'));
+    await tester.pumpAndSettle();
+
+    expect(saved!.sample.marks.map((mark) => mark.source), [
+      subject,
+      subject,
+      subject,
+    ]);
+    await tester.pumpWidget(page(next, [saved!]));
+    await tester.tap(find.text('Test rules'));
+    await tester.pumpAndSettle();
+    expect(find.text('Save transaction'), findsOneWidget);
+    expect(find.text('Cafe'), findsOneWidget);
+  });
+
+  testWidgets('moves a label across sources and restores both when editing', (
+    tester,
+  ) async {
+    const subject = RuleTextSource.subject;
+    const body = RuleTextSource.body;
+    const message = MailMessage(
+      header: MailHeader(
+        uid: 1,
+        sender: 'bank@example.com',
+        subject: 'Amount: 50 / Merchant: Cafe',
+      ),
+      body: 'Amount: 50 / Merchant: Acme',
+      hash: 'mixed-sample',
+    );
+    MailRule? saved;
+    Future<void> save(MailRule rule) async => saved = rule;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: MessagePage(
+          message: message,
+          rules: const [],
+          categorySettings: CategoryRuleSettings(),
+          onSaveRule: save,
+          onSaveTransaction: (_, _, _) async => false,
+        ),
+      ),
+    );
+    await tester.tap(find.text('Create rule'));
+    await tester.pumpAndSettle();
+
+    await _labelWord(tester, '50', RuleField.amount);
+    await _labelWord(tester, 'Acme', RuleField.merchant);
+    await _labelWord(tester, '50', RuleField.amount, source: subject);
+    await tester.tap(find.text('Save rule'));
+    await tester.pumpAndSettle();
+
+    final rule = saved!;
+    expect(
+      {for (final mark in rule.sample.marks) mark.field: mark.source},
+      {RuleField.amount: subject, RuleField.merchant: body},
+    );
+    await tester.tap(find.text('Test rules'));
+    await tester.pumpAndSettle();
+    expect(find.text('Save transaction'), findsOneWidget);
+    expect(find.text('Acme'), findsOneWidget);
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+
+    await _openRuleEditor(
+      tester,
+      message: message,
+      previous: rule,
+      onSave: save,
+    );
+    for (final (source, value) in [(subject, '50'), (body, 'Acme')]) {
+      final pane = _sampleText(source);
+      await _revealRuleEditorItem(tester, pane);
+      final spans = tester.widget<SelectableText>(pane).textSpan!.children!;
+      final highlighted = spans.whereType<TextSpan>().singleWhere(
+        (span) => span.text == value,
+      );
+      expect(highlighted.style?.backgroundColor, isNotNull);
+    }
+  });
 
   testWidgets('labels and previews the optional transaction date and time', (
     tester,

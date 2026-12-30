@@ -10,13 +10,240 @@ import 'package:flutter_test/flutter_test.dart';
 
 import 'fixtures/sample_mail.dart';
 
-TextMark mark(String body, String selection, RuleField field) {
-  final start = body.indexOf(selection);
+TextMark mark(
+  String text,
+  String selection,
+  RuleField field, {
+  RuleTextSource source = RuleTextSource.body,
+}) {
+  final start = text.indexOf(selection);
   expect(start, isNonNegative, reason: selection);
-  return TextMark(start, start + selection.length, field);
+  return TextMark(start, start + selection.length, field, source: source);
 }
 
+MailMessage emailWithText(String subject, String body) => MailMessage(
+  header: MailHeader(uid: 1, sender: 'bank@example.test', subject: subject),
+  body: body,
+  hash: '$subject\n$body',
+);
+
 void main() {
+  group('Subject and body matching', () {
+    const amount = 'Amount: 15';
+    const merchant = 'Vendor: Acme';
+
+    test(
+      'Combines captures with overlapping offsets in different sections',
+      () {
+        final sample = emailWithText(amount, merchant);
+        final rule = MailRule.fromSample(
+          name: 'Card receipt',
+          sample: sample,
+          marks: [
+            mark(
+              amount,
+              '15',
+              RuleField.amount,
+              source: RuleTextSource.subject,
+            ),
+            mark(merchant, 'Acme', RuleField.merchant),
+          ],
+        );
+        final restored = MailRule.fromJson(
+          jsonDecode(jsonEncode(rule)) as Map<String, dynamic>,
+        );
+
+        expect(
+          restored.sample.marks.map((mark) => (mark.source, mark.start)),
+          unorderedEquals([
+            (RuleTextSource.subject, 8),
+            (RuleTextSource.body, 8),
+          ]),
+        );
+        final match = restored.match(
+          emailWithText('Amount: 20', 'Vendor: Cafe'),
+        );
+        expect(match?.amountMinor, 2000);
+        expect(match?.merchant, 'Cafe');
+        final failures = <Map<String, Object>>[];
+        expect(
+          restored.match(
+            emailWithText('Payment: 20', 'Vendor: Cafe'),
+            trace: (event, fields) {
+              if (event == 'block_failed') failures.add(fields);
+            },
+          ),
+          isNull,
+        );
+        expect(failures.single['source'], 'subject');
+        expect(failures.single, isNot(contains('expected')));
+        expect(
+          restored.match(emailWithText('Amount: 20', 'Account: Cafe')),
+          isNull,
+        );
+      },
+    );
+
+    test('Older rules now require the exact saved subject', () {
+      const body = '$amount\n$merchant';
+      final sample = emailWithText('Card receipt', body);
+      final rule = MailRule.fromSample(
+        name: 'Card receipt',
+        sample: sample,
+        marks: [
+          mark(body, '15', RuleField.amount),
+          mark(body, 'Acme', RuleField.merchant),
+        ],
+      );
+      final legacyJson = rule.toJson()..remove('subjectBlocks');
+      final sampleJson = legacyJson['sample'] as Map<String, dynamic>;
+      for (final mark in sampleJson['marks'] as List) {
+        (mark as Map<String, dynamic>).remove('source');
+      }
+      final restored = MailRule.fromJson(legacyJson);
+
+      expect(restored.match(sample)?.amountMinor, 1500);
+      expect(
+        restored
+            .match(emailWithText('Card receipt', 'Amount: 20\nVendor: Cafe'))
+            ?.merchant,
+        'Cafe',
+      );
+      for (final subject in [
+        'card receipt',
+        'Card  receipt',
+        'Card receipt!',
+        '',
+      ]) {
+        expect(
+          restored.match(emailWithText(subject, body)),
+          isNull,
+          reason: subject,
+        );
+      }
+    });
+
+    test('Compares an unmarked body exactly, including an empty body', () {
+      const subject = '$amount | $merchant';
+      for (final body in ['', 'Payment received.']) {
+        final rule = MailRule.fromSample(
+          name: 'Card receipt',
+          sample: emailWithText(subject, body),
+          marks: [
+            mark(
+              subject,
+              '15',
+              RuleField.amount,
+              source: RuleTextSource.subject,
+            ),
+            mark(
+              subject,
+              'Acme',
+              RuleField.merchant,
+              source: RuleTextSource.subject,
+            ),
+          ],
+        );
+        final restored = MailRule.fromJson(rule.toJson());
+
+        expect(restored.match(emailWithText(subject, body))?.merchant, 'Acme');
+        for (final differentBody in [
+          if (body.isNotEmpty) '',
+          '$body ',
+          'payment received.',
+          'Payment received!',
+        ]) {
+          expect(
+            restored.match(emailWithText(subject, differentBody)),
+            isNull,
+            reason: differentBody,
+          );
+        }
+      }
+    });
+
+    test('Allows the body to vary when explicitly marked as ignored', () {
+      const subject = '$amount | $merchant';
+      const body = 'Boilerplate';
+      final rule = MailRule.fromSample(
+        name: 'Card receipt',
+        sample: emailWithText(subject, body),
+        marks: [
+          mark(subject, '15', RuleField.amount, source: RuleTextSource.subject),
+          mark(
+            subject,
+            'Acme',
+            RuleField.merchant,
+            source: RuleTextSource.subject,
+          ),
+          mark(body, body, RuleField.ignore),
+        ],
+      );
+      final restored = MailRule.fromJson(rule.toJson());
+
+      expect(restored.match(emailWithText(subject, ''))?.merchant, 'Acme');
+      expect(
+        restored.match(emailWithText(subject, 'Another body'))?.merchant,
+        'Acme',
+      );
+      expect(restored.match(emailWithText('Different subject', body)), isNull);
+    });
+
+    test('Keeps both sections checked when a body timestamp row is absent', () {
+      const subject = '$amount | $merchant';
+      const body = 'Transaction time: 6:40 PM';
+      final rule = MailRule.fromSample(
+        name: 'Card receipt',
+        sample: emailWithText(subject, body),
+        marks: [
+          mark(subject, '15', RuleField.amount, source: RuleTextSource.subject),
+          mark(
+            subject,
+            'Acme',
+            RuleField.merchant,
+            source: RuleTextSource.subject,
+          ),
+          mark(body, '6:40 PM', RuleField.transactionTime),
+        ],
+      );
+
+      expect(
+        rule.match(emailWithText(subject, body))?.transactionTime,
+        '6:40 PM',
+      );
+      expect(rule.match(emailWithText(subject, ''))?.merchant, 'Acme');
+      expect(rule.match(emailWithText(subject, 'Other body')), isNull);
+      expect(rule.match(emailWithText('Different subject', '')), isNull);
+    });
+
+    test(
+      'Keeps fixed subject text when a subject timestamp value is absent',
+      () {
+        const subject = 'Card alert time: 6:40 PM';
+        const body = '$amount\n$merchant';
+        final rule = MailRule.fromSample(
+          name: 'Card receipt',
+          sample: emailWithText(subject, body),
+          marks: [
+            mark(
+              subject,
+              '6:40 PM',
+              RuleField.transactionTime,
+              source: RuleTextSource.subject,
+            ),
+            mark(body, '15', RuleField.amount),
+            mark(body, 'Acme', RuleField.merchant),
+          ],
+        );
+
+        final match = rule.match(emailWithText('Card alert time:', body));
+        expect(match?.merchant, 'Acme');
+        expect(match?.transactionTime, isNull);
+        expect(rule.match(emailWithText('Card alert', body)), isNull);
+      },
+    );
+  });
+
   test('Keeps date and time captures separated on the same line', () {
     MailMessage email(String timestamp) => MailMessage(
       header: MailHeader(
@@ -163,6 +390,12 @@ void main() {
       name: 'Harbor card payment',
       sample: sample,
       marks: [
+        mark(
+          sample.header.subject,
+          'Northstar Coffee',
+          RuleField.ignore,
+          source: RuleTextSource.subject,
+        ),
         mark(sample.body, '280.00', RuleField.amount),
         mark(sample.body, 'Northstar Coffee', RuleField.merchant),
         mark(sample.body, '•• 4821', RuleField.instrument),
@@ -175,12 +408,16 @@ void main() {
     );
     expect(restored.sample.message.hash, sample.hash);
     expect(restored.sample.message.body, sample.body);
-    expect(restored.sample.marks.map((mark) => mark.field), [
-      RuleField.amount,
-      RuleField.merchant,
-      RuleField.instrument,
-      RuleField.ignore,
-    ]);
+    expect(
+      restored.sample.marks.map((mark) => mark.field),
+      unorderedEquals([
+        RuleField.ignore,
+        RuleField.amount,
+        RuleField.merchant,
+        RuleField.instrument,
+        RuleField.ignore,
+      ]),
+    );
     final match = restored.match(demoMessages[1]);
     expect(match?.amount, '1,250.50');
     expect(match?.amountMinor, 125050);
@@ -210,6 +447,12 @@ void main() {
         sample: northstar,
         paymentMode: PaymentMode.creditCard,
         marks: [
+          mark(
+            northstar.header.subject,
+            'Northstar Coffee',
+            RuleField.ignore,
+            source: RuleTextSource.subject,
+          ),
           mark(northstar.body, '280.00', RuleField.amount),
           mark(northstar.body, 'Northstar Coffee', RuleField.merchant),
           mark(northstar.body, '•• 4821', RuleField.instrument),
@@ -346,6 +589,85 @@ void main() {
     expect(updated.match(sample)?.instrument, isNull);
   });
 
+  test('Defaults an omitted or blank merchant to NA for amount-only rules', () {
+    const subject = 'Wallet receipt';
+    const body = 'Amount: 12.30';
+    const merchantOptions = <Map<RuleField, String>>[
+      {},
+      {RuleField.merchant: '  '},
+    ];
+    for (final configuredValues in merchantOptions) {
+      final rule = MailRule.fromSample(
+        name: 'Wallet receipt',
+        sample: emailWithText(subject, body),
+        marks: [mark(body, '12.30', RuleField.amount)],
+        configuredValues: configuredValues,
+      );
+      final restored = MailRule.fromJson(rule.toJson());
+      final merchantEvents = <Map<String, Object>>[];
+      final match = restored.match(
+        emailWithText(subject, 'Amount: 34.56'),
+        trace: (event, fields) {
+          if (event == 'merchant_resolved') merchantEvents.add(fields);
+        },
+      );
+      expect(restored.configuredValues, isEmpty);
+      expect(restored.merchantSource, 'defaulted');
+      expect(merchantEvents, [
+        {'merchantSource': 'defaulted'},
+      ]);
+      expect(match?.amountMinor, 3456);
+      expect(match?.merchant, 'NA');
+      expect(match?.merchantDisplayName, 'Not Available');
+      expect(match?.toJson()['merchant'], 'NA');
+      expect(restored.match(emailWithText(subject, 'Amount: invalid')), isNull);
+    }
+  });
+
+  test('Resolves a trimmed configured merchant after a rule round trip', () {
+    const subject = 'Wallet receipt';
+    const body = 'Amount: 12.30';
+    final rule = MailRule.fromSample(
+      name: 'Wallet receipt',
+      sample: emailWithText(subject, body),
+      marks: [mark(body, '12.30', RuleField.amount)],
+      configuredValues: {RuleField.merchant: '  My Wallet  '},
+    );
+    final saved = jsonDecode(jsonEncode(rule)) as Map<String, dynamic>;
+    final restored = MailRule.fromJson(saved);
+    final match = restored.match(emailWithText(subject, 'Amount: 34.56'));
+
+    expect(saved['configuredValues'], {'merchant': 'My Wallet'});
+    expect(restored.merchantSource, 'configured');
+    expect(match?.merchant, 'My Wallet');
+    expect(match?.merchantDisplayName, 'My Wallet');
+    expect(restored.match(emailWithText('Monthly statement', body)), isNull);
+  });
+
+  test('Keeps a labeled merchant part of the matching template', () {
+    const subject = 'Wallet receipt';
+    const body = 'Amount: 12.30\nMerchant: Acme';
+    final rule = MailRule.fromSample(
+      name: 'Wallet receipt',
+      sample: emailWithText(subject, body),
+      marks: [
+        mark(body, '12.30', RuleField.amount),
+        mark(body, 'Acme', RuleField.merchant),
+      ],
+    );
+    final match = rule.match(
+      emailWithText(subject, 'Amount: 34.56\nMerchant: Cafe'),
+    );
+
+    expect(rule.merchantSource, 'captured');
+    expect(match?.merchant, 'Cafe');
+    expect(rule.match(emailWithText(subject, 'Amount: 34.56')), isNull);
+    expect(
+      rule.match(emailWithText(subject, 'Amount: 34.56\nMerchant:   ')),
+      isNull,
+    );
+  });
+
   test('Rejects unsupported or email-labeled configured values', () {
     final sample = demoMessages.first;
     final marks = [
@@ -359,7 +681,11 @@ void main() {
       marks: marks,
     );
 
-    for (final field in [RuleField.transactionDate, RuleField.instrument]) {
+    for (final field in [
+      RuleField.transactionDate,
+      RuleField.instrument,
+      RuleField.merchant,
+    ]) {
       expect(
         () => MailRule.fromSample(
           name: rule.name,

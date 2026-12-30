@@ -31,110 +31,123 @@ String _receipt(String merchant, String amount) =>
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  test('captures and reloads the payment instrument and mode', () async {
-    final logs = _recordDebugLogs();
-    const instrument = 'Private card';
-    final receipt = _receipt('First shop', '30.25');
-    final rule = _receiptRule(
-      receipt,
-      'First shop',
-      '30.25',
-      configuredValues: const {RuleField.instrument: instrument},
-      paymentMode: PaymentMode.upiRupay,
-    );
-    final storedValues = <String, String>{};
-    final storedTransactions = <Map<Object?, Object?>>[];
-    final messenger =
-        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
-    messenger.setMockMethodCallHandler(CointrailStore.channel, (call) async {
-      switch (call.method) {
-        case 'readSecret':
-          return 'test-password';
-        case 'writeValue':
-          storedValues[call.arguments['key'] as String] =
-              call.arguments['value'] as String;
-          return null;
-        case 'listValues':
-          final prefix = call.arguments['prefix'] as String;
-          return [
-            for (final entry in storedValues.entries)
-              if (entry.key.startsWith(prefix)) entry.value,
-          ];
-        case 'insertTransaction':
-          storedTransactions.add(
-            Map<Object?, Object?>.from(call.arguments as Map),
-          );
-          return true;
-        case 'updateTransaction':
-          storedTransactions.single.addAll(
-            Map<Object?, Object?>.from(call.arguments as Map),
-          );
-          return null;
-        case 'listTransactions':
-          return storedTransactions;
-        default:
-          throw StateError('Unexpected storage request: ${call.method}');
-      }
-    });
-    addTearDown(
-      () => messenger.setMockMethodCallHandler(CointrailStore.channel, null),
-    );
+  test(
+    'stores NA for an amount-only rule with a configured instrument',
+    () async {
+      final logs = _recordDebugLogs();
+      const instrument = 'Private card';
+      const receipt = '${_receiptHeaders}Amount: 30.25';
+      final rule = MailRule.fromSample(
+        name: 'Amount only',
+        sample: MailMessage.parse(2, Uint8List.fromList(utf8.encode(receipt))),
+        marks: const [TextMark(8, 13, RuleField.amount)],
+        configuredValues: const {RuleField.instrument: instrument},
+        paymentMode: PaymentMode.upiRupay,
+      );
+      final storedValues = <String, String>{};
+      final storedTransactions = <Map<Object?, Object?>>[];
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(CointrailStore.channel, (call) async {
+        switch (call.method) {
+          case 'readSecret':
+            return 'test-password';
+          case 'writeValue':
+            storedValues[call.arguments['key'] as String] =
+                call.arguments['value'] as String;
+            return null;
+          case 'listValues':
+            final prefix = call.arguments['prefix'] as String;
+            return [
+              for (final entry in storedValues.entries)
+                if (entry.key.startsWith(prefix)) entry.value,
+            ];
+          case 'insertTransaction':
+            storedTransactions.add(
+              Map<Object?, Object?>.from(call.arguments as Map),
+            );
+            return true;
+          case 'updateTransaction':
+            storedTransactions.single.addAll(
+              Map<Object?, Object?>.from(call.arguments as Map),
+            );
+            return null;
+          case 'listTransactions':
+            return storedTransactions;
+          default:
+            throw StateError('Unexpected storage request: ${call.method}');
+        }
+      });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(CointrailStore.channel, null),
+      );
 
-    const store = CointrailStore();
-    final workspace = MailWorkspace(
-      store,
-      openSession: (_, _, {onProgress}) => _openMailbox(
-        [],
-        {2: receipt},
-        searchUids: '2',
-        onProgress: onProgress,
-        onClose: () {},
-      ),
-    );
-    await store.saveRule(rule);
-    await workspace.captureAccount(
-      _account,
-      await store.rules(),
-      categorySettings: CategoryRuleSettings(
-        rules: [
-          CategoryRule(
-            id: 'instrument-rule',
-            name: 'Card purchases',
-            category: TransactionCategory.shopping,
-            conditions: const [
-              CategoryCondition(
-                operator: CategoryOperator.equals,
-                field: RuleField.instrument,
-                value: instrument,
-              ),
-            ],
-          ),
-        ],
-      ),
-      start: DateTime(2026, 12, 31),
-      end: DateTime(2026, 12, 31),
-      onProgress: (_) {},
-    );
+      const store = CointrailStore();
+      final workspace = MailWorkspace(
+        store,
+        openSession: (_, _, {onProgress}) => _openMailbox(
+          [],
+          {2: receipt},
+          searchUids: '2',
+          onProgress: onProgress,
+          onClose: () {},
+        ),
+      );
+      await store.saveRule(rule);
+      await workspace.captureAccount(
+        _account,
+        await store.rules(),
+        categorySettings: CategoryRuleSettings(
+          rules: [
+            CategoryRule(
+              id: 'instrument-rule',
+              name: 'Card purchases',
+              category: TransactionCategory.shopping,
+              conditions: const [
+                CategoryCondition(
+                  operator: CategoryOperator.equals,
+                  field: RuleField.instrument,
+                  value: instrument,
+                ),
+                CategoryCondition(
+                  operator: CategoryOperator.equals,
+                  field: RuleField.merchant,
+                  value: 'NA',
+                  connector: CategoryConnector.and,
+                ),
+              ],
+            ),
+          ],
+        ),
+        start: DateTime(2026, 12, 31),
+        end: DateTime(2026, 12, 31),
+        onProgress: (_) {},
+      );
 
-    expect(storedTransactions.single['paymentInstrument'], instrument);
-    expect(storedTransactions.single['paymentMode'], 'upi_rupay');
-    final transaction = (await store.transactions()).single;
-    expect(transaction.values.instrument, instrument);
-    expect(transaction.paymentMode, PaymentMode.upiRupay);
-    expect(transaction.category, TransactionCategory.shopping);
-    expect(
-      _captureEntries(logs, 'rule_evaluated').single,
-      containsPair('configuredFields', ['instrument']),
-    );
-    expect(logs.join('\n'), isNot(contains(instrument)));
+      expect(storedTransactions.single['merchant'], 'NA');
+      expect(storedTransactions.single['paymentInstrument'], instrument);
+      expect(storedTransactions.single['paymentMode'], 'upi_rupay');
+      final transaction = (await store.transactions()).single;
+      expect(transaction.values.merchant, 'NA');
+      expect(transaction.values.instrument, instrument);
+      expect(transaction.paymentMode, PaymentMode.upiRupay);
+      expect(transaction.category, TransactionCategory.shopping);
+      final evaluation = _captureEntries(logs, 'rule_evaluated').single;
+      expect(evaluation['merchantSource'], 'defaulted');
+      expect(evaluation['configuredFields'], ['instrument']);
+      expect(logs.join('\n'), isNot(contains(instrument)));
 
-    await store.updateTransaction(transaction.copyWith(description: 'Updated'));
-    expect(storedTransactions.single['paymentMode'], 'upi_rupay');
-    expect(
-      (await store.transactions()).single.paymentMode,
-      PaymentMode.upiRupay,
-    );
-  });
+      await store.updateTransaction(
+        transaction.copyWith(description: 'Updated'),
+      );
+      expect(storedTransactions.single['merchant'], 'NA');
+      expect(storedTransactions.single['paymentMode'], 'upi_rupay');
+      expect(
+        (await store.transactions()).single.paymentMode,
+        PaymentMode.upiRupay,
+      );
+    },
+  );
 
   test('sets category and payment mode on direct saves', () async {
     final receipt = _receipt('First shop', '30.25');
@@ -167,6 +180,65 @@ void main() {
     expect(store.saved.values.single.category, TransactionCategory.shopping);
     expect(store.saved.values.single.paymentMode, PaymentMode.debitCard);
   });
+
+  test(
+    'captures fields from both sections and rejects either mismatch',
+    () async {
+      final logs = _recordDebugLogs();
+      String headers(String subject) =>
+          _receiptHeaders.replaceFirst('Subject: Receipt', 'Subject: $subject');
+      final sample = MailMessage.parse(
+        1,
+        Uint8List.fromList(
+          utf8.encode('${headers('Paid: 12.30')}Merchant: Acme'),
+        ),
+      );
+      final rule = MailRule.fromSample(
+        name: 'Mixed purchases',
+        sample: sample,
+        marks: const [
+          TextMark(6, 11, RuleField.amount, source: RuleTextSource.subject),
+          TextMark(10, 14, RuleField.merchant),
+        ],
+      );
+      final matchingHeaders = headers('Paid: 45.60');
+      final wrongSubject = headers('Refund: 45.60');
+      final store = _CaptureStore();
+      final workspace = MailWorkspace(
+        store,
+        openSession: (_, _, {onProgress}) => _openMailbox(
+          [],
+          {
+            1: '${matchingHeaders}Merchant: Northstar',
+            2: '${wrongSubject}Merchant: Northstar',
+            3: '${matchingHeaders}Store: Northstar',
+          },
+          searchUids: '1:3',
+          headers: {1: matchingHeaders, 2: wrongSubject, 3: matchingHeaders},
+          onProgress: onProgress,
+          onClose: () {},
+        ),
+      );
+
+      await workspace.captureAccount(
+        _account,
+        [rule],
+        categorySettings: CategoryRuleSettings(),
+        start: DateTime(2026, 12, 31),
+        end: DateTime(2026, 12, 31),
+        onProgress: (_) {},
+      );
+
+      final saved = store.saved.values.single.values;
+      expect(saved.amountMinor, 4560);
+      expect(saved.merchant, 'Northstar');
+      final rejections = _captureEntries(
+        logs,
+        'rule_evaluated',
+      ).where((entry) => entry['matched'] == false);
+      expect(rejections.map((entry) => entry['source']), ['subject', 'body']);
+    },
+  );
 
   test('captures in-range UIDs in batches and retries a partial save', () async {
     final logs = _recordDebugLogs();

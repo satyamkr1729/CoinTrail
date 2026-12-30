@@ -14,7 +14,7 @@ typedef RuleMatchTrace = void Function(
 
 enum RuleField {
   amount('Amount'),
-  merchant('Merchant / counterparty'),
+  merchant('Merchant / counterparty', allowsConfiguredValue: true),
   instrument('Payment instrument', allowsConfiguredValue: true),
   transactionDate('Transaction date'),
   transactionTime('Transaction time'),
@@ -52,23 +52,43 @@ String formatAmountMinor(BigInt amount) {
   return '$whole.${digits.substring(separator)}';
 }
 
+enum RuleTextSource {
+  subject,
+  body;
+
+  String textOf(MailMessage message) => switch (this) {
+    subject => message.header.subject,
+    body => message.body,
+  };
+}
+
 class TextMark {
-  const TextMark(this.start, this.end, this.field);
+  const TextMark(
+    this.start,
+    this.end,
+    this.field, {
+    this.source = RuleTextSource.body,
+  });
 
   factory TextMark.fromJson(Map<String, dynamic> json) => TextMark(
     json['start'] as int,
     json['end'] as int,
     RuleField.values.byName(json['field'] as String),
+    source: RuleTextSource.values.byName(
+      json['source'] as String? ?? RuleTextSource.body.name,
+    ),
   );
 
   final int start;
   final int end;
   final RuleField field;
+  final RuleTextSource source;
 
   Map<String, dynamic> toJson() => {
     'start': start,
     'end': end,
     'field': field.name,
+    if (source != RuleTextSource.body) 'source': source.name,
   };
 }
 
@@ -128,6 +148,9 @@ class RuleValues {
     transactionTime: json['transactionTime'] as String?,
   );
 
+  static const unavailableMerchant = 'NA';
+  static const unavailableMerchantDisplayName = 'Not Available';
+
   final int amountMinor;
   final String merchant;
   final String? instrument;
@@ -135,6 +158,10 @@ class RuleValues {
   final String? transactionTime;
 
   String get amount => formatAmountMinor(BigInt.from(amountMinor));
+
+  String get merchantDisplayName => merchant == unavailableMerchant
+      ? unavailableMerchantDisplayName
+      : merchant;
 
   Map<String, dynamic> toJson() => {
     'amountMinor': amountMinor,
@@ -522,7 +549,12 @@ class _RuleBlock {
     return pattern.toString();
   }
 
-  Map<String, Object> locateMismatch(String body, int offset, int line) {
+  Map<String, Object> locateMismatch(
+    String text,
+    int offset,
+    int line, {
+    required bool includeLiteral,
+  }) {
     // Find the longest prefix the actual template can match from this offset.
     // Prefixes retain the full template's whitespace and field-boundary rules.
     var matchedParts = 0;
@@ -534,7 +566,7 @@ class _RuleBlock {
         _pattern(parts, partCount: count),
         multiLine: true,
         unicode: true,
-      ).allMatches(body, offset).firstOrNull;
+      ).allMatches(text, offset).firstOrNull;
       if (candidate == null) {
         failedParts = count;
       } else {
@@ -555,10 +587,13 @@ class _RuleBlock {
     final expected = parts[matchedParts];
     return {
       'part': matchedParts + 1,
-      'expected': expected.field?.name ?? expected.text,
+      if (expected.field case final field?)
+        'expected': field.name
+      else if (includeLiteral)
+        'expected': expected.text,
       'searchFromLine': line,
       if (prefix != null)
-        'prefixEndLine': _lineAt(body, offset, prefix.end, line),
+        'prefixEndLine': _lineAt(text, offset, prefix.end, line),
       if (before != null) 'afterField': before.name,
       if (after != null) 'beforeField': after.name,
     };
@@ -635,13 +670,15 @@ class MailRule {
     required this.direction,
     required this.paymentMode,
     required this.sample,
-    required List<List<_RulePart>> parts,
+    required List<List<_RulePart>> subjectParts,
+    required List<List<_RulePart>> bodyParts,
     required Map<RuleField, String> configuredValues,
   }) : configuredValues = _normalizeConfiguredValues(
          configuredValues,
          sample.marks,
        ),
-       _blocks = parts.map(_RuleBlock.new).toList();
+       _subjectBlocks = subjectParts.map(_RuleBlock.new).toList(),
+       _bodyBlocks = bodyParts.map(_RuleBlock.new).toList();
 
   factory MailRule.fromJson(Map<String, dynamic> json) {
     final sender = json['sender'] as String;
@@ -659,13 +696,18 @@ class MailRule {
         for (final entry in configuredValues.entries)
           RuleField.values.byName(entry.key): entry.value as String,
       },
-      parts: (json['blocks'] as List).map((block) {
-        return (block as List).map((part) {
-          return _RulePart.fromJson(Map<String, dynamic>.from(part as Map));
-        }).toList();
-      }).toList(),
+      subjectParts: _partsFromJson(json['subjectBlocks'] as List? ?? const []),
+      bodyParts: _partsFromJson(json['blocks'] as List),
     );
   }
+
+  static List<List<_RulePart>> _partsFromJson(List<dynamic> blocks) => [
+    for (final block in blocks)
+      [
+        for (final part in block as List)
+          _RulePart.fromJson(Map<String, dynamic>.from(part as Map)),
+      ],
+  ];
 
   static MailRule fromSample({
     required String name,
@@ -687,67 +729,31 @@ class MailRule {
     }
     name = name.trim();
     if (name.isEmpty) throw const FormatException('Enter a rule name.');
-    final body = sample.body;
-    final ordered = [...marks]..sort((a, b) => a.start.compareTo(b.start));
+    final ordered = [...marks]
+      ..sort((a, b) {
+        final sourceOrder = a.source.index.compareTo(b.source.index);
+        return sourceOrder == 0 ? a.start.compareTo(b.start) : sourceOrder;
+      });
     final selections = <RuleField, String>{};
-    final blocks = <List<_RulePart>>[];
-    var block = <_RulePart>[];
-    var offset = 0;
+    final subjectParts = _compileParts(
+      sample.header.subject,
+      ordered.where((mark) => mark.source == RuleTextSource.subject),
+      selections,
+    );
+    final bodyParts = _compileParts(
+      sample.body,
+      ordered.where((mark) => mark.source == RuleTextSource.body),
+      selections,
+    );
 
-    void addBlock() {
-      _trimBlockEdges(block);
-      if (block.isNotEmpty) blocks.add(block);
-      block = [];
-    }
-
-    for (final mark in ordered) {
-      if (mark.start < offset ||
-          mark.end <= mark.start ||
-          mark.end > body.length) {
-        throw const FormatException(
-          'Select separate, non-overlapping text ranges.',
-        );
-      }
-      if (offset < mark.start) {
-        block.add(_RulePart.literal(body.substring(offset, mark.start)));
-      }
-      final selection = body.substring(mark.start, mark.end).trim();
-      if (mark.field == RuleField.ignore) {
-        addBlock();
-      } else {
-        if (selection.isEmpty || selection.contains(RegExp(r'[\r\n]'))) {
-          throw const FormatException(
-            'Select each field value on a single line.',
-          );
-        }
-        if (selections.containsKey(mark.field)) {
-          throw FormatException('Select one value for ${mark.field.label}.');
-        }
-        if (block.isNotEmpty && block.last.field != null) {
-          throw const FormatException(
-            'Keep a separator between adjacent fields.',
-          );
-        }
-        selections[mark.field] = selection;
-        block.add(_RulePart.field(mark.field));
-      }
-      offset = mark.end;
-    }
-    if (offset < body.length) {
-      block.add(_RulePart.literal(body.substring(offset)));
-    }
-    addBlock();
-
-    if (!selections.containsKey(RuleField.amount) ||
-        !selections.containsKey(RuleField.merchant)) {
-      throw const FormatException('Label the amount and the merchant.');
-    }
-    if (parseAmountMinor(selections[RuleField.amount]!) == null) {
+    final amount = selections[RuleField.amount];
+    if (amount == null) throw const FormatException('Label the amount.');
+    if (parseAmountMinor(amount) == null) {
       throw const FormatException(amountSelectionError);
     }
     // Keep a fixed anchor alongside each captured block so a same-sender
     // message with a different layout cannot match on arbitrary text alone.
-    for (final block in blocks) {
+    for (final block in [...subjectParts, ...bodyParts]) {
       final anchor = block.any(
         (part) => RegExp(r'[\p{L}\p{N}]', unicode: true).hasMatch(part.text),
       );
@@ -765,17 +771,93 @@ class MailRule {
       direction: direction ?? previous?.direction ?? TransactionDirection.debit,
       paymentMode: paymentMode ?? previous?.paymentMode ?? PaymentMode.others,
       sample: RuleSample(sample, ordered),
-      parts: blocks,
+      subjectParts: subjectParts,
+      bodyParts: bodyParts,
       configuredValues: configuredValues,
     );
-    final example = rule._captureValues(sample, rule._blocks);
-    if (example == null ||
-        selections.entries.any((entry) => example[entry.key] != entry.value)) {
+    final subject = rule._captureValues(
+      sample,
+      RuleTextSource.subject,
+      rule._subjectBlocks,
+    );
+    final body = rule._captureValues(
+      sample,
+      RuleTextSource.body,
+      rule._bodyBlocks,
+    );
+    if (subject == null ||
+        body == null ||
+        selections.entries.any(
+          (entry) => (subject[entry.key] ?? body[entry.key]) != entry.value,
+        )) {
       throw const FormatException(
         'Keep the words or punctuation around each value so the rule can find its exact boundaries.',
       );
     }
     return rule;
+  }
+
+  static List<List<_RulePart>> _compileParts(
+    String text,
+    Iterable<TextMark> marks,
+    Map<RuleField, String> selections,
+  ) {
+    if (marks.isEmpty) return [];
+    final blocks = <List<_RulePart>>[];
+    var block = <_RulePart>[];
+    var offset = 0;
+    var coveredLength = 0;
+
+    void addBlock() {
+      _trimBlockEdges(block);
+      if (block.isNotEmpty) blocks.add(block);
+      block = [];
+    }
+
+    for (final mark in marks) {
+      if (mark.start < offset ||
+          mark.end <= mark.start ||
+          mark.end > text.length) {
+        throw const FormatException(
+          'Select separate, non-overlapping text ranges.',
+        );
+      }
+      if (offset < mark.start) {
+        block.add(_RulePart.literal(text.substring(offset, mark.start)));
+      }
+      if (mark.field == RuleField.ignore) {
+        addBlock();
+      } else {
+        final selection = text.substring(mark.start, mark.end).trim();
+        if (selection.isEmpty || selection.contains(RegExp(r'[\r\n]'))) {
+          throw const FormatException(
+            'Select each field value on a single line.',
+          );
+        }
+        if (selections.containsKey(mark.field)) {
+          throw FormatException('Select one value for ${mark.field.label}.');
+        }
+        if (block.isNotEmpty && block.last.field != null) {
+          throw const FormatException(
+            'Keep a separator between adjacent fields.',
+          );
+        }
+        selections[mark.field] = selection;
+        block.add(_RulePart.field(mark.field));
+      }
+      coveredLength += mark.end - mark.start;
+      offset = mark.end;
+    }
+    if (offset < text.length) {
+      block.add(_RulePart.literal(text.substring(offset)));
+    }
+    addBlock();
+    if (blocks.isEmpty && coveredLength != text.length) {
+      throw const FormatException(
+        'Keep fixed text in the section or mark the whole section as Ignore text.',
+      );
+    }
+    return blocks;
   }
 
   final String id;
@@ -785,8 +867,24 @@ class MailRule {
   final PaymentMode paymentMode;
   final RuleSample sample;
   final Map<RuleField, String> configuredValues;
-  final List<_RuleBlock> _blocks;
+  final List<_RuleBlock> _subjectBlocks;
+  final List<_RuleBlock> _bodyBlocks;
+  late final List<RuleTextSource> markedSources = List.unmodifiable([
+    for (final source in RuleTextSource.values)
+      if (sample.marks.any((mark) => mark.source == source)) source,
+  ]);
   late final _timestampFallbacks = _buildTimestampFallbacks();
+
+  late final String merchantSource = _resolveMerchantSource();
+
+  String _resolveMerchantSource() {
+    if (sample.marks.any((mark) => mark.field == RuleField.merchant)) {
+      return 'captured';
+    }
+    return configuredValues.containsKey(RuleField.merchant)
+        ? 'configured'
+        : 'defaulted';
+  }
 
   static Map<RuleField, String> _normalizeConfiguredValues(
     Map<RuleField, String> values,
@@ -810,7 +908,7 @@ class MailRule {
   List<({List<_RuleBlock> blocks, Set<RuleField> omitted})>
   _buildTimestampFallbacks() {
     final fields = {
-      for (final block in _blocks)
+      for (final block in _bodyBlocks)
         for (final part in block.parts)
           if (part.field case final field? when field._isTimestamp) field,
     };
@@ -822,7 +920,7 @@ class MailRule {
     ]) {
       var changed = false;
       final blocks = <_RuleBlock>[];
-      for (final block in _blocks) {
+      for (final block in _bodyBlocks) {
         final reduced = block.omitTimestampRows(omitted);
         if (reduced == null) {
           blocks.add(block);
@@ -836,12 +934,21 @@ class MailRule {
     return alternatives;
   }
 
-  int get fixedTextLength => _blocks.fold(
-    0,
-    (length, block) =>
-        length +
-        block.parts.fold(0, (sum, part) => sum + part.text.trim().length),
-  );
+  int get fixedTextLength =>
+      _fixedTextLength(RuleTextSource.subject, _subjectBlocks) +
+      _fixedTextLength(RuleTextSource.body, _bodyBlocks);
+
+  int _fixedTextLength(RuleTextSource source, List<_RuleBlock> blocks) {
+    if (!markedSources.contains(source)) {
+      return source.textOf(sample.message).length;
+    }
+    return blocks.fold(
+      0,
+      (length, block) =>
+          length +
+          block.parts.fold(0, (sum, part) => sum + part.text.trim().length),
+    );
+  }
 
   Map<String, dynamic> toJson() => {
     'id': id,
@@ -856,26 +963,48 @@ class MailRule {
           entry.key.name: entry.value,
       },
     'blocks': [
-      for (final block in _blocks)
+      for (final block in _bodyBlocks)
         [for (final part in block.parts) part.toJson()],
     ],
+    if (_subjectBlocks.isNotEmpty)
+      'subjectBlocks': [
+        for (final block in _subjectBlocks)
+          [for (final part in block.parts) part.toJson()],
+      ],
   };
 
   RuleValues? match(MailMessage message, {RuleMatchTrace? trace}) {
     final sameSender = message.header.sender == sender;
     trace?.call('sender_checked', {'matched': sameSender});
     if (!sameSender) return null;
-    trace?.call('template_started', {'blocks': _blocks.length});
-    final primary = _matchValues(message, _blocks, trace: trace);
+    trace?.call('template_started', {
+      'blocks': _subjectBlocks.length + _bodyBlocks.length,
+      'subjectBlocks': _subjectBlocks.length,
+      'bodyBlocks': _bodyBlocks.length,
+    });
+    final subjectValues = _captureValues(
+      message,
+      RuleTextSource.subject,
+      _subjectBlocks,
+      trace: trace,
+    );
+    if (subjectValues == null) return null;
+    final primary = _matchValues(
+      message,
+      subjectValues,
+      _bodyBlocks,
+      trace: trace,
+    );
     if (primary != null) return primary;
     // Timestamp-only rows can be absent. Keep the other rows and their
     // required captures in the same order and try the complete template first.
     for (final (:blocks, :omitted) in _timestampFallbacks) {
       trace?.call('timestamp_fallback_started', {
+        'source': RuleTextSource.body.name,
         'omitTimestampRowsFor': [for (final field in omitted) field.name],
         'blocks': blocks.length,
       });
-      final values = _matchValues(message, blocks, trace: trace);
+      final values = _matchValues(message, subjectValues, blocks, trace: trace);
       if (values != null) return values;
     }
     return null;
@@ -883,25 +1012,33 @@ class MailRule {
 
   RuleValues? _matchValues(
     MailMessage message,
+    Map<RuleField, String> subjectValues,
     List<_RuleBlock> blocks, {
     RuleMatchTrace? trace,
   }) {
-    final values = _captureValues(message, blocks, trace: trace);
-    if (values == null) return null;
+    final bodyValues = _captureValues(
+      message,
+      RuleTextSource.body,
+      blocks,
+      trace: trace,
+    );
+    if (bodyValues == null) return null;
+    final values = {...subjectValues, ...bodyValues};
     final amount = values[RuleField.amount];
-    final merchant = values[RuleField.merchant];
-    if (amount == null || merchant == null) {
+    if (amount == null) {
       trace?.call('field_rejected', {
-        'field': amount == null
-            ? RuleField.amount.name
-            : RuleField.merchant.name,
+        'field': RuleField.amount.name,
         'reason': 'required_field_missing',
       });
       return null;
     }
     final amountMinor = parseAmountMinor(amount);
     if (amountMinor == null) {
+      final source = subjectValues.containsKey(RuleField.amount)
+          ? RuleTextSource.subject
+          : RuleTextSource.body;
       trace?.call('field_rejected', {
+        'source': source.name,
         'field': RuleField.amount.name,
         'reason': 'invalid_amount',
       });
@@ -910,9 +1047,10 @@ class MailRule {
     for (final entry in configuredValues.entries) {
       values.putIfAbsent(entry.key, () => entry.value);
     }
+    trace?.call('merchant_resolved', {'merchantSource': merchantSource});
     return RuleValues(
       amountMinor: amountMinor,
-      merchant: merchant,
+      merchant: values[RuleField.merchant] ?? RuleValues.unavailableMerchant,
       instrument: values[RuleField.instrument],
       transactionDate: values[RuleField.transactionDate],
       transactionTime: values[RuleField.transactionTime],
@@ -921,10 +1059,26 @@ class MailRule {
 
   Map<RuleField, String>? _captureValues(
     MailMessage message,
+    RuleTextSource source,
     List<_RuleBlock> blocks, {
     RuleMatchTrace? trace,
   }) {
-    final matches = _matchBlocks(message.body, blocks, trace: trace);
+    final text = source.textOf(message);
+    final unmarked = !markedSources.contains(source);
+    final bodyOmitted =
+        source == RuleTextSource.body &&
+        blocks.isEmpty &&
+        _bodyBlocks.isNotEmpty;
+    if (unmarked || bodyOmitted) {
+      final expected = bodyOmitted ? '' : source.textOf(sample.message);
+      if (text == expected) return const {};
+      trace?.call('block_failed', {
+        'source': source.name,
+        'reason': 'exact_text_mismatch',
+      });
+      return null;
+    }
+    final matches = _matchBlocks(text, source, blocks, trace: trace);
     if (matches == null) return null;
 
     final values = <RuleField, String>{};
@@ -938,6 +1092,7 @@ class MailRule {
         final value = captures[index].trim();
         if (value.isEmpty && !field._isTimestamp) {
           trace?.call('field_rejected', {
+            'source': source.name,
             'block': block + 1,
             'field': field.name,
             'reason': 'empty_capture',
@@ -960,12 +1115,14 @@ class MailRule {
             _ => 'valid',
           };
           trace('timestamp_checked', {
+            'source': source.name,
             'block': block + 1,
             'field': field.name,
             'result': result,
           });
         } else {
           trace?.call('field_captured', {
+            'source': source.name,
             'block': block + 1,
             'field': field.name,
           });
@@ -976,7 +1133,8 @@ class MailRule {
   }
 
   List<RegExpMatch>? _matchBlocks(
-    String body,
+    String text,
+    RuleTextSource source,
     List<_RuleBlock> blocks, {
     RuleMatchTrace? trace,
   }) {
@@ -984,19 +1142,26 @@ class MailRule {
     var offset = 0;
     var line = 1;
     for (final (index, block) in blocks.indexed) {
-      final candidates = block.pattern.allMatches(body, offset).iterator;
+      final candidates = block.pattern.allMatches(text, offset).iterator;
       if (!candidates.moveNext()) {
         trace?.call('block_failed', {
+          'source': source.name,
           'block': index + 1,
-          ...block.locateMismatch(body, offset, line),
+          ...block.locateMismatch(
+            text,
+            offset,
+            line,
+            includeLiteral: source == RuleTextSource.body,
+          ),
         });
         return null;
       }
       final match = candidates.current;
       if (trace != null) {
-        final fromLine = _lineAt(body, offset, match.start, line);
-        line = _lineAt(body, match.start, match.end, fromLine);
+        final fromLine = _lineAt(text, offset, match.start, line);
+        line = _lineAt(text, match.start, match.end, fromLine);
         trace('block_matched', {
+          'source': source.name,
           'block': index + 1,
           'fromLine': fromLine,
           'toLine': line,
