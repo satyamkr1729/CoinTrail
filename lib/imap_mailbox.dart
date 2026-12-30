@@ -24,7 +24,7 @@ class ImapMailboxSession implements MailboxSession {
   }
 
   @override
-  Future<List<String>> list() async =>
+  Future<List<String>> list({Set<String> until = const {}}) async =>
       (await _session.search()).reversed.map((uid) => uid.toString()).toList();
 
   @override

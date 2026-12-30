@@ -142,7 +142,10 @@ typedef MailboxHeaderReader = Future<List<MailHeader>> Function(
 
 abstract interface class MailboxSession {
   String get generation;
-  Future<List<String>> list();
+
+  /// Lists the inbox newest first. A provider that pages its listing can stop
+  /// once every ID in [until] is found.
+  Future<List<String>> list({Set<String> until = const {}});
 
   /// [readHeaders] lets callers reuse cached headers while verifying matches.
   /// It must return headers in the requested order.

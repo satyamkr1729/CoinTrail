@@ -91,11 +91,13 @@ class GmailSession implements MailboxSession {
   }
 
   @override
-  Future<List<String>> list() => _list();
+  Future<List<String>> list({Set<String> until = const {}}) =>
+      _list(until: until);
 
   Future<List<String>> _list({
     String? query,
     bool Function()? isCurrent,
+    Set<String> until = const {},
   }) async {
     final ids = <String>{};
     final pages = <String>{};
@@ -119,7 +121,11 @@ class GmailSession implements MailboxSession {
         ids.add(_requiredString(message, 'id'));
       }
       page = _nextPage(result, pages);
-    } while (page != null);
+    } while (page != null && (until.isEmpty || !ids.containsAll(until)));
+    AppLog.debug('gmail.messages_listed', {
+      'messages': ids.length,
+      'complete': page == null,
+    });
     return ids.toList();
   }
 

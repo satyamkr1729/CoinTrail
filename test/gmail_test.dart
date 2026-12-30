@@ -318,16 +318,6 @@ void main() {
   });
 
   test('moves the checkpoint only after a complete sync with rules', () async {
-    TestWidgetsFlutterBinding.ensureInitialized();
-    final messenger =
-        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
-    messenger.setMockMethodCallHandler(
-      GmailAuth.channel,
-      (_) async => 'original',
-    );
-    addTearDown(
-      () => messenger.setMockMethodCallHandler(GmailAuth.channel, null),
-    );
     var failDownload = true;
     final starts = <String?>[];
     final api = _GmailApi((uri, _) {
@@ -351,14 +341,8 @@ void main() {
       return failDownload ? (status: 400, json: const {}) : _ok(_raw('new'));
     });
     final store = _CheckpointStore();
-    final workspace = MailWorkspace(store, gmailTransport: api.request);
     final cache = InboxCache(store);
-    Future<void> sync(List<MailRule> rules) => workspace.syncAccount(
-      const MailboxAccount.gmail(id: 'mailbox', username: 'me@example.org'),
-      rules,
-      categorySettings: CategoryRuleSettings(),
-      cache: cache,
-    );
+    final sync = _mailboxSync(api, store, cache);
 
     await sync([]);
     expect((await cache.index('mailbox'))?.ids, ['new']);
@@ -372,6 +356,108 @@ void main() {
     await sync([rule]);
     expect(store.current.token, 'latest');
     expect(starts, ['connected', 'connected', 'connected']);
+  });
+
+  group('inbox order after a sync', () {
+    test('reads every page when there is no saved order', () async {
+      final result = await _syncInbox(
+        pages: [
+          ['a', 'b'],
+          ['c', 'd'],
+          ['e'],
+        ],
+      );
+
+      expect(result.ids, ['a', 'b', 'c', 'd', 'e']);
+      expect(result.listRequests, 3);
+    });
+
+    test('puts one new email on top after reading one page', () async {
+      final result = await _syncInbox(
+        saved: ['a', 'b', 'c', 'd'],
+        pages: [
+          ['new', 'a'],
+          ['b', 'c'],
+          ['d'],
+        ],
+        history: {
+          'messagesAdded': [_event('new')],
+        },
+      );
+
+      expect(result.ids, ['new', 'a', 'b', 'c', 'd']);
+      expect(result.listRequests, 1);
+    });
+
+    test('stops at the page that completes several new emails', () async {
+      final result = await _syncInbox(
+        saved: ['a', 'b', 'c', 'd'],
+        pages: [
+          ['new-3', 'new-2'],
+          ['new-1', 'a'],
+          ['b', 'c'],
+          ['d'],
+        ],
+        history: {
+          'messagesAdded': [_event('new-1'), _event('new-2'), _event('new-3')],
+        },
+      );
+
+      expect(result.ids, ['new-3', 'new-2', 'new-1', 'a', 'b', 'c', 'd']);
+      expect(result.listRequests, 2);
+    });
+
+    test('places an older email moved back where Gmail lists it', () async {
+      final result = await _syncInbox(
+        saved: ['a', 'b', 'c', 'd', 'e'],
+        pages: [
+          ['a', 'b'],
+          ['c', 'moved'],
+          ['d', 'e'],
+        ],
+        history: {
+          'labelsAdded': [
+            _event('moved', labels: ['INBOX']),
+          ],
+        },
+      );
+
+      expect(result.ids, ['a', 'b', 'c', 'moved', 'd', 'e']);
+      expect(result.listRequests, 2);
+    });
+
+    test('uses the complete listing when a new email is not in it', () async {
+      final result = await _syncInbox(
+        saved: ['a', 'stale', 'b', 'c', 'd', 'e'],
+        pages: [
+          ['a', 'b'],
+          ['c', 'd'],
+          ['e'],
+        ],
+        history: {
+          'messagesAdded': [_event('unlisted')],
+        },
+      );
+
+      expect(result.ids, ['a', 'b', 'c', 'd', 'e']);
+      expect(result.listRequests, 3);
+    });
+
+    test(
+      'keeps the saved order without listing when nothing changed',
+      () async {
+        final result = await _syncInbox(
+          saved: ['a', 'b', 'c'],
+          pages: [
+            ['c', 'b'],
+            ['a'],
+          ],
+        );
+
+        expect(result.ids, ['a', 'b', 'c']);
+        expect(result.listRequests, 0);
+      },
+    );
   });
 
   test('a rejected new sign-in clears its token before failing', () async {
@@ -451,6 +537,69 @@ class _CheckpointStore extends CointrailStore {
 
   @override
   Future<String?> inboxCacheDirectory() async => null;
+}
+
+Future<void> Function(List<MailRule> rules) _mailboxSync(
+  _GmailApi api,
+  CointrailStore store,
+  InboxCache cache,
+) {
+  TestWidgetsFlutterBinding.ensureInitialized();
+  final messenger =
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+  messenger.setMockMethodCallHandler(
+    GmailAuth.channel,
+    (_) async => 'original',
+  );
+  addTearDown(
+    () => messenger.setMockMethodCallHandler(GmailAuth.channel, null),
+  );
+  final workspace = MailWorkspace(store, gmailTransport: api.request);
+  return (rules) => workspace.syncAccount(
+    const MailboxAccount.gmail(id: 'mailbox', username: 'me@example.org'),
+    rules,
+    categorySettings: CategoryRuleSettings(),
+    cache: cache,
+  );
+}
+
+/// Syncs once against an inbox listed as [pages], starting from the [saved]
+/// order when there is one.
+Future<({List<String>? ids, int listRequests})> _syncInbox({
+  required List<List<String>> pages,
+  List<String>? saved,
+  Map<String, Object?> history = const {},
+}) async {
+  final api = _GmailApi((uri, _) {
+    final last = uri.pathSegments.last;
+    switch (last) {
+      case 'history':
+        return _ok({
+          'historyId': 'latest',
+          'history': [history],
+        });
+      case 'messages':
+        final page = int.parse(uri.queryParameters['pageToken'] ?? '0');
+        return _ok({
+          ..._listing(pages[page]),
+          if (page + 1 < pages.length) 'nextPageToken': '${page + 1}',
+        });
+      default:
+        return _ok(_metadata(last));
+    }
+  });
+  final store = _CheckpointStore();
+  final cache = InboxCache(store);
+  if (saved != null) await cache.saveIndex('mailbox', 'gmail', saved);
+
+  await _mailboxSync(api, store, cache)([]);
+
+  return (
+    ids: (await cache.index('mailbox'))?.ids,
+    listRequests: api.requests
+        .where((uri) => uri.pathSegments.last == 'messages')
+        .length,
+  );
 }
 
 MailRule _rule() {

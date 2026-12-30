@@ -676,14 +676,24 @@ class MailWorkspace {
     final generation = session.generation;
     await cache.validate(accountId, generation);
     final index = await cache.index(accountId, allowExpired: true);
-    final previous = index?.ids.toSet() ?? const <String>{};
-    // A complete listing establishes inbox order. Only relist a Gmail inbox
-    // when a history event adds an ID absent from the cached listing.
-    final ids =
-        changes.inboxIds ??
-        (index == null || changes.updatedIds.any((id) => !previous.contains(id))
-            ? await session.list()
-            : index.ids);
+    final List<String> ids;
+    if (changes.inboxIds case final complete?) {
+      ids = complete;
+    } else if (index == null) {
+      ids = await session.list();
+    } else {
+      final added = changes.updatedIds.toSet().difference(index.ids.toSet());
+      if (added.isEmpty) {
+        ids = index.ids;
+      } else {
+        // Finding every added ID establishes its position. The saved order
+        // below the listed pages is still valid.
+        final listed = await session.list(until: added);
+        ids = listed.toSet().containsAll(added)
+            ? {...listed, ...index.ids}.toList()
+            : listed;
+      }
+    }
     final live = ids.where((id) => !changes.removedIds.contains(id)).toList();
     final liveIds = live.toSet();
     final requested = {
