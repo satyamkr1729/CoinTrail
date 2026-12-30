@@ -100,7 +100,8 @@ internal class EngineChannels(
                 if (headlessSync != null) return result.notImplemented()
                 val force = call.argument<Boolean>("force") ?: false
                 val rulesChanged = call.argument<Boolean>("rulesChanged") ?: false
-                MailSyncCoordinator.requestFromApp(context, force, rulesChanged) { outcome ->
+                val mailboxId = call.argument<String>("mailboxId")
+                MailSyncCoordinator.requestFromApp(context, force, rulesChanged, mailboxId) { outcome ->
                     if (!syncClosed) outcome.fold(
                         onSuccess = { result.success(it.toMessage()) },
                         onFailure = { error ->
@@ -112,7 +113,13 @@ internal class EngineChannels(
             }
             "ready" -> {
                 val run = headlessSync ?: return result.notImplemented()
-                result.success(mapOf("force" to run.force, "notifyTransactions" to run.notifyTransactions))
+                result.success(
+                    mapOf(
+                        "force" to run.force,
+                        "notifyTransactions" to run.notifyTransactions,
+                        "mailboxId" to run.mailboxId,
+                    ),
+                )
             }
             "notifyTransactionSaved" -> {
                 if (headlessSync?.notifyTransactions != true) return result.notImplemented()

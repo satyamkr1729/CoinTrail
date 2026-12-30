@@ -22,14 +22,14 @@ To delete transactions, long-press one, tap any others you want to include, and 
 
 ## Connect a mailbox
 
-Choose **Connect mailbox** on **Transactions** when no mailbox is connected, or **Add mailbox** in the Inbox, then pick a provider. Cointrail only reads the inbox.
+Open **Mailboxes** from the **App menu** and choose **Add mailbox** to connect an account. You can also add one from the Inbox or choose **Connect mailbox** on **Transactions** when no mailbox is connected. Cointrail only reads the inbox.
 
 - **Gmail** opens Google sign-in and uses the Gmail API with read-only access. Android needs up-to-date Google Play services. Development builds need the [Gmail sign-in setup](#gmail-sign-in-setup).
 - **Other** connects over IMAP with implicit TLS. Enter the IMAP server, TLS port (usually 993), username, and password or provider-issued app password. This form rejects Gmail's IMAP servers, and providers that only allow OAuth sign-in are not supported.
 
 IMAP passwords are stored in Android Keystore-backed storage or iOS Keychain. Google Play services manages Gmail access on Android, and iOS keeps the Gmail authorization in Keychain. Rules and saved transactions stay in the app's local SQLite database.
 
-Automatic capture covers mail received after you connect. Use **Scan mailbox** for older mail. If you connect a mailbox before saving any rules, the first rule also picks up mail received since connection.
+Tap a mailbox card to open its Inbox. Use **Disconnect** to remove the saved sign-in, or **Reload** to update that mailbox from its saved sync checkpoint, apply your rules, and save matching transactions. Automatic capture also covers mail received after you connect. If you connect a mailbox before saving any rules, the first rule picks up mail received since connection. Use **Scan mailbox** for older mail. A scan waits for any active reload to finish.
 
 If a mailbox's sign-in stops working, **Transactions** and the Inbox show a banner with **Reconnect**. On Android, a background check also posts one notification per incident if notifications are allowed. Reconnecting resumes from the saved checkpoint, while disconnecting and adding the mailbox again starts a new one. Disconnecting Gmail does not revoke Cointrail's access to your Google Account. You can remove it in your [Google Account connections](https://myaccount.google.com/connections).
 

@@ -75,13 +75,17 @@ internal data class MailSyncResult(
     fun toMessage(): Map<String, Any> = mapOf("retry" to retry, "failures" to failures)
 }
 
-internal class HeadlessMailSync(val force: Boolean, val notifyTransactions: Boolean) {
+internal class HeadlessMailSync(
+    val force: Boolean,
+    val notifyTransactions: Boolean,
+    val mailboxId: String?,
+) {
     val result = CompletableDeferred<MailSyncResult>()
 }
 
 /** Both WorkManager and the app use this coordinator on Android's main thread. */
 internal object MailSyncCoordinator {
-    private class Run(val result: Deferred<MailSyncResult>) {
+    private class Run(val result: Deferred<MailSyncResult>, val targeted: Boolean) {
         var callers = 0
     }
 
@@ -101,17 +105,19 @@ internal object MailSyncCoordinator {
         context: Context,
         force: Boolean,
         rulesChanged: Boolean,
+        mailboxId: String?,
         callback: (Result<MailSyncResult>) -> Unit,
     ) {
         // Once requested by the app, the import can finish after its Activity closes.
         scope.launch {
             val source = when {
+                mailboxId != null -> "mailbox_reload"
                 rulesChanged -> "rules_changed"
                 force -> "manual"
                 else -> "app"
             }
             val result = try {
-                Result.success(request(context, source, force, rulesChanged))
+                Result.success(request(context, source, force, rulesChanged, mailboxId))
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
@@ -126,20 +132,33 @@ internal object MailSyncCoordinator {
         source: String,
         force: Boolean = false,
         rulesChanged: Boolean = false,
+        mailboxId: String? = null,
     ): MailSyncResult = withContext(Dispatchers.Main.immediate) {
-        // A rule edit needs a run that reads the updated rules from storage.
-        if (rulesChanged) active?.let { awaitRun(it) }
-        val current = active
-        if (current != null) {
-            Log.i(TAG, "sync.run_joined source=$source")
-            awaitRun(current)?.let { return@withContext it }
+        val targeted = mailboxId != null
+        var needsFreshRules = rulesChanged
+        while (true) {
+            val current = active ?: break
+            // A rule edit needs a run that reads updated storage. A targeted
+            // run must process its account even when another run was active.
+            if (targeted || current.targeted || needsFreshRules) {
+                Log.d(TAG, "sync.run_waiting source=$source activeTargeted=${current.targeted}")
+                awaitRun(current)
+                needsFreshRules = false
+            } else {
+                Log.i(TAG, "sync.run_joined source=$source")
+                awaitRun(current)?.let { return@withContext it }
+            }
         }
         val started = scope.async {
             try {
                 Log.i(TAG, "sync.run_started source=$source")
                 val result = runHeadless(
                     context.applicationContext,
-                    HeadlessMailSync(force, notifyTransactions = source == PERIODIC_SOURCE),
+                    HeadlessMailSync(
+                        force,
+                        notifyTransactions = source == PERIODIC_SOURCE,
+                        mailboxId = mailboxId,
+                    ),
                 )
                 Log.i(
                     TAG,
@@ -156,7 +175,7 @@ internal object MailSyncCoordinator {
                 active = null
             }
         }
-        val run = Run(started)
+        val run = Run(started, targeted)
         if (!started.isCompleted) active = run
         awaitRun(run) ?: error("A newly started mail sync was cancelled.")
     }

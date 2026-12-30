@@ -103,6 +103,44 @@ void main() {
       expectPrivateLogs();
     });
 
+    test(
+      'reload checks only the requested mailbox even if recently synced',
+      () async {
+        storage.addAccount(
+          _imap,
+          const InboxCursor(token: '18', generation: '2'),
+        );
+        await store.markMailboxSynced(_gmail.id, DateTime.now());
+        worker.mailboxId = _gmail.id;
+
+        expect(await worker.run(), {
+          'retry': false,
+          'failures': ['Reconnect this mailbox and try again.'],
+        });
+        expect(worker.tokenRequests, 1);
+        expect(worker.lockedMailboxes, [_gmail.id]);
+        expect(worker.notifiedMailboxes, isEmpty);
+        expect(await store.reconnectRequired(_gmail.id), isTrue);
+        expect(await store.reconnectRequired(_imap.id), isFalse);
+        expectPrivateLogs();
+        expect(logs.join('\n'), isNot(contains(_gmail.id)));
+      },
+    );
+
+    test(
+      'reload reports a disconnected mailbox without syncing others',
+      () async {
+        worker.mailboxId = _imap.id;
+
+        expect(await worker.run(), {
+          'retry': false,
+          'failures': ['This mailbox is no longer connected.'],
+        });
+        expect(worker.lockedMailboxes, isEmpty);
+        expect(worker.tokenRequests, 0);
+      },
+    );
+
     test('a new incident after reconnecting notifies again', () async {
       await worker.run();
       await store.clearReconnectRequired(_gmail.id);
@@ -382,9 +420,11 @@ class _Worker {
   }
 
   String authCode = 'reauthorization_required';
+  String? mailboxId;
   bool notifyTransactions = true;
   bool notificationsAllowed = true;
   int tokenRequests = 0;
+  final lockedMailboxes = <String>[];
   final notifiedMailboxes = <String>[];
   final _finished = <Map<Object?, Object?>>[];
 
@@ -397,8 +437,15 @@ class _Worker {
   Future<Object?> _handleSync(MethodCall call) async {
     switch (call.method) {
       case 'ready':
-        return {'force': false, 'notifyTransactions': notifyTransactions};
-      case 'acquireMailbox' || 'releaseMailbox':
+        return {
+          'force': false,
+          'notifyTransactions': notifyTransactions,
+          'mailboxId': mailboxId,
+        };
+      case 'acquireMailbox':
+        lockedMailboxes.add(call.arguments['id'] as String);
+        return null;
+      case 'releaseMailbox':
         return null;
       case 'notifyMailboxReconnectRequired':
         notifiedMailboxes.add(call.arguments['mailboxId'] as String);

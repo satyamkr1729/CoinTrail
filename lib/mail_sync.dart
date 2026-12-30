@@ -11,6 +11,7 @@ class AndroidMailSync {
 
   static const channel = MethodChannel('cointrail/sync');
   static const _recent = Duration(minutes: 1);
+  static const _disconnected = 'This mailbox is no longer connected.';
 
   Future<void> schedule({required bool enabled}) =>
       channel.invokeMethod<void>('schedule', {'enabled': enabled});
@@ -18,10 +19,12 @@ class AndroidMailSync {
   Future<List<String>> request({
     bool force = false,
     bool rulesChanged = false,
+    String? mailboxId,
   }) async {
     final result = await channel.invokeMapMethod<String, Object?>('request', {
-      'force': force,
+      'force': force || mailboxId != null,
       'rulesChanged': rulesChanged,
+      'mailboxId': ?mailboxId,
     });
     return (result?['failures'] as List?)?.cast<String>() ?? const [];
   }
@@ -64,12 +67,16 @@ class AndroidMailSync {
     var skippedRecent = 0;
     var skippedDisconnected = 0;
     var reconnectRequired = 0;
+    var targeted = false;
     var retry = false;
     final failures = <String>[];
     try {
       final request = await channel.invokeMapMethod<String, Object?>('ready');
-      final force = request?['force'] == true;
-      final notifyInBackground = request?['notifyTransactions'] == true;
+      final mailboxId = request?['mailboxId'] as String?;
+      targeted = mailboxId != null;
+      final force = targeted || request?['force'] == true;
+      final notifyInBackground =
+          !targeted && request?['notifyTransactions'] == true;
       const store = CointrailStore();
       const workspace = MailWorkspace(store);
       final cache = InboxCache(store, shared: true);
@@ -78,12 +85,22 @@ class AndroidMailSync {
         store.rules(),
         store.categoryRuleSettings(),
       ).wait;
-      mailboxCount = accounts.length;
-      for (final account in accounts) {
+      final selected = mailboxId == null
+          ? accounts
+          : accounts.where((account) => account.id == mailboxId).toList();
+      mailboxCount = selected.length;
+      if (targeted && selected.isEmpty) failures.add(_disconnected);
+      AppLog.debug('sync.worker_requested', {
+        'targeted': targeted,
+        'force': force,
+        'mailboxes': mailboxCount,
+      });
+      for (final account in selected) {
         try {
           await withMailbox(account.id, () async {
             if (!await store.hasMailbox(account.id)) {
               skippedDisconnected++;
+              if (targeted) failures.add(_disconnected);
               return;
             }
             if (!await store.reconnectRequired(account.id)) {
@@ -112,6 +129,7 @@ class AndroidMailSync {
             }
             reconnectRequired++;
             AppLog.debug('sync.mailbox_paused_for_reconnect');
+            if (targeted) failures.add('Reconnect this mailbox and try again.');
             if (notifyInBackground) {
               await _notifyMailboxReconnectRequired(store, account.id);
             }
@@ -130,6 +148,7 @@ class AndroidMailSync {
       retry = true;
     }
     AppLog.info('sync.worker_completed', {
+      'targeted': targeted,
       'mailboxes': mailboxCount,
       'completed': completed,
       'skippedRecent': skippedRecent,
