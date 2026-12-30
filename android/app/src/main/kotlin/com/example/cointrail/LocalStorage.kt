@@ -19,9 +19,10 @@ import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
 
 internal class LocalStorage private constructor(context: Context) :
-    SQLiteOpenHelper(context, "cointrail.db", null, 3) {
+    SQLiteOpenHelper(context, "cointrail.db", null, DATABASE_VERSION) {
     companion object {
         private const val TAG = "CointrailStorage"
+        private const val DATABASE_VERSION = 4
         private var instance: LocalStorage? = null
 
         @Synchronized
@@ -34,6 +35,7 @@ internal class LocalStorage private constructor(context: Context) :
     private val keystore = KeyStore.getInstance("AndroidKeyStore")
 
     override fun onCreate(db: SQLiteDatabase) {
+        Log.d(TAG, "operation=database_create version=$DATABASE_VERSION")
         db.execSQL("CREATE TABLE app_values (key TEXT NOT NULL PRIMARY KEY, value TEXT NOT NULL)")
         db.execSQL(
             """
@@ -47,16 +49,19 @@ internal class LocalStorage private constructor(context: Context) :
                 description TEXT NOT NULL DEFAULT '',
                 email_body TEXT,
                 capture_metadata TEXT NOT NULL,
-                category TEXT NOT NULL DEFAULT 'others'
+                category TEXT NOT NULL DEFAULT 'others',
+                payment_mode TEXT NOT NULL DEFAULT 'others'
             )
             """.trimIndent(),
         )
         db.execSQL(
             "CREATE INDEX transactions_spending_idx ON transactions (direction, occurred_at_utc_us, amount_minor)",
         )
+        Log.i(TAG, "operation=database_create version=$DATABASE_VERSION status=schema_created")
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
+        Log.e(TAG, "operation=database_open code=unsupported_schema found=$oldVersion expected=$newVersion")
         throw SQLiteException("Unsupported database upgrade from version $oldVersion to $newVersion.")
     }
 
@@ -137,7 +142,7 @@ internal class LocalStorage private constructor(context: Context) :
     private fun listTransactions(): List<Map<String, Any?>> = readableDatabase.rawQuery(
         """
         SELECT hash, amount_minor, occurred_at_utc_us, direction, merchant,
-               payment_instrument, description, capture_metadata, category
+               payment_instrument, description, capture_metadata, category, payment_mode
         FROM transactions ORDER BY rowid DESC
         """.trimIndent(),
         null,
@@ -155,6 +160,7 @@ internal class LocalStorage private constructor(context: Context) :
                         "description" to cursor.getString(6),
                         "captureMetadata" to cursor.getString(7),
                         "category" to cursor.getString(8),
+                        "paymentMode" to cursor.getString(9),
                     ),
                 )
             }
@@ -169,6 +175,7 @@ internal class LocalStorage private constructor(context: Context) :
         put("payment_instrument", call.argument<String>("paymentInstrument"))
         put("description", requireNotNull(call.argument<String>("description")))
         put("category", requireNotNull(call.argument<String>("category")))
+        put("payment_mode", requireNotNull(call.argument<String>("paymentMode")))
     }
 
     private fun insertTransaction(call: MethodCall, hash: String, metadata: String): Boolean {

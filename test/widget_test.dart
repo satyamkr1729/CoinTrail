@@ -5,6 +5,7 @@ import 'dart:ui' show PointerDeviceKind;
 
 import 'package:cointrail/imap.dart';
 import 'package:cointrail/main.dart';
+import 'package:cointrail/payment_mode.dart';
 import 'package:cointrail/rules.dart';
 import 'package:cointrail/transaction_category.dart';
 import 'package:cointrail/workspace.dart';
@@ -34,6 +35,7 @@ void main() {
         'amountMinor': 8000,
         'occurredAtUtcUs': DateTime.now().microsecondsSinceEpoch,
         'direction': 'debit',
+        'paymentMode': 'others',
         'category': 'others',
         'description': '',
         'captureMetadata': jsonEncode({
@@ -95,6 +97,13 @@ void main() {
     final merchant = find.widgetWithText(TextFormField, 'Merchant');
     final amount = find.widgetWithText(TextFormField, 'Amount');
     final category = find.byType(DropdownButtonFormField<TransactionCategory>);
+    final mode = find.byType(DropdownButtonFormField<PaymentMode>);
+    expect(
+      find.descendant(of: mode, matching: find.text('Others')),
+      findsOneWidget,
+    );
+    await tap(mode);
+    await tap(find.text('Wallet').hitTestable());
     await tap(category);
     await tap(find.text('Groceries').hitTestable().last);
     await tester.ensureVisible(find.text('Transaction time'));
@@ -124,6 +133,7 @@ void main() {
     expect(inserted['emailBody'], isNull);
     expect(inserted['amountMinor'], 1840);
     expect(inserted['category'], 'groceries');
+    expect(inserted['paymentMode'], 'wallet');
     expect(stored, hasLength(2));
     expect(
       logs,
@@ -150,6 +160,15 @@ void main() {
     expect(find.text('Transaction details'), findsOneWidget);
     expect(find.text('Original Email'), findsNothing);
     expect(find.text('Delete transaction'), findsOneWidget);
+    expect(
+      find.descendant(of: mode, matching: find.text('Wallet')),
+      findsOneWidget,
+    );
+    await tap(mode);
+    await tap(find.text('Cash').hitTestable());
+    await tap(find.byType(BackButton));
+    expect(find.text('Discard changes?'), findsOneWidget);
+    await tap(find.text('Keep editing'));
     final description = find.widgetWithText(
       TextFormField,
       'Description (optional)',
@@ -158,6 +177,7 @@ void main() {
     await tester.enterText(description, 'Weekly groceries');
     await tap(save);
     expect(stored[hash]?['description'], 'Weekly groceries');
+    expect(stored[hash]?['paymentMode'], 'cash');
 
     await tester.longPress(find.text('Weekly groceries'));
     await tester.pumpAndSettle();
@@ -199,6 +219,7 @@ void main() {
       'amountMinor': amount,
       'occurredAtUtcUs': date.microsecondsSinceEpoch,
       'direction': 'debit',
+      'paymentMode': 'others',
       'category': 'others',
       'description': '',
       'captureMetadata': jsonEncode({
@@ -237,6 +258,7 @@ void main() {
           expect(fields, isNot(contains('captureMetadata')));
           expect(fields, isNot(contains('emailBody')));
           expect(fields['category'], 'daily_consumables');
+          expect(fields['paymentMode'], 'upi');
           if (failUpdate) {
             throw PlatformException(
               code: 'storage_error',
@@ -304,6 +326,17 @@ void main() {
     expect(find.byType(Checkbox), findsNothing);
 
     await tester.tap(find.text('Bookshop'));
+    await tester.pumpAndSettle();
+    final mode = find.byType(DropdownButtonFormField<PaymentMode>);
+    expect(
+      find.descendant(of: mode, matching: find.text('Others')),
+      findsOneWidget,
+    );
+    await tester.ensureVisible(mode);
+    await tester.pumpAndSettle();
+    await tester.tap(mode);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('UPI').hitTestable());
     await tester.pumpAndSettle();
     final originalEmail = find.text('Original Email');
     final sender = find.text('Sender: bank@example.test');
@@ -488,6 +521,7 @@ void main() {
       'amountMinor': 8000,
       'occurredAtUtcUs': date.microsecondsSinceEpoch,
       'direction': 'debit',
+      'paymentMode': 'credit_card',
       'category': category,
       'description': 'Description for $hash',
       'paymentInstrument': 'Card',
@@ -623,6 +657,7 @@ void main() {
             'amountMinor': 8000,
             'occurredAtUtcUs': DateTime.now().microsecondsSinceEpoch,
             'direction': 'debit',
+            'paymentMode': 'others',
             'category': 'others',
             'description': '',
             'captureMetadata': jsonEncode({

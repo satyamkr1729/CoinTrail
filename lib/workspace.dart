@@ -9,6 +9,7 @@ import 'app_log.dart';
 import 'imap.dart';
 import 'inbox_cache.dart';
 import 'mail_content.dart';
+import 'payment_mode.dart';
 import 'rules.dart';
 import 'transaction_category.dart';
 import 'transaction_timestamp.dart';
@@ -34,6 +35,7 @@ class SavedTransaction {
     required this.values,
     required this.date,
     this.direction = TransactionDirection.debit,
+    this.paymentMode = PaymentMode.others,
     this.category = TransactionCategory.others,
     this.description = '',
     this.ruleId,
@@ -58,6 +60,7 @@ class SavedTransaction {
   final RuleValues values;
   final DateTime date;
   final TransactionDirection direction;
+  final PaymentMode paymentMode;
   final TransactionCategory category;
   final String description;
   final String? ruleId;
@@ -69,6 +72,7 @@ class SavedTransaction {
     RuleValues? values,
     DateTime? date,
     TransactionDirection? direction,
+    PaymentMode? paymentMode,
     TransactionCategory? category,
     String? description,
   }) => SavedTransaction(
@@ -80,6 +84,7 @@ class SavedTransaction {
     values: values ?? this.values,
     date: date ?? this.date,
     direction: direction ?? this.direction,
+    paymentMode: paymentMode ?? this.paymentMode,
     category: category ?? this.category,
     description: description ?? this.description,
     emailBody: emailBody,
@@ -90,6 +95,7 @@ class SavedTransaction {
     'amountMinor': values.amountMinor,
     'occurredAtUtcUs': date.microsecondsSinceEpoch,
     'direction': direction.name,
+    'paymentMode': paymentMode.id,
     'category': category.id,
     'merchant': values.merchant,
     'paymentInstrument': values.instrument,
@@ -278,6 +284,7 @@ class CointrailStore {
             isUtc: true,
           ),
           direction: TransactionDirection.fromJson(row['direction'] as String),
+          paymentMode: PaymentMode.fromId(row['paymentMode'] as String),
           category: TransactionCategory.fromId(row['category'] as String),
           description: row['description'] as String,
         ),
@@ -418,6 +425,7 @@ class MailWorkspace {
         time: values.transactionTime,
       ),
       direction: rule.direction,
+      paymentMode: rule.paymentMode,
       category: categoryMatch.category,
     );
     final inserted = await store.saveTransaction(transaction);

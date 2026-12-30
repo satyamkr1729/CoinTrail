@@ -1,5 +1,6 @@
 import 'package:cointrail/category_rule_pages.dart';
 import 'package:cointrail/mail_content.dart';
+import 'package:cointrail/payment_mode.dart';
 import 'package:cointrail/rule_editor.dart';
 import 'package:cointrail/rules.dart';
 import 'package:cointrail/transaction_category.dart';
@@ -163,6 +164,96 @@ Finder _configuredValueOption(RuleField field) => find.descendant(
 );
 
 void main() {
+  testWidgets('Saves and restores a payment mode with labeled icons', (
+    tester,
+  ) async {
+    tester.view
+      ..devicePixelRatio = 1
+      ..physicalSize = const Size(600, 850);
+    addTearDown(tester.view.reset);
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    MailRule? saved;
+    Future<void> save(MailRule rule) async => saved = rule;
+    final mode = find.byType(DropdownButtonFormField<PaymentMode>);
+    final direction = find.byType(SegmentedButton<TransactionDirection>);
+
+    void expectPill() {
+      final decoration = tester
+          .widget<DropdownButtonFormField<PaymentMode>>(mode)
+          .decoration;
+      expect(
+        decoration.border,
+        isA<OutlineInputBorder>().having(
+          (border) => border.borderRadius.topLeft.x,
+          'corner radius',
+          greaterThanOrEqualTo(tester.getSize(mode).height / 2),
+        ),
+      );
+    }
+
+    await _openRuleEditor(tester, message: _sample, onSave: save);
+    expectPill();
+    expect(
+      find.descendant(of: mode, matching: find.text('Others')),
+      findsOneWidget,
+    );
+    expect(
+      tester.getTopRight(mode).dx,
+      lessThan(tester.getTopLeft(direction).dx),
+    );
+    await tester.tap(mode);
+    await tester.pumpAndSettle();
+
+    const labels = [
+      'UPI',
+      'UPI RuPay',
+      'Credit card',
+      'Debit card',
+      'NetBanking',
+      'Cash',
+      'Wallet',
+      'Others',
+    ];
+    final items = find.byType(DropdownMenuItem<PaymentMode>);
+    expect(items, findsNWidgets(labels.length));
+    final icons = <IconData?>{};
+    for (final (index, label) in labels.indexed) {
+      final item = items.at(index);
+      expect(
+        find.descendant(of: item, matching: find.text(label)),
+        findsOneWidget,
+      );
+      final icon = find.descendant(of: item, matching: find.byType(Icon));
+      icons.add(tester.widget<Icon>(icon).icon);
+    }
+    expect(icons, hasLength(labels.length));
+
+    await tester.tap(find.text('UPI RuPay').hitTestable());
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Save rule'));
+    await tester.pumpAndSettle();
+    expect(saved?.paymentMode, PaymentMode.upiRupay);
+
+    tester.view.physicalSize = const Size(320, 800);
+    tester.platformDispatcher.textScaleFactorTestValue = 1.5;
+    await _openRuleEditor(
+      tester,
+      message: _sample,
+      previous: MailRule.fromJson(saved!.toJson()),
+      onSave: save,
+    );
+    expectPill();
+    expect(
+      find.descendant(of: mode, matching: find.text('UPI RuPay')),
+      findsOneWidget,
+    );
+    expect(
+      tester.getBottomLeft(mode).dy,
+      lessThan(tester.getTopLeft(direction).dy),
+    );
+    expect(tester.takeException(), isNull);
+  });
+
   testWidgets('configures an eligible label and edits its saved value', (
     tester,
   ) async {

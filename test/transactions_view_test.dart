@@ -1290,6 +1290,7 @@ void main() {
       'Merchant',
       'Amount',
       'Payment instrument (optional)',
+      'Payment mode',
       'Direction',
       'Category',
       'Description (optional)',

@@ -680,11 +680,14 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   }
 
   Future<void> _saveRule(MailRule rule) async {
+    final previous = _rules.where((saved) => saved.id == rule.id).firstOrNull;
     await widget.store.saveRule(rule);
     final rules = await widget.store.rules();
     AppLog.info('rule.saved', {
       'ruleId': rule.id,
       'ruleName': rule.name,
+      'paymentMode': rule.paymentMode.id,
+      if (previous != null) 'previousPaymentMode': previous.paymentMode.id,
       'rules': rules.length,
       if (rule.configuredValues.isNotEmpty)
         'configuredFields': [
@@ -949,6 +952,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
       AppLog.debug('transaction.update_started', {
         'categoryChanged': transaction.category != original.category,
         'directionChanged': transaction.direction != original.direction,
+        'paymentModeChanged': transaction.paymentMode != original.paymentMode,
       });
       return widget.store.updateTransaction(transaction);
     },

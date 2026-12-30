@@ -1,6 +1,7 @@
 import 'package:uuid/uuid.dart';
 
 import 'mail_content.dart';
+import 'payment_mode.dart';
 import 'transaction_category.dart';
 import 'transaction_timestamp.dart';
 
@@ -632,6 +633,7 @@ class MailRule {
     required this.name,
     required this.sender,
     required this.direction,
+    required this.paymentMode,
     required this.sample,
     required List<List<_RulePart>> parts,
     required Map<RuleField, String> configuredValues,
@@ -651,6 +653,7 @@ class MailRule {
       name: json['name'] as String,
       sender: sender,
       direction: TransactionDirection.fromJson(json['direction'] as String?),
+      paymentMode: PaymentMode.fromId(json['paymentMode'] as String?),
       sample: RuleSample.fromJson(sample, sender),
       configuredValues: {
         for (final entry in configuredValues.entries)
@@ -670,6 +673,7 @@ class MailRule {
     required List<TextMark> marks,
     Map<RuleField, String> configuredValues = const {},
     TransactionDirection? direction,
+    PaymentMode? paymentMode,
     MailRule? previous,
   }) {
     final sender = sample.header.sender;
@@ -759,6 +763,7 @@ class MailRule {
       name: name,
       sender: sender,
       direction: direction ?? previous?.direction ?? TransactionDirection.debit,
+      paymentMode: paymentMode ?? previous?.paymentMode ?? PaymentMode.others,
       sample: RuleSample(sample, ordered),
       parts: blocks,
       configuredValues: configuredValues,
@@ -777,6 +782,7 @@ class MailRule {
   final String name;
   final String sender;
   final TransactionDirection direction;
+  final PaymentMode paymentMode;
   final RuleSample sample;
   final Map<RuleField, String> configuredValues;
   final List<_RuleBlock> _blocks;
@@ -842,6 +848,7 @@ class MailRule {
     'name': name,
     'sender': sender,
     'direction': direction.name,
+    'paymentMode': paymentMode.id,
     'sample': sample.toJson(),
     if (configuredValues.isNotEmpty)
       'configuredValues': {

@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:cointrail/mail_content.dart';
+import 'package:cointrail/payment_mode.dart';
 import 'package:cointrail/rules.dart';
 import 'package:cointrail/transaction_category.dart';
 import 'package:cointrail/workspace.dart';
@@ -207,13 +208,21 @@ void main() {
       final original = MailRule.fromSample(
         name: 'Card payments',
         sample: northstar,
+        paymentMode: PaymentMode.creditCard,
         marks: [
           mark(northstar.body, '280.00', RuleField.amount),
           mark(northstar.body, 'Northstar Coffee', RuleField.merchant),
           mark(northstar.body, '•• 4821', RuleField.instrument),
         ],
       );
-      final restored = MailRule.fromJson(original.toJson());
+      final json = original.toJson();
+      expect(json['paymentMode'], 'credit_card');
+      final restored = MailRule.fromJson(json);
+      expect(restored.paymentMode, PaymentMode.creditCard);
+      expect(
+        MailRule.fromJson({...json}..remove('paymentMode')).paymentMode,
+        PaymentMode.others,
+      );
       final updated = MailRule.fromSample(
         name: 'Updated card payments',
         sample: restored.sample.message,
@@ -224,6 +233,7 @@ void main() {
         previous: restored,
       );
       expect(updated.id, original.id);
+      expect(updated.paymentMode, PaymentMode.creditCard);
       expect(updated.match(metro)?.merchant, 'Metro Market');
       expect(updated.sample.message.hash, northstar.hash);
       expect(
@@ -273,6 +283,7 @@ void main() {
     );
     expect(rule.match(next)?.merchant, 'Alex Patel');
     expect(rule.match(next)?.instrument, isNull);
+    expect(rule.paymentMode, PaymentMode.others);
     final changedFixedText = MailMessage(
       header: next.header,
       body: next.body.replaceFirst(

@@ -3,6 +3,8 @@ import 'package:material_ui/material_ui.dart';
 import 'app_log.dart';
 import 'category_icon.dart';
 import 'mail_content.dart';
+import 'payment_mode.dart';
+import 'payment_mode_field.dart';
 import 'rules.dart';
 import 'transaction_timestamp.dart';
 
@@ -169,6 +171,7 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
   };
   late var _direction =
       widget.previous?.direction ?? TransactionDirection.debit;
+  late var _paymentMode = widget.previous?.paymentMode ?? PaymentMode.others;
   late final _sentAt = widget.message.header.date ?? DateTime.now();
   late final _name = TextEditingController(
     text: widget.previous?.name ?? widget.message.header.subject,
@@ -415,13 +418,18 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
         sample: widget.message,
         marks: _marks,
         direction: _direction,
+        paymentMode: _paymentMode,
         previous: widget.previous,
         configuredValues: _configuredValues,
       );
     } on FormatException catch (error) {
       AppLog.debug('rule.validation_failed', {
-        if (widget.previous case final previous?) 'ruleId': previous.id,
+        if (widget.previous case final previous?) ...{
+          'ruleId': previous.id,
+          'previousPaymentMode': previous.paymentMode.id,
+        },
         if (name.isNotEmpty) 'ruleName': name,
+        'paymentMode': _paymentMode.id,
         'labels': _marks.length,
         'configuredFields': _configuredFieldNames,
       });
@@ -440,6 +448,9 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
       AppLog.error('rule.save_failed', error, stack, {
         'ruleId': rule.id,
         'ruleName': rule.name,
+        'paymentMode': rule.paymentMode.id,
+        if (widget.previous case final previous?)
+          'previousPaymentMode': previous.paymentMode.id,
         'labels': _marks.length,
         'configuredFields': [
           for (final field in rule.configuredValues.keys) field.name,
@@ -662,22 +673,49 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
               ),
             ],
             const SizedBox(height: 18),
-            Align(
-              alignment: AlignmentDirectional.centerEnd,
-              child: SegmentedButton<TransactionDirection>(
-                segments: [
-                  for (final direction in TransactionDirection.values)
-                    ButtonSegment(
-                      value: direction,
-                      label: Text(direction.label),
-                    ),
-                ],
-                selected: {_direction},
-                onSelectionChanged: _saving
-                    ? null
-                    : (selection) =>
-                          setState(() => _direction = selection.single),
-              ),
+            LayoutBuilder(
+              builder: (context, constraints) {
+                final sideBySide =
+                    constraints.maxWidth >= 320 &&
+                    MediaQuery.textScalerOf(context).scale(14) <= 18;
+                final paymentMode = PaymentModeField(
+                  mode: _paymentMode,
+                  compact: sideBySide,
+                  pill: true,
+                  onChanged: _saving
+                      ? null
+                      : (mode) {
+                          if (mode != null) setState(() => _paymentMode = mode);
+                        },
+                );
+                final direction = SegmentedButton<TransactionDirection>(
+                  segments: [
+                    for (final direction in TransactionDirection.values)
+                      ButtonSegment(
+                        value: direction,
+                        label: Text(direction.label),
+                      ),
+                  ],
+                  selected: {_direction},
+                  onSelectionChanged: _saving
+                      ? null
+                      : (selection) =>
+                            setState(() => _direction = selection.single),
+                );
+                if (sideBySide) {
+                  return Row(
+                    children: [
+                      Expanded(child: paymentMode),
+                      const SizedBox(width: 12),
+                      direction,
+                    ],
+                  );
+                }
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.end,
+                  children: [paymentMode, const SizedBox(height: 8), direction],
+                );
+              },
             ),
             const SizedBox(height: 18),
             Text('Email sample', style: theme.textTheme.titleLarge),

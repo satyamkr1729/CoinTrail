@@ -85,7 +85,7 @@ private final class CointrailStorage {
       return try [
         .integer(amount), .integer(timestamp), .text(required("direction")),
         .text(required("merchant")), optional("paymentInstrument"), .text(required("description")),
-        .text(required("category")),
+        .text(required("category")), .text(required("paymentMode")),
       ]
     }
 
@@ -121,8 +121,8 @@ private final class CointrailStorage {
         """
         INSERT INTO transactions (
           hash, amount_minor, occurred_at_utc_us, direction, merchant, payment_instrument,
-          description, category, capture_metadata, email_body
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(hash) DO NOTHING
+          description, category, payment_mode, capture_metadata, email_body
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(hash) DO NOTHING
         """,
         bindings: [.text(required("hash"))] + editableTransactionFields()
           + [.text(required("captureMetadata")), optional("emailBody")])
@@ -132,7 +132,7 @@ private final class CointrailStorage {
         """
         UPDATE transactions SET
           amount_minor = ?, occurred_at_utc_us = ?, direction = ?, merchant = ?,
-          payment_instrument = ?, description = ?, category = ?
+          payment_instrument = ?, description = ?, category = ?, payment_mode = ?
         WHERE hash = ?
         """,
         bindings: editableTransactionFields() + [.text(required("hash"))])
@@ -215,13 +215,18 @@ private final class CointrailStorage {
 
   private func initializeDatabase() throws {
     try inTransaction {
+      let currentVersion: Int32 = 4
       let version = try withStatement("PRAGMA user_version") { statement in
         guard sqlite3_step(statement) == SQLITE_ROW else { throw Failure.database }
         return sqlite3_column_int(statement, 0)
       }
-      if version == 3 { return }
-      guard version == 0 else { throw Failure.database }
+      if version == currentVersion { return }
+      guard version == 0 else {
+        log.error("operation=database_open code=unsupported_schema found=\(version, privacy: .public) expected=\(currentVersion, privacy: .public)")
+        throw Failure.database
+      }
 
+      log.debug("operation=database_create version=\(currentVersion, privacy: .public)")
       try execute("CREATE TABLE app_values (key TEXT NOT NULL PRIMARY KEY, value TEXT NOT NULL)")
       try execute(
         """
@@ -235,12 +240,14 @@ private final class CointrailStorage {
           description TEXT NOT NULL DEFAULT '',
           email_body TEXT,
           capture_metadata TEXT NOT NULL,
-          category TEXT NOT NULL DEFAULT 'others'
+          category TEXT NOT NULL DEFAULT 'others',
+          payment_mode TEXT NOT NULL DEFAULT 'others'
         )
         """)
       try execute(
         "CREATE INDEX transactions_spending_idx ON transactions (direction, occurred_at_utc_us, amount_minor)")
-      try execute("PRAGMA user_version = 3")
+      try execute("PRAGMA user_version = \(currentVersion)")
+      log.info("operation=database_create version=\(currentVersion, privacy: .public) status=schema_created")
     }
   }
 
@@ -248,7 +255,7 @@ private final class CointrailStorage {
     try withStatement(
       """
       SELECT hash, amount_minor, occurred_at_utc_us, direction, merchant, payment_instrument,
-        description, capture_metadata, category
+        description, capture_metadata, category, payment_mode
       FROM transactions ORDER BY rowid DESC
       """
     ) { statement in
@@ -257,7 +264,8 @@ private final class CointrailStorage {
       while status == SQLITE_ROW {
         guard let hash = readText(statement, 0), let direction = readText(statement, 3),
           let merchant = readText(statement, 4), let description = readText(statement, 6),
-          let metadata = readText(statement, 7), let category = readText(statement, 8)
+          let metadata = readText(statement, 7), let category = readText(statement, 8),
+          let paymentMode = readText(statement, 9)
         else { throw Failure.database }
         rows.append([
           "hash": hash,
@@ -269,6 +277,7 @@ private final class CointrailStorage {
           "description": description,
           "captureMetadata": metadata,
           "category": category,
+          "paymentMode": paymentMode,
         ])
         status = sqlite3_step(statement)
       }

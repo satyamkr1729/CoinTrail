@@ -2,6 +2,8 @@ import 'package:material_ui/material_ui.dart';
 
 import 'app_log.dart';
 import 'category_icon.dart';
+import 'payment_mode.dart';
+import 'payment_mode_field.dart';
 import 'rules.dart';
 import 'transaction_category.dart';
 import 'workspace.dart';
@@ -43,6 +45,7 @@ class _TransactionDetailsPageState extends State<TransactionDetailsPage> {
   late final TextEditingController _instrument;
   Future<String?>? _emailBody;
   late DateTime _date;
+  late PaymentMode _paymentMode;
   late TransactionDirection _direction;
   TransactionCategory? _category;
   bool _working = false;
@@ -61,6 +64,7 @@ class _TransactionDetailsPageState extends State<TransactionDetailsPage> {
           : parseAmountMinor(_amount.text) != _original.values.amountMinor) ||
       _instrument.text.trim() != (_original.values.instrument ?? '') ||
       !_date.isAtSameMomentAs(_original.date) ||
+      _paymentMode != _original.paymentMode ||
       _direction != _original.direction ||
       _category != (_adding ? null : _original.category);
 
@@ -74,6 +78,7 @@ class _TransactionDetailsPageState extends State<TransactionDetailsPage> {
     );
     _instrument = TextEditingController(text: _original.values.instrument);
     _date = _original.date;
+    _paymentMode = _original.paymentMode;
     _direction = _original.direction;
     _category = _adding ? null : _original.category;
   }
@@ -203,6 +208,7 @@ class _TransactionDetailsPageState extends State<TransactionDetailsPage> {
         instrument: instrument.isEmpty ? null : instrument,
       ),
       date: _date,
+      paymentMode: _paymentMode,
       direction: _direction,
       category: category,
     );
@@ -306,6 +312,17 @@ class _TransactionDetailsPageState extends State<TransactionDetailsPage> {
                       labelText: 'Payment instrument (optional)',
                       prefixIcon: Icon(Icons.credit_card_outlined),
                     ),
+                  ),
+                  const SizedBox(height: 16),
+                  PaymentModeField(
+                    mode: _paymentMode,
+                    onChanged: _working
+                        ? null
+                        : (mode) {
+                            if (mode != null) {
+                              setState(() => _paymentMode = mode);
+                            }
+                          },
                   ),
                   const SizedBox(height: 16),
                   DropdownButtonFormField<TransactionDirection>(

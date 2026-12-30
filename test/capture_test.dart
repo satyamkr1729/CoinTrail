@@ -7,6 +7,7 @@ import 'package:cointrail/inbox.dart';
 import 'package:cointrail/inbox_cache.dart';
 import 'package:cointrail/inbox_search.dart';
 import 'package:cointrail/mail_content.dart';
+import 'package:cointrail/payment_mode.dart';
 import 'package:cointrail/rules.dart';
 import 'package:cointrail/transaction_category.dart';
 import 'package:cointrail/workspace.dart';
@@ -30,7 +31,7 @@ String _receipt(String merchant, String amount) =>
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
 
-  test('captures and reloads a configured payment instrument', () async {
+  test('captures and reloads the payment instrument and mode', () async {
     final logs = _recordDebugLogs();
     const instrument = 'Private card';
     final receipt = _receipt('First shop', '30.25');
@@ -39,6 +40,7 @@ void main() {
       'First shop',
       '30.25',
       configuredValues: const {RuleField.instrument: instrument},
+      paymentMode: PaymentMode.upiRupay,
     );
     final storedValues = <String, String>{};
     final storedTransactions = <Map<Object?, Object?>>[];
@@ -63,6 +65,11 @@ void main() {
             Map<Object?, Object?>.from(call.arguments as Map),
           );
           return true;
+        case 'updateTransaction':
+          storedTransactions.single.addAll(
+            Map<Object?, Object?>.from(call.arguments as Map),
+          );
+          return null;
         case 'listTransactions':
           return storedTransactions;
         default:
@@ -110,23 +117,37 @@ void main() {
     );
 
     expect(storedTransactions.single['paymentInstrument'], instrument);
+    expect(storedTransactions.single['paymentMode'], 'upi_rupay');
     final transaction = (await store.transactions()).single;
     expect(transaction.values.instrument, instrument);
+    expect(transaction.paymentMode, PaymentMode.upiRupay);
     expect(transaction.category, TransactionCategory.shopping);
     expect(
       _captureEntries(logs, 'rule_evaluated').single,
       containsPair('configuredFields', ['instrument']),
     );
     expect(logs.join('\n'), isNot(contains(instrument)));
+
+    await store.updateTransaction(transaction.copyWith(description: 'Updated'));
+    expect(storedTransactions.single['paymentMode'], 'upi_rupay');
+    expect(
+      (await store.transactions()).single.paymentMode,
+      PaymentMode.upiRupay,
+    );
   });
 
-  test('assigns a category when a matched email is saved directly', () async {
+  test('sets category and payment mode on direct saves', () async {
     final receipt = _receipt('First shop', '30.25');
     final message = MailMessage.parse(
       2,
       Uint8List.fromList(utf8.encode(receipt)),
     );
-    final rule = _receiptRule(receipt, 'First shop', '30.25');
+    final rule = _receiptRule(
+      receipt,
+      'First shop',
+      '30.25',
+      paymentMode: PaymentMode.debitCard,
+    );
     final values = rule.match(message)!;
     final categoryMatch = CategoryRuleSettings(
       debitDefault: TransactionCategory.shopping,
@@ -144,6 +165,7 @@ void main() {
       isTrue,
     );
     expect(store.saved.values.single.category, TransactionCategory.shopping);
+    expect(store.saved.values.single.paymentMode, PaymentMode.debitCard);
   });
 
   test('captures in-range UIDs in batches and retries a partial save', () async {
@@ -162,6 +184,7 @@ void main() {
     final rule = MailRule.fromSample(
       name: 'Purchases',
       sample: sample,
+      paymentMode: PaymentMode.creditCard,
       marks: [
         select('1,280.15', RuleField.amount),
         select('First shop', RuleField.merchant),
@@ -204,7 +227,7 @@ void main() {
     );
 
     final progress = <CaptureProgress>[];
-    Future<void> capture() => workspace.captureAccount(
+    Future<void> capture(MailRule rule) => workspace.captureAccount(
       _account,
       [rule],
       categorySettings: categorySettings,
@@ -213,7 +236,7 @@ void main() {
       onProgress: progress.add,
     );
 
-    await expectLater(capture(), throwsStateError);
+    await expectLater(capture(rule), throwsStateError);
     expect(closes, 1);
     expect(progress.last.total, 101);
     expect(progress.last.processed, 100);
@@ -224,6 +247,7 @@ void main() {
     expect(first.values.amountMinor, 128015);
     expect(first.direction, TransactionDirection.debit);
     expect(first.category, TransactionCategory.shopping);
+    expect(first.paymentMode, PaymentMode.creditCard);
     final failed = _captureEntries(logs, 'message_outcome').last;
     expect(failed, containsPair('outcome', 'failed'));
     expect(failed, containsPair('reason', 'save_failed'));
@@ -231,9 +255,17 @@ void main() {
 
     store.saved[first.hash] = first.copyWith(
       category: TransactionCategory.groceries,
+      paymentMode: PaymentMode.wallet,
     );
     progress.clear();
-    await capture();
+    final updatedRule = MailRule.fromSample(
+      name: rule.name,
+      sample: rule.sample.message,
+      marks: rule.sample.marks,
+      paymentMode: PaymentMode.upi,
+      previous: rule,
+    );
+    await capture(updatedRule);
     expect(closes, 2);
     expect(progress.first.total, isNull);
     expect(progress.last.processed, 101);
@@ -242,6 +274,8 @@ void main() {
     expect(progress.last.skipped, 99);
     expect(store.saved, hasLength(2));
     expect(store.saved[first.hash]?.category, TransactionCategory.groceries);
+    expect(store.saved[first.hash]?.paymentMode, PaymentMode.wallet);
+    expect(store.saved.values.last.paymentMode, PaymentMode.upi);
     expect(
       store.saved.values.last.category,
       TransactionCategory.billsAndUtilities,
@@ -649,7 +683,14 @@ void main() {
     );
     Future<void> sync() => workspace.syncAccount(
       _account,
-      [_receiptRule(receipt, 'First shop', '1,280.15')],
+      [
+        _receiptRule(
+          receipt,
+          'First shop',
+          '1,280.15',
+          paymentMode: PaymentMode.netBanking,
+        ),
+      ],
       categorySettings: CategoryRuleSettings(),
       onTransactionSaved: (transaction) async =>
           reported.add(transaction.values.merchant),
@@ -662,6 +703,10 @@ void main() {
     await sync();
     expect(store.currentCursor.lastUid, 4);
     expect(store.saved, hasLength(3));
+    expect(
+      store.saved.values.map((transaction) => transaction.paymentMode),
+      everyElement(PaymentMode.netBanking),
+    );
     expect(reported, ['First shop', 'Second shop', 'Third shop']);
     expect(
       commands.where(
@@ -784,6 +829,7 @@ MailRule _receiptRule(
   String amount, {
   TransactionDirection direction = TransactionDirection.debit,
   Map<RuleField, String> configuredValues = const {},
+  PaymentMode paymentMode = PaymentMode.others,
 }) {
   final sample = MailMessage.parse(2, Uint8List.fromList(utf8.encode(receipt)));
   TextMark select(String value, RuleField field) {
@@ -794,6 +840,7 @@ MailRule _receiptRule(
   return MailRule.fromSample(
     name: direction.label,
     direction: direction,
+    paymentMode: paymentMode,
     sample: sample,
     configuredValues: configuredValues,
     marks: [
