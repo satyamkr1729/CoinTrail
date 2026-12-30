@@ -293,7 +293,7 @@ void main() {
       (3, null, false),
       (5, 'Five', false),
     ]);
-    expect(downloads.first.message?.header.uid, 7);
+    expect(downloads.first.message?.header.id, '7');
     expect(session.downloadedMessages, 2);
     expect(commands, [
       'A2 UID FETCH 7,3,5 (UID RFC822.SIZE)',

@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'dart:ui' show PointerDeviceKind;
 
 import 'package:cointrail/imap.dart';
+import 'package:cointrail/mailbox.dart';
 import 'package:cointrail/main.dart';
 import 'package:cointrail/payment_mode.dart';
 import 'package:cointrail/rules.dart';
@@ -718,148 +719,169 @@ void main() {
     expect(exits, hasLength(1));
   });
 
-  testWidgets('Connects Gmail and creates a rule from an inbox email', (
-    tester,
-  ) async {
-    final rows = <String, String>{};
-    final secrets = <String, String>{};
-    final messenger =
-        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
-    messenger.setMockMethodCallHandler(CointrailStore.channel, (call) async {
-      final args = (call.arguments as Map?) ?? const {};
-      switch (call.method) {
-        case 'listValues':
-          return [
-            for (final row in rows.entries)
-              if (row.key.startsWith(args['prefix'] as String)) row.value,
-          ];
-        case 'listTransactions':
-          return <String>[];
-        case 'inboxCacheDirectory':
-          return null;
-        case 'writeValue':
-          rows[args['key'] as String] = args['value'] as String;
-          return null;
-        case 'writeSecret':
-          secrets[args['id'] as String] = args['password'] as String;
-          return null;
-        case 'readSecret':
-          return secrets[args['id'] as String];
-        default:
-          throw StateError('Unexpected storage request: ${call.method}');
+  testWidgets(
+    'Connects an Other mailbox and creates a rule from an inbox email',
+    (tester) async {
+      final rows = <String, String>{};
+      final secrets = <String, String>{};
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(CointrailStore.channel, (call) async {
+        final args = (call.arguments as Map?) ?? const {};
+        switch (call.method) {
+          case 'listValues':
+            return [
+              for (final row in rows.entries)
+                if (row.key.startsWith(args['prefix'] as String)) row.value,
+            ];
+          case 'listTransactions':
+            return <String>[];
+          case 'inboxCacheDirectory':
+            return null;
+          case 'writeValue':
+            rows[args['key'] as String] = args['value'] as String;
+            return null;
+          case 'writeSecret':
+            secrets[args['id'] as String] = args['password'] as String;
+            return null;
+          case 'readSecret':
+            return secrets[args['id'] as String];
+          default:
+            throw StateError('Unexpected storage request: ${call.method}');
+        }
+      });
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(CointrailStore.channel, null),
+      );
+
+      final rejectFirstLogin = Completer<void>();
+      final commands = <List<String>>[];
+      await tester.pumpWidget(
+        MyApp(
+          openImapSession: (account, password, {onProgress}) {
+            expect(account.host, 'imap.example.test');
+            expect(account.port, 993);
+            final firstAttempt = commands.isEmpty;
+            expect(
+              password,
+              firstAttempt ? 'invalid-password' : 'test-password',
+            );
+            final currentCommands = <String>[];
+            commands.add(currentCommands);
+            return _imapSession(
+              account,
+              password,
+              currentCommands,
+              onProgress: onProgress,
+              rejectLogin: firstAttempt ? rejectFirstLogin.future : null,
+            );
+          },
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Connect mailbox'));
+      await tester.pumpAndSettle();
+      expect(find.text('Gmail'), findsOneWidget);
+      for (final (label, logo) in [
+        ('Gmail', find.byType(Image)),
+        ('Other', find.byIcon(Icons.mail_outline)),
+      ]) {
+        final row = find.widgetWithText(ListTile, label);
+        expect(find.descendant(of: row, matching: logo), findsOneWidget);
+        expect(tester.getSize(row).height, greaterThanOrEqualTo(48));
       }
-    });
-    addTearDown(
-      () => messenger.setMockMethodCallHandler(CointrailStore.channel, null),
-    );
+      await tester.tap(find.text('Other'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Connect'));
+      await tester.pump();
+      expect(
+        find.text('Check the highlighted fields and try again.'),
+        findsOneWidget,
+      );
+      expect(commands, isEmpty);
 
-    final rejectFirstLogin = Completer<void>();
-    final commands = <List<String>>[];
-    await tester.pumpWidget(
-      MyApp(
-        openImapSession: (account, password, {onProgress}) {
-          expect(account.host, 'imap.gmail.com');
-          expect(account.port, 993);
-          expect(password, 'abcdefghijklmnop');
-          final firstAttempt = commands.isEmpty;
-          final currentCommands = <String>[];
-          commands.add(currentCommands);
-          return _gmailSession(
-            account,
-            password,
-            currentCommands,
-            onProgress: onProgress,
-            rejectLogin: firstAttempt ? rejectFirstLogin.future : null,
-          );
-        },
-      ),
-    );
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Connect mailbox'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Connect'));
-    await tester.pump();
-    expect(
-      find.text('Check the highlighted fields and try again.'),
-      findsOneWidget,
-    );
-    expect(commands, isEmpty);
+      final fields = find.byType(TextFormField);
+      await tester.enterText(fields.at(0), 'imap.example.test');
+      await tester.enterText(fields.at(2), 'me@example.test');
+      await tester.enterText(fields.at(3), 'invalid-password');
+      await tester.tap(find.text('Connect'));
+      await tester.pump();
+      expect(find.text('Signing in…'), findsOneWidget);
+      expect(find.byType(LinearProgressIndicator), findsOneWidget);
+      expect(find.widgetWithText(FilledButton, 'Connecting…'), findsOneWidget);
 
-    final fields = find.byType(TextFormField);
-    await tester.enterText(fields.at(0), 'imap.gmail.com');
-    await tester.enterText(fields.at(2), 'me@gmail.com');
-    await tester.enterText(fields.at(3), 'abcd efgh ijkl mnop');
-    await tester.tap(find.text('Connect'));
-    await tester.pump();
-    expect(find.text('Signing in…'), findsOneWidget);
-    expect(find.byType(LinearProgressIndicator), findsOneWidget);
-    expect(find.widgetWithText(FilledButton, 'Connecting…'), findsOneWidget);
+      rejectFirstLogin.complete();
+      await tester.pumpAndSettle();
+      expect(
+        find.textContaining('The IMAP server rejected sign-in.'),
+        findsOneWidget,
+      );
+      expect(secrets, isEmpty);
+      await tester.enterText(fields.at(3), 'test-password');
+      await tester.pumpAndSettle();
+      expect(
+        find.textContaining('The IMAP server rejected sign-in.'),
+        findsNothing,
+      );
+      await tester.tap(find.text('Connect'));
+      await tester.pumpAndSettle();
+      expect(find.text('Add IMAP mailbox'), findsNothing);
+      expect(find.text('Transactions'), findsOneWidget);
+      expect(find.text('Connect mailbox'), findsNothing);
+      await _openEmailRules(tester);
+      await tester.tap(find.text('Create & test rules'));
+      await tester.pumpAndSettle();
+      expect(find.text('me@example.test · imap.example.test'), findsOneWidget);
+      expect(find.text('An IMAP receipt'), findsOneWidget);
+      expect(secrets.values, ['test-password']);
+      expect(commands[1], ['LOGIN', 'EXAMINE INBOX']);
+      expect(
+        commands.skip(2).expand((session) => session),
+        contains('UID SEARCH ALL'),
+      );
+      final cursor = jsonDecode(rows['cursor/${secrets.keys.single}']!) as Map;
+      expect(cursor['token'], '18');
 
-    rejectFirstLogin.complete();
-    await tester.pumpAndSettle();
-    expect(find.textContaining('Gmail rejected sign-in.'), findsOneWidget);
-    expect(secrets, isEmpty);
-    await tester.enterText(fields.at(3), 'abcdefghijklmnop');
-    await tester.pumpAndSettle();
-    expect(find.textContaining('Gmail rejected sign-in.'), findsNothing);
-    await tester.tap(find.text('Connect'));
-    await tester.pumpAndSettle();
-    expect(find.text('Add IMAP mailbox'), findsNothing);
-    expect(find.text('Transactions'), findsOneWidget);
-    expect(find.text('Connect mailbox'), findsNothing);
-    await _openEmailRules(tester);
-    await tester.tap(find.text('Create & test rules'));
-    await tester.pumpAndSettle();
-    expect(find.text('me@gmail.com · imap.gmail.com'), findsOneWidget);
-    expect(find.text('A Gmail receipt'), findsOneWidget);
-    expect(secrets.values, ['abcdefghijklmnop']);
-    expect(commands[1], ['LOGIN', 'EXAMINE INBOX']);
-    expect(
-      commands.skip(2).expand((session) => session),
-      contains('UID SEARCH ALL'),
-    );
-    final cursor = jsonDecode(rows['cursor/${secrets.keys.single}']!) as Map;
-    expect(cursor['uid'], 18);
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      expect(find.text('Email rules'), findsOneWidget);
 
-    await tester.pageBack();
-    await tester.pumpAndSettle();
-    expect(find.text('Email rules'), findsOneWidget);
+      await tester.tap(find.text('Create & test rules'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('An IMAP receipt'));
+      await tester.pump();
+      await tester.runAsync(() async {
+        // IMAP message parsing runs in an isolate outside the widget test clock.
+        final preview = find.text('Test rules');
+        final timeout = Stopwatch()..start();
+        while (preview.evaluate().isEmpty &&
+            timeout.elapsed < const Duration(seconds: 5)) {
+          await Future<void>.delayed(const Duration(milliseconds: 10));
+          await tester.pump(const Duration(milliseconds: 10));
+        }
+      });
+      await tester.pumpAndSettle();
+      expect(find.text('Test rules'), findsOneWidget);
+      await tester.tap(find.text('Create rule'));
+      await tester.pumpAndSettle();
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      expect(find.text('Test rules'), findsOneWidget);
 
-    await tester.tap(find.text('Create & test rules'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('A Gmail receipt'));
-    await tester.pump();
-    await tester.runAsync(() async {
-      // IMAP message parsing runs in an isolate outside the widget test clock.
-      final preview = find.text('Test rules');
-      final timeout = Stopwatch()..start();
-      while (preview.evaluate().isEmpty &&
-          timeout.elapsed < const Duration(seconds: 5)) {
-        await Future<void>.delayed(const Duration(milliseconds: 10));
-        await tester.pump(const Duration(milliseconds: 10));
-      }
-    });
-    await tester.pumpAndSettle();
-    expect(find.text('Test rules'), findsOneWidget);
-    await tester.tap(find.text('Create rule'));
-    await tester.pumpAndSettle();
-    await tester.pageBack();
-    await tester.pumpAndSettle();
-    expect(find.text('Test rules'), findsOneWidget);
-
-    await tester.tap(find.text('Create rule'));
-    await tester.pumpAndSettle();
-    await _labelRuleWord(tester, '50', RuleField.amount);
-    await _labelRuleWord(tester, 'Acme', RuleField.merchant);
-    await tester.tap(find.text('Save rule'));
-    await tester.pumpAndSettle();
-    expect(find.text('Email rules'), findsOneWidget);
-    expect(find.text('A Gmail receipt'), findsOneWidget);
-    expect(find.text('Test rules'), findsNothing);
-    final saved = (await const CointrailStore().rules()).single;
-    expect(saved.sample.message.header.subject, 'A Gmail receipt');
-    expect(saved.match(saved.sample.message)?.merchant, 'Acme');
-  });
+      await tester.tap(find.text('Create rule'));
+      await tester.pumpAndSettle();
+      await _labelRuleWord(tester, '50', RuleField.amount);
+      await _labelRuleWord(tester, 'Acme', RuleField.merchant);
+      await tester.tap(find.text('Save rule'));
+      await tester.pumpAndSettle();
+      expect(find.text('Email rules'), findsOneWidget);
+      expect(find.text('An IMAP receipt'), findsOneWidget);
+      expect(find.text('Test rules'), findsNothing);
+      final saved = (await const CointrailStore().rules()).single;
+      expect(saved.sample.message.header.subject, 'An IMAP receipt');
+      expect(saved.match(saved.sample.message)?.merchant, 'Acme');
+    },
+  );
 
   testWidgets('Follows the system by default and remembers theme overrides', (
     tester,
@@ -1031,13 +1053,13 @@ void main() {
   testWidgets(
     'Scans the selected mailbox and sent dates without switching the inbox',
     (tester) async {
-      const account = MailboxAccount(
+      const account = MailboxAccount.imap(
         id: 'primary',
         host: 'imap.example.test',
         port: 993,
         username: 'me@example.test',
       );
-      const otherAccount = MailboxAccount(
+      const otherAccount = MailboxAccount.imap(
         id: 'secondary',
         host: 'imap.example.test',
         port: 993,
@@ -1059,10 +1081,12 @@ void main() {
       );
       final rows = {
         'account/${account.id}': jsonEncode(account.toJson()),
-        'cursor/${account.id}': jsonEncode(const InboxCursor(2, 18).toJson()),
+        'cursor/${account.id}': jsonEncode(
+          const InboxCursor(generation: '2', token: '18').toJson(),
+        ),
         'account/${otherAccount.id}': jsonEncode(otherAccount.toJson()),
         'cursor/${otherAccount.id}': jsonEncode(
-          const InboxCursor(2, 18).toJson(),
+          const InboxCursor(generation: '2', token: '18').toJson(),
         ),
         'rule/${rule.id}': jsonEncode(rule.toJson()),
       };
@@ -1099,7 +1123,7 @@ void main() {
       final commands = <String, List<String>>{};
       await tester.pumpWidget(
         MyApp(
-          openImapSession: (account, password, {onProgress}) => _gmailSession(
+          openImapSession: (account, password, {onProgress}) => _imapSession(
             account,
             password,
             commands.putIfAbsent(account.id, () => []),
@@ -1547,7 +1571,7 @@ Future<void> _labelRuleWord(
   await tester.pumpAndSettle();
 }
 
-Future<ImapSession> _gmailSession(
+Future<ImapSession> _imapSession(
   MailboxAccount account,
   String password,
   List<String> commands, {
@@ -1555,11 +1579,11 @@ Future<ImapSession> _gmailSession(
   Future<void>? rejectLogin,
   Future<bool> Function()? onDateSearch,
 }) {
-  const header = 'From: bank@example.test\r\nSubject: A Gmail receipt\r\n\r\n';
+  const header = 'From: bank@example.test\r\nSubject: An IMAP receipt\r\n\r\n';
   const message = '${header}Amount: 50\r\nPaid to: Acme';
   final server = StreamController<Uint8List>();
   void reply(String text) => server.add(Uint8List.fromList(utf8.encode(text)));
-  reply('* OK Gmail test server\r\n');
+  reply('* OK IMAP test server\r\n');
   return ImapSession.openTransport(
     server.stream,
     username: account.username,

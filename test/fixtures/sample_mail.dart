@@ -112,7 +112,7 @@ MailMessage _message({
   required int day,
   required String type,
 }) => MailMessage.parse(
-  uid,
+  uid.toString(),
   Uint8List.fromList(
     utf8.encode(
       'From: <$sender>\r\n'

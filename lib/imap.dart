@@ -8,35 +8,9 @@ import 'dart:typed_data';
 import 'app_log.dart';
 import 'mail_content.dart';
 
-class MailboxAccount {
-  const MailboxAccount({
-    required this.id,
-    required this.host,
-    required this.port,
-    required this.username,
-  });
+import 'mailbox.dart';
 
-  factory MailboxAccount.fromJson(Map<String, dynamic> json) => MailboxAccount(
-    id: json['id'] as String,
-    host: json['host'] as String,
-    port: json['port'] as int,
-    username: json['username'] as String,
-  );
-
-  final String id;
-  final String host;
-  final int port;
-  final String username;
-
-  bool get isGmail => host.toLowerCase() == 'imap.gmail.com';
-
-  Map<String, Object> toJson() => {
-    'id': id,
-    'host': host,
-    'port': port,
-    'username': username,
-  };
-}
+export 'mailbox.dart' show MailboxAccount;
 
 class ImapException implements Exception {
   const ImapException(this.message);
@@ -132,8 +106,8 @@ class ImapSession {
     final SecureSocket socket;
     try {
       final pending = SecureSocket.connect(
-        account.host,
-        account.port,
+        account.host!,
+        account.port!,
         timeout: _connectionTimeout,
       );
       socket = await pending.timeout(
@@ -450,7 +424,7 @@ class ImapSession {
       if (bytes == null) {
         throw const ImapException('An email header exceeds the size limit.');
       }
-      result[uid] = MailHeader.parse(uid, bytes);
+      result[uid] = MailHeader.parse(uid.toString(), bytes);
     }
     return [for (final uid in uids) ?result[uid]];
   }
@@ -566,7 +540,7 @@ class ImapSession {
   ) => Isolate.run(
     () => {
       for (final MapEntry(key: uid, value: bytes) in raw.entries)
-        uid: MailMessage.parse(uid, bytes),
+        uid: MailMessage.parse(uid.toString(), bytes),
     },
   );
 

@@ -1,6 +1,8 @@
 package com.example.cointrail
 
+import android.app.Activity
 import android.content.Context
+import android.content.Intent
 import android.os.Handler
 import android.os.Looper
 import android.util.Log
@@ -13,8 +15,10 @@ internal class EngineChannels(
     private val context: Context,
     engine: FlutterEngine,
     private val headlessSync: HeadlessMailSync? = null,
+    activity: Activity? = null,
 ) {
     private val storage = LocalStorage.get(context)
+    private val gmailAuth = GmailAuth(context, activity)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val storageLock = Any()
     private var storageClosed = false
@@ -28,18 +32,25 @@ internal class EngineChannels(
         messenger.makeBackgroundTaskQueue(),
     )
     private val syncChannel = MethodChannel(messenger, "cointrail/sync")
+    private val gmailAuthChannel = MethodChannel(messenger, "cointrail/gmailAuth")
 
     init {
         storageChannel.setMethodCallHandler(::handleStorage)
         syncChannel.setMethodCallHandler(::handleSync)
+        gmailAuthChannel.setMethodCallHandler(gmailAuth::handle)
         if (headlessSync == null) MailSyncCoordinator.observe(syncChannel)
     }
+
+    fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?): Boolean =
+        gmailAuth.onActivityResult(requestCode, resultCode, data)
 
     fun close() {
         syncClosed = true
         MailSyncCoordinator.stopObserving(syncChannel)
         syncChannel.setMethodCallHandler(null)
         storageChannel.setMethodCallHandler(null)
+        gmailAuthChannel.setMethodCallHandler(null)
+        gmailAuth.close()
         MailboxLocks.removeWaiters(this)
         // A storage call that is already running can finish after the Dart engine stops.
         val idle = synchronized(storageLock) {
@@ -119,6 +130,8 @@ internal class EngineChannels(
                     result.error("notification_failed", "Could not post transaction notification.", null)
                 }
             }
+            "notifyMailboxReconnectRequired", "cancelReconnectNotification" ->
+                handleReconnectNotification(call, result)
             "finished" -> {
                 val run = headlessSync ?: return result.notImplemented()
                 val retry = call.argument<Boolean>("retry") ?: false
@@ -128,6 +141,27 @@ internal class EngineChannels(
                 mainHandler.post { run.result.complete(MailSyncResult(retry, failures)) }
             }
             else -> result.notImplemented()
+        }
+    }
+
+    private fun handleReconnectNotification(call: MethodCall, result: MethodChannel.Result) {
+        val post = call.method == "notifyMailboxReconnectRequired"
+        if (post && headlessSync?.notifyTransactions != true) return result.notImplemented()
+        val mailboxId = call.argument<String>("mailboxId")
+        if (mailboxId.isNullOrEmpty()) {
+            result.error("invalid_arguments", "A mailbox ID is required.", null)
+            return
+        }
+        try {
+            if (post) {
+                result.success(MailboxReconnectNotifications.post(context, mailboxId))
+            } else {
+                MailboxReconnectNotifications.cancel(context, mailboxId)
+                result.success(null)
+            }
+        } catch (error: Exception) {
+            Log.e("CointrailSync", "sync.reconnect_notification_failed post=$post type=${error.javaClass.simpleName}")
+            result.error("notification_failed", "Could not update the reconnect notification.", null)
         }
     }
 

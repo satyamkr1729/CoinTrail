@@ -7,6 +7,8 @@ import UIKit
 
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
+  let gmailAuth = GmailAuth()
+
   override func application(
     _ application: UIApplication,
     didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey: Any]?
@@ -16,12 +18,22 @@ import UIKit
 
   func didInitializeImplicitFlutterEngine(_ engineBridge: FlutterImplicitEngineBridge) {
     GeneratedPluginRegistrant.register(with: engineBridge.pluginRegistry)
+    let messenger = engineBridge.applicationRegistrar.messenger()
     let channel = FlutterMethodChannel(
       name: "cointrail/storage",
-      binaryMessenger: engineBridge.applicationRegistrar.messenger()
+      binaryMessenger: messenger
     )
     let storage = CointrailStorage()
     channel.setMethodCallHandler(storage.handle)
+    let gmailChannel = FlutterMethodChannel(name: "cointrail/gmailAuth", binaryMessenger: messenger)
+    gmailChannel.setMethodCallHandler(gmailAuth.handle)
+  }
+
+  override func application(
+    _ application: UIApplication, open url: URL, options: [UIApplication.OpenURLOptionsKey: Any]
+  ) -> Bool {
+    if gmailAuth.resume(with: url) { return true }
+    return super.application(application, open: url, options: options)
   }
 }
 

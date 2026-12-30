@@ -1,30 +1,25 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:crypto/crypto.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart' show ThemeMode;
 import 'package:uuid/uuid.dart';
 
 import 'app_log.dart';
+import 'gmail.dart';
+import 'gmail_auth.dart';
 import 'imap.dart';
+import 'imap_mailbox.dart';
 import 'inbox_cache.dart';
 import 'mail_content.dart';
+import 'mailbox.dart';
 import 'payment_mode.dart';
 import 'rules.dart';
 import 'transaction_category.dart';
 import 'transaction_timestamp.dart';
 
-class InboxCursor {
-  const InboxCursor(this.uidValidity, this.lastUid);
-
-  factory InboxCursor.fromJson(Map<String, dynamic> json) =>
-      InboxCursor(json['validity'] as int, json['uid'] as int);
-
-  final int uidValidity;
-  final int lastUid;
-
-  Map<String, dynamic> toJson() => {'validity': uidValidity, 'uid': lastUid};
-}
+export 'mailbox.dart' show InboxCursor;
 
 class SavedTransaction {
   const SavedTransaction({
@@ -203,7 +198,7 @@ class CointrailStore {
 
   Future<void> deleteRule(MailRule rule) => _delete('rule/${rule.id}');
 
-  String _inboxHeaderKey(String accountId) => 'inboxHeaders/$accountId/';
+  String _inboxHeaderKey(String accountId) => 'inboxCache/$accountId/';
 
   Future<String?> inboxHeaders(String accountId) async =>
       (await channel.invokeListMethod<String>('listValues', {
@@ -232,19 +227,16 @@ class CointrailStore {
 
   Future<void> addAccount(
     MailboxAccount account,
-    String password,
+    String? password,
     InboxCursor cursor,
   ) async {
-    await channel.invokeMethod<void>('writeSecret', {
-      'id': account.id,
-      'password': password,
-    });
+    if (password != null) await savePassword(account.id, password);
     try {
       await saveCursor(account.id, cursor);
       await _write('account/${account.id}', account.toJson());
     } catch (_) {
       await _delete('cursor/${account.id}');
-      await channel.invokeMethod<void>('deleteSecret', {'id': account.id});
+      if (password != null) await _deletePassword(account.id);
       rethrow;
     }
   }
@@ -253,11 +245,37 @@ class CointrailStore {
     await _delete('account/${account.id}');
     await _delete('cursor/${account.id}');
     await _delete('mailSync/${account.id}');
-    await channel.invokeMethod<void>('deleteSecret', {'id': account.id});
+    await clearReconnectRequired(account.id);
+    if (account.provider == MailboxProvider.imap) {
+      await _deletePassword(account.id);
+    }
   }
+
+  Future<void> savePassword(String id, String password) => channel
+      .invokeMethod<void>('writeSecret', {'id': id, 'password': password});
+
+  Future<void> _deletePassword(String id) =>
+      channel.invokeMethod<void>('deleteSecret', {'id': id});
 
   Future<String?> password(String id) =>
       channel.invokeMethod<String>('readSecret', {'id': id});
+
+  Future<bool> reconnectRequired(String id) async =>
+      (await _values('mailboxAuth/$id/')).isNotEmpty;
+
+  Future<void> setReconnectRequired(String id) async {
+    if (!await reconnectRequired(id)) {
+      await _write('mailboxAuth/$id/', {'notified': false});
+    }
+  }
+
+  Future<bool> reconnectNotificationPosted(String id) async =>
+      (await _values('mailboxAuth/$id/')).singleOrNull?['notified'] == true;
+
+  Future<void> markReconnectNotificationPosted(String id) =>
+      _write('mailboxAuth/$id/', {'notified': true});
+
+  Future<void> clearReconnectRequired(String id) => _delete('mailboxAuth/$id/');
 
   Future<List<SavedTransaction>> transactions() async {
     final rows = await channel.invokeListMethod<Map<Object?, Object?>>(
@@ -328,40 +346,65 @@ class CointrailStore {
 }
 
 class MailWorkspace {
-  const MailWorkspace(this.store, {this.openSession});
+  const MailWorkspace(this.store, {this.openSession, this.gmailTransport});
 
   final CointrailStore store;
   final ImapConnector? openSession;
+  final GmailHttpTransport? gmailTransport;
 
-  Future<ImapSession> connect(
-    MailboxAccount account, {
-    ImapProgress? onProgress,
-  }) async {
+  static const _gmailAuth = GmailAuth();
+
+  Future<T> withSession<T>(
+    MailboxAccount account,
+    Future<T> Function(MailboxSession) action,
+  ) async {
+    try {
+      final session = switch (account.provider) {
+        MailboxProvider.gmail => GmailSession.open(
+          getToken: ({rejectedToken}) =>
+              _gmailAuth.accessToken(account, rejectedToken: rejectedToken),
+          transport: gmailTransport,
+        ),
+        MailboxProvider.imap => await _connectImap(account),
+      };
+      try {
+        return await action(session);
+      } finally {
+        session.close();
+      }
+    } on MailboxReconnectRequired {
+      if (await store.hasMailbox(account.id)) {
+        await store.setReconnectRequired(account.id);
+      }
+      rethrow;
+    }
+  }
+
+  Future<MailboxSession> _connectImap(MailboxAccount account) async {
     final password = await store.password(account.id);
     if (password == null) {
-      throw const FormatException(
+      throw const MailboxReconnectRequired(
         'Mailbox credentials are missing. Reconnect this mailbox.',
       );
     }
-    return _signIn(account, password, onProgress: onProgress);
+    try {
+      return await _signInImap(account, password);
+    } on ImapAuthenticationFailed {
+      throw const MailboxReconnectRequired(
+        'The IMAP server rejected sign-in. Reconnect this mailbox.',
+      );
+    }
   }
 
-  Future<ImapSession> _signIn(
+  Future<ImapMailboxSession> _signInImap(
     MailboxAccount account,
     String password, {
     ImapProgress? onProgress,
   }) async {
-    try {
-      final connect = openSession ?? ImapSession.connect;
-      return await connect(account, password, onProgress: onProgress);
-    } on ImapAuthenticationFailed {
-      if (account.isGmail) {
-        throw const ImapException(
-          'Gmail rejected sign-in. Use your full Gmail address and a Google app password.',
-        );
-      }
-      rethrow;
-    }
+    final connect = openSession ?? ImapSession.connect;
+    return ImapMailboxSession(
+      await connect(account, password, onProgress: onProgress),
+    );
   }
 
   Future<void> addAccount(
@@ -369,38 +412,99 @@ class MailWorkspace {
     String password, {
     ImapProgress? onProgress,
   }) async {
-    final compactPassword = password.replaceAll(RegExp(r'\s'), '');
-    final secret = account.isGmail && compactPassword.length == 16
-        ? compactPassword
-        : password;
-    final session = await _signIn(account, secret, onProgress: onProgress);
+    final session = await _signInImap(
+      account,
+      password,
+      onProgress: onProgress,
+    );
     try {
-      // Start sync at the point the mailbox was connected. Older messages
-      // remain available to browse without scanning them during sign-in.
-      final uidNext = session.uidNext;
-      final int lastUid;
-      if (uidNext == null) {
-        onProgress?.call('Checking the inbox…');
-        lastUid = (await session.search()).lastOrNull ?? 0;
-      } else {
-        lastUid = uidNext - 1;
-      }
+      final checkpoint = await session.initialCheckpoint(
+        onProgress: onProgress,
+      );
       onProgress?.call('Saving mailbox…');
-      try {
-        await store.addAccount(
-          account,
-          secret,
-          InboxCursor(session.uidValidity, lastUid),
-        );
-      } on Exception catch (error, stack) {
-        AppLog.error('mailbox.store_failed', error, stack);
-        throw const FormatException(
-          'Sign-in succeeded, but Cointrail could not save the mailbox on this device.',
-        );
-      }
+      await store.addAccount(account, password, checkpoint);
     } finally {
       session.close();
     }
+  }
+
+  Future<void> reconnectImap(
+    MailboxAccount account,
+    String password, {
+    ImapProgress? onProgress,
+  }) async {
+    final session = await _signInImap(
+      account,
+      password,
+      onProgress: onProgress,
+    );
+    session.close();
+    await store.savePassword(account.id, password);
+    await store.clearReconnectRequired(account.id);
+  }
+
+  Future<MailboxAccount?> authorizeGmail({MailboxAccount? reconnect}) async {
+    final authorization = await _gmailAuth.authorize(
+      email: reconnect?.username,
+    );
+    if (authorization == null) return null;
+    final startedAt = DateTime.now().toUtc();
+    final session = GmailSession.open(
+      getToken: ({rejectedToken}) async {
+        if (rejectedToken != null) {
+          await _gmailAuth.discard(
+            authorization.authorizationId,
+            rejectedToken: rejectedToken,
+          );
+          throw const GmailAuthException();
+        }
+        return authorization.token;
+      },
+      transport: gmailTransport,
+    );
+    try {
+      final profile = await session.profile();
+      final email = profile.email.trim().toLowerCase();
+      final account = MailboxAccount.gmail(
+        id: sha256.convert(utf8.encode('gmail\n$email')).toString(),
+        username: email,
+      );
+      if (reconnect != null && reconnect.id != account.id) {
+        throw const FormatException(
+          'Choose the Google account already linked to this mailbox.',
+        );
+      }
+      if (reconnect == null && await store.hasMailbox(account.id)) {
+        throw const FormatException('This mailbox is already connected.');
+      }
+      await _gmailAuth.save(account.id, authorization.authorizationId);
+      if (reconnect == null) {
+        try {
+          await store.addAccount(
+            account,
+            null,
+            InboxCursor(token: profile.historyId, boundary: startedAt),
+          );
+        } catch (_) {
+          await _gmailAuth.remove(account.id);
+          rethrow;
+        }
+      } else {
+        await store.clearReconnectRequired(account.id);
+      }
+      AppLog.info('mailbox.gmail_authorized', {'reconnect': reconnect != null});
+      return account;
+    } finally {
+      session.close();
+      await _gmailAuth.discard(authorization.authorizationId);
+    }
+  }
+
+  Future<void> removeAccount(MailboxAccount account) async {
+    if (account.provider == MailboxProvider.gmail) {
+      await _gmailAuth.remove(account.id);
+    }
+    await store.removeAccount(account);
   }
 
   Future<bool> saveMatch(
@@ -451,15 +555,17 @@ class MailWorkspace {
     void showStage(String stage) => onProgress(CaptureProgress(stage: stage));
     final bySender = _rulesBySender(rules);
     showStage('Connecting to mailbox…');
-    final session = await connect(account, onProgress: showStage);
-    try {
+    await withSession(account, (session) async {
       showStage('Searching for emails…');
-      final uids = await session.searchSentDateRange(
-        start,
-        end,
-        senders: bySender.keys.toList(),
-      );
-      AppLog.debug('capture.search_completed', {'candidates': uids.length});
+      final ids = (await session.search(
+        MailboxQuery(
+          senders: bySender.keys.toSet(),
+          start: start,
+          end: end,
+          scan: true,
+        ),
+      )).reversed.toList();
+      AppLog.debug('capture.search_completed', {'candidates': ids.length});
       var processed = 0;
       var saved = 0;
       var duplicates = 0;
@@ -467,7 +573,7 @@ class MailWorkspace {
       void showCounts() => onProgress(
         CaptureProgress(
           stage: 'Processing emails…',
-          total: uids.length,
+          total: ids.length,
           processed: processed,
           saved: saved,
           duplicates: duplicates,
@@ -477,7 +583,7 @@ class MailWorkspace {
       showCounts();
       await _scan(
         session,
-        uids,
+        ids,
         bySender,
         categorySettings,
         logMessages: AppLog.debugEnabled,
@@ -494,10 +600,7 @@ class MailWorkspace {
           showCounts();
         },
       );
-    } finally {
-      _logDownloads(session);
-      session.close();
-    }
+    });
   }
 
   Future<void> syncAccount(
@@ -510,192 +613,134 @@ class MailWorkspace {
     if (rules.isEmpty && cache == null) return;
     final elapsed = Stopwatch()..start();
     final bySender = _rulesBySender(rules);
-    final session = await connect(account);
-    try {
+
+    await withSession(account, (session) async {
       final cursor = await store.cursor(account.id);
-      final sameInbox = cursor?.uidValidity == session.uidValidity;
-      final previousUid = sameInbox ? cursor!.lastUid : 0;
-      if (cache != null) {
-        await _syncCachedInbox(
-          account.id,
-          session,
-          cache,
-          bySender,
-          categorySettings,
-          previousUid: previousUid,
-          checkpointReset: !sameInbox,
-          elapsed: elapsed,
-          onTransactionSaved: onTransactionSaved,
+      if (cursor == null) {
+        throw const FormatException(
+          'Mailbox sync information is missing. Disconnect and add this mailbox again.',
         );
-        return;
       }
-      final uids = await session.search(afterUid: previousUid);
-      // A new UIDVALIDITY invalidates the earlier checkpoint. The persisted
-      // message hashes make replaying surviving messages safe.
-      if (!sameInbox) {
-        await store.saveCursor(account.id, InboxCursor(session.uidValidity, 0));
+      final changes = await session.changes(
+        cursor,
+        includeInbox: cache != null,
+      );
+      if (cache != null) {
+        await _refreshInbox(cache, account.id, session, changes);
+      }
+
+      final candidates = bySender.isEmpty
+          ? const <String>[]
+          : changes.captureIds;
+      final checkpointAfter = changes.checkpointAfter;
+      if (changes.reset && checkpointAfter != null && candidates.isNotEmpty) {
+        await store.saveCursor(account.id, checkpointAfter('0'));
       }
       var saved = 0;
       await _scan(
         session,
-        uids,
+        candidates,
         bySender,
         categorySettings,
+        cache: cache,
+        accountId: account.id,
         onTransactionSaved: onTransactionSaved,
         onOutcome: (outcome) {
           if (outcome == _CaptureOutcome.saved) saved++;
         },
-        onBatch: (lastUid) => store.saveCursor(
-          account.id,
-          InboxCursor(session.uidValidity, lastUid),
-        ),
+        onBatch: checkpointAfter == null
+            ? null
+            : (id) => store.saveCursor(account.id, checkpointAfter(id)),
       );
-      _logSync(uids.length, saved, !sameInbox, elapsed);
-    } finally {
-      _logDownloads(session);
-      session.close();
-    }
-  }
-
-  void _logDownloads(ImapSession session) {
-    if (session.downloadedMessages == 0) return;
-    AppLog.info('mailbox.messages_downloaded', {
-      'messages': session.downloadedMessages,
-      'bytes': session.downloadedBytes,
+      // Without rules, the checkpoint waits so the first rule can capture mail
+      // received since the mailbox was connected.
+      if (bySender.isNotEmpty &&
+          (checkpointAfter == null || candidates.isNotEmpty || changes.reset)) {
+        final last = candidates.lastOrNull;
+        if (last == null ||
+            checkpointAfter == null ||
+            checkpointAfter(last).token != changes.checkpoint.token) {
+          await store.saveCursor(account.id, changes.checkpoint);
+        }
+      }
+      _logSync(candidates.length, saved, changes.reset, elapsed);
     });
   }
 
-  Future<void> _syncCachedInbox(
-    String accountId,
-    ImapSession session,
+  Future<void> _refreshInbox(
     InboxCache cache,
-    Map<String, List<MailRule>> bySender,
-    CategoryRuleSettings categorySettings, {
-    required int previousUid,
-    required bool checkpointReset,
-    required Stopwatch elapsed,
-    Future<void> Function(SavedTransaction transaction)? onTransactionSaved,
-  }) async {
-    final validity = session.uidValidity;
+    String accountId,
+    MailboxSession session,
+    MailboxChanges changes,
+  ) async {
+    final generation = session.generation;
+    await cache.validate(accountId, generation);
     final index = await cache.index(accountId, allowExpired: true);
-    final live = await session.search();
-    await cache.validate(accountId, validity);
-
-    final newest = live.reversed.take(InboxCache.pageSize).toSet();
-    final lastServerUid = live.lastOrNull ?? 0;
-    final lastIndexed = switch (index) {
-      (
-        validity: final cachedValidity,
-        uids: _,
-        syncedThrough: final syncedThrough?,
-      )
-          when cachedValidity == validity =>
-        syncedThrough,
-      _ when checkpointReset => lastServerUid,
-      _ => previousUid,
-    };
-    final pending = bySender.isEmpty
-        ? const <int>{}
-        : live.where((uid) => uid > previousUid).toSet();
-    final requested = [
-      for (final uid in live)
-        if (uid > lastIndexed || pending.contains(uid) || newest.contains(uid))
-          uid,
-    ];
-    final unavailable = <int>{};
-    final resolvedPageHeaders = <int>{};
-    var saved = 0;
-    (Object, StackTrace)? captureFailure;
-    if (bySender.isNotEmpty && checkpointReset) {
-      try {
-        await store.saveCursor(accountId, InboxCursor(validity, 0));
-      } catch (error, stack) {
-        captureFailure = (error, stack);
-      }
-    }
-
+    final previous = index?.ids.toSet() ?? const <String>{};
+    // A complete listing establishes inbox order. Only relist a Gmail inbox
+    // when a history event adds an ID absent from the cached listing.
+    final ids =
+        changes.inboxIds ??
+        (index == null || changes.updatedIds.any((id) => !previous.contains(id))
+            ? await session.list()
+            : index.ids);
+    final live = ids.where((id) => !changes.removedIds.contains(id)).toList();
+    final liveIds = live.toSet();
+    final requested = {
+      for (final id in changes.updatedIds)
+        if (liveIds.contains(id)) id,
+      ...live.take(InboxCache.pageSize).toList().reversed,
+    }.toList();
+    final gone = <String>{};
+    final resolved = <String>{};
     for (var offset = 0; offset < requested.length; offset += _scanBatchSize) {
       final batch = requested.skip(offset).take(_scanBatchSize).toList();
-      final headers = await _cacheHeaders(cache, accountId, session, batch);
-      unavailable.addAll(batch.where((uid) => !headers.containsKey(uid)));
-      resolvedPageHeaders.addAll(headers.keys.where(newest.contains));
-      final capture = batch.where(pending.contains).toList();
-      if (capture.isEmpty || captureFailure != null) continue;
-      try {
-        await _scanBatch(
-          session,
-          capture,
-          headers,
-          bySender,
-          categorySettings,
-          onTransactionSaved: onTransactionSaved,
-          onOutcome: (outcome) {
-            if (outcome == _CaptureOutcome.saved) saved++;
-          },
-        );
-        await store.saveCursor(accountId, InboxCursor(validity, capture.last));
-      } catch (error, stack) {
-        // Cache later mail even if import has to retry from this batch.
-        captureFailure = (error, stack);
-      }
+      final headers = await cachedHeaders(cache, accountId, session, batch);
+      gone.addAll(batch.where((id) => !headers.containsKey(id)));
+      resolved.addAll(headers.keys);
     }
-
-    final ordered = live.reversed
-        .where((uid) => !unavailable.contains(uid))
-        .toList();
+    live.removeWhere(gone.contains);
     while (true) {
-      final missing = ordered
+      final unresolved = live
           .take(InboxCache.pageSize)
-          .where((uid) => !resolvedPageHeaders.contains(uid))
+          .where((id) => !resolved.contains(id))
           .toList();
-      if (missing.isEmpty) break;
-      // A message can disappear between SEARCH and FETCH. Backfill its slot.
-      final headers = await _cacheHeaders(cache, accountId, session, missing);
-      resolvedPageHeaders.addAll(headers.keys);
-      final gone = missing.where((uid) => !headers.containsKey(uid)).toSet();
-      ordered.removeWhere(gone.contains);
+      if (unresolved.isEmpty) break;
+      final headers = await cachedHeaders(
+        cache,
+        accountId,
+        session,
+        unresolved,
+      );
+      resolved.addAll(headers.keys);
+      final missing = unresolved
+          .where((id) => !headers.containsKey(id))
+          .toSet();
+      live.removeWhere(missing.contains);
     }
-    await cache.prune(accountId, validity, ordered.toSet());
-    await cache.saveIndex(
-      accountId,
-      validity,
-      ordered,
-      syncedThrough: lastServerUid,
-    );
-    AppLog.debug('sync.inbox_indexed', {
-      'messages': ordered.length,
-      'transactionCandidates': pending.length,
-      'transactionsSaved': saved,
-    });
-    if (captureFailure case (final error, final stack)) {
-      Error.throwWithStackTrace(error, stack);
-    }
-    _logSync(
-      pending.length,
-      saved,
-      checkpointReset && bySender.isNotEmpty,
-      elapsed,
-    );
+    await cache.prune(accountId, generation, live.toSet());
+    await cache.saveIndex(accountId, generation, live);
+    AppLog.debug('sync.inbox_indexed', {'messages': live.length});
   }
 
-  Future<Map<int, MailHeader>> _cacheHeaders(
+  Future<Map<String, MailHeader>> cachedHeaders(
     InboxCache cache,
     String accountId,
-    ImapSession session,
-    List<int> uids,
+    MailboxSession session,
+    List<String> ids,
   ) async {
-    final validity = session.uidValidity;
-    final cached = await cache.headers(accountId, validity, uids);
-    final missing = uids.where((uid) => !cached.containsKey(uid)).toList();
+    final generation = session.generation;
+    final cached = await cache.headers(accountId, generation, ids);
+    final missing = ids.where((id) => !cached.containsKey(id)).toList();
     if (missing.isEmpty) return cached;
     final fetched = await session.headers(missing);
-    await cache.saveHeaders(accountId, validity, fetched);
-    AppLog.debug('sync.headers_fetched', {
+    await cache.saveHeaders(accountId, generation, fetched);
+    AppLog.debug('mailbox.headers_fetched', {
       'requested': missing.length,
       'received': fetched.length,
       'reused': cached.length,
     });
-    return {...cached, for (final header in fetched) header.uid: header};
+    return {...cached, for (final header in fetched) header.id!: header};
   }
 
   void _logSync(
@@ -734,20 +779,25 @@ class MailWorkspace {
   static const _scanBatchSize = 100;
 
   Future<void> _scan(
-    ImapSession session,
-    List<int> uids,
+    MailboxSession session,
+    List<String> ids,
     Map<String, List<MailRule>> bySender,
     CategoryRuleSettings categorySettings, {
     bool logMessages = false,
     void Function(_CaptureOutcome)? onOutcome,
-    Future<void> Function(int)? onBatch,
+    Future<void> Function(String)? onBatch,
+    InboxCache? cache,
+    String? accountId,
     Future<void> Function(SavedTransaction transaction)? onTransactionSaved,
   }) async {
-    for (var index = 0; index < uids.length; index += _scanBatchSize) {
-      final batch = uids.skip(index).take(_scanBatchSize).toList();
-      final headers = <int, MailHeader>{
-        for (final header in await session.headers(batch)) header.uid: header,
-      };
+    for (var index = 0; index < ids.length; index += _scanBatchSize) {
+      final batch = ids.skip(index).take(_scanBatchSize).toList();
+      final headers = cache == null
+          ? {
+              for (final header in await session.headers(batch))
+                header.id!: header,
+            }
+          : await cachedHeaders(cache, accountId!, session, batch);
       await _scanBatch(
         session,
         batch,
@@ -764,9 +814,9 @@ class MailWorkspace {
   }
 
   Future<void> _scanBatch(
-    ImapSession session,
-    List<int> batch,
-    Map<int, MailHeader> headers,
+    MailboxSession session,
+    List<String> batch,
+    Map<String, MailHeader> headers,
     Map<String, List<MailRule>> bySender,
     CategoryRuleSettings categorySettings, {
     bool logMessages = false,
@@ -776,13 +826,13 @@ class MailWorkspace {
   }) async {
     final downloads = StreamIterator(
       session.messages([
-        for (final uid in batch)
-          if (bySender.containsKey(headers[uid]?.sender)) uid,
+        for (final id in batch)
+          if (bySender.containsKey(headers[id]?.sender)) id,
       ]),
     );
     try {
-      for (final (index, uid) in batch.indexed) {
-        final header = headers[uid];
+      for (final (index, id) in batch.indexed) {
+        final header = headers[id];
         final email = logMessages
             ? <String, Object>{
                 'emailPosition': offset + index + 1,
@@ -819,13 +869,13 @@ class MailWorkspace {
 
   /// Captures the next message from [downloads].
   Future<_CaptureOutcome> _captureMessage(
-    StreamIterator<MailDownload> downloads,
+    StreamIterator<MailboxDownload> downloads,
     List<MailRule> rules,
     CategoryRuleSettings categorySettings, {
     Map<String, Object>? email,
     Future<void> Function(SavedTransaction transaction)? onTransactionSaved,
   }) async {
-    final MailDownload download;
+    final MailboxDownload download;
     try {
       await downloads.moveNext();
       download = downloads.current;

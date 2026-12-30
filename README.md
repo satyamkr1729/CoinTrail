@@ -22,9 +22,16 @@ To delete transactions, long-press one, tap any others you want to include, and 
 
 ## Connect a mailbox
 
-Choose **Connect mailbox** on **Transactions** when no mailbox is connected, or **Add mailbox** in the Inbox. Enter the IMAP hostname, TLS port (usually 993), username, and password or provider-issued app password. The prototype supports read-only INBOX access over implicit TLS. Providers or accounts that require OAuth-only IMAP sign-in need a separate sign-in integration. Credentials are stored in Android Keystore-backed storage or iOS Keychain. Rules and saved transactions stay in the app's local SQLite database.
+Choose **Connect mailbox** on **Transactions** when no mailbox is connected, or **Add mailbox** in the Inbox, then pick a provider. Cointrail only reads the inbox.
 
-For Gmail, use `imap.gmail.com` on port `993`, your full email address, and a [Google app password](https://support.google.com/accounts/answer/185833). App passwords require 2-Step Verification and may be unavailable on some accounts.
+- **Gmail** opens Google sign-in and uses the Gmail API with read-only access. Android needs up-to-date Google Play services. Development builds need the [Gmail sign-in setup](#gmail-sign-in-setup).
+- **Other** connects over IMAP with implicit TLS. Enter the IMAP server, TLS port (usually 993), username, and password or provider-issued app password. This form rejects Gmail's IMAP servers, and providers that only allow OAuth sign-in are not supported.
+
+IMAP passwords are stored in Android Keystore-backed storage or iOS Keychain. Google Play services manages Gmail access on Android, and iOS keeps the Gmail authorization in Keychain. Rules and saved transactions stay in the app's local SQLite database.
+
+Automatic capture covers mail received after you connect. Use **Scan mailbox** for older mail. If you connect a mailbox before saving any rules, the first rule also picks up mail received since connection.
+
+If a mailbox's sign-in stops working, **Transactions** and the Inbox show a banner with **Reconnect**. On Android, a background check also posts one notification per incident if notifications are allowed. Reconnecting resumes from the saved checkpoint, while disconnecting and adding the mailbox again starts a new one. Disconnecting Gmail does not revoke Cointrail's access to your Google Account. You can remove it in your [Google Account connections](https://myaccount.google.com/connections).
 
 In the Inbox, you can switch or disconnect mailboxes, search and page through messages, and use **Refresh inbox** to reload the list and request a sync. On Android, Cointrail also requests a sync on launch and resume. WorkManager schedules a background check every 15 minutes when a network is available. Android decides when a scheduled check can run. The Inbox displays cached headers from the last successful check, including emails that produced no transaction. On iOS, live sync checks about every five minutes while the app is active, as well as on launch, resume, and refresh.
 
@@ -43,6 +50,29 @@ flutter test
 ```
 
 If an older development database contains string amounts, clear the debug app's storage on Android or delete the development app on iOS and install it again. This resets saved rules, transaction records, and mailbox connections for the development app.
+
+Mailbox connections from builds without Gmail sign-in are not converted. Disconnect every mailbox in the old build before installing this one, then add them again. Transactions, rules, and settings stay.
+
+### Gmail sign-in setup
+
+Set up a Google Cloud project before connecting Gmail in a development build.
+
+1. Enable the [Gmail API](https://console.cloud.google.com/apis/library/gmail.googleapis.com).
+2. Configure the OAuth consent screen, add the `https://www.googleapis.com/auth/gmail.readonly` scope, and add each Google account you will connect as a test user.
+3. For Android, create an Android OAuth client with the package name `com.example.cointrail` and the SHA-1 fingerprint of the key that signs your build. The Android code needs no client ID. Debug and release builds currently use the debug key, which is specific to each machine. Print its fingerprint with `keytool`.
+
+   ```sh
+   keytool -list -v -keystore ~/.android/debug.keystore -alias androiddebugkey -storepass android
+   ```
+
+4. For iOS, create an iOS OAuth client with the bundle ID `com.example.cointrail`. Add its client ID and reversed client ID to `ios/Flutter/GmailOAuth.local.xcconfig`, which Git ignores, and rebuild the app.
+
+   ```xcconfig
+   COINTRAIL_GOOGLE_CLIENT_ID = <id>.apps.googleusercontent.com
+   COINTRAIL_GOOGLE_REDIRECT_SCHEME = com.googleusercontent.apps.<id>
+   ```
+
+While the consent screen is in testing mode, authorizations expire after 7 days and the mailbox needs reconnecting. `gmail.readonly` is a restricted scope, so a public release requires Google's verification.
 
 ## Android development
 
@@ -103,10 +133,14 @@ During `flutter run`, press `r` for hot reload, `R` for hot restart, or `q` to q
 Look for lines beginning with `Cointrail DEBUG`, `Cointrail INFO`, or `Cointrail ERROR`. Debug builds include extra detail and short stack traces. Info and error events are also available in other builds. Capture and sync events include aggregate counts and timings. Native storage failures use the `CointrailStorage` tag on Android and the `CointrailStorage` category in macOS Console for iOS. Diagnostics use the platform log stream, with no separate app log file.
 
 ```sh
-adb -s <device-id> logcat -s CointrailSync:I flutter:I CointrailStorage:E
+adb -s <device-id> logcat -s CointrailSync:I flutter:I CointrailStorage:E CointrailGmailAuth:D
 ```
 
-For automatic Android sync, `CointrailSync` logs scheduling requests, whether an app or scheduled request started or joined a run, and retry decisions. `sync.worker_completed` reports mailbox counts, recent-sync skips, failures, and duration. In a debug build, look for `sync.headers_fetched`, `sync.inbox_indexed`, and `inbox.cached_page_loaded` to trace header downloads and Inbox updates. These events contain aggregate counts and timings.
+For automatic Android sync, `CointrailSync` logs scheduling requests, whether an app or scheduled request started or joined a run, and retry decisions. `sync.worker_completed` reports mailbox counts, recent-sync skips, mailboxes that need reconnecting, failures, and duration. In a debug build, look for `mailbox.headers_fetched`, `sync.inbox_indexed`, and `inbox.cached_page_loaded` to trace header downloads and Inbox updates. These events contain aggregate counts and timings.
+
+For Gmail, `mailbox.gmail_authorized` confirms a connection or reconnection, and `gmail.history_rebuilt` reports a recovery after Google no longer has the saved history. `gmail.request_failed` and `gmail.api_failed` report connection and API errors. Debug builds add `gmail.request_completed`, `gmail.batch_read`, `gmail.history_read`, and `gmail.access_renewed`. Native sign-in events, including `gmail.auth_failed`, use the `CointrailGmailAuth` tag on Android and category on iOS.
+
+To trace reconnects on Android, look for `sync.mailbox_reconnect_required` and `sync.reconnect_notification_posted`. On both platforms, `mailbox.reconnect_failed` reports a failed Gmail reconnection, and `mailbox.connect_failed` covers IMAP sign-in from the form.
 
 In a debug build, run **Scan mailbox** and filter for `capture.rule_evaluated` and `capture.message_outcome`. These events include the email sender, subject, and sent date when available. They report attempted rules and explain whether the email was saved, already saved, skipped, or failed. They omit message bodies and captured transaction values.
 

@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="mailbox_reconnect_notification_channel">Mailbox connections</string>
+    <string name="mailbox_reconnect_notification_title">Reconnect your mailbox</string>
+    <string name="mailbox_reconnect_notification_body">Open Cointrail to resume mail sync.</string>
+</resources>

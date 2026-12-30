@@ -1,0 +1,3 @@
+COINTRAIL_GOOGLE_CLIENT_ID = unconfigured
+COINTRAIL_GOOGLE_REDIRECT_SCHEME = com.example.cointrail.gmail-unconfigured
+#include? "GmailOAuth.local.xcconfig"

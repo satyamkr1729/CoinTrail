@@ -7,12 +7,15 @@ import 'package:material_ui/material_ui.dart';
 
 import 'app_log.dart';
 import 'category_rule_pages.dart';
+import 'gmail.dart';
+import 'gmail_auth.dart';
 import 'imap.dart';
 import 'inbox.dart';
 import 'inbox_cache.dart';
 import 'inbox_search.dart';
 import 'mail_content.dart';
 import 'mail_sync.dart';
+import 'mailbox.dart';
 import 'rule_editor.dart';
 import 'rules.dart';
 import 'transaction_category.dart';
@@ -185,15 +188,18 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   late final InboxLoader _inbox = InboxLoader(_workspace, _inboxCache);
   static const _androidSync = AndroidMailSync();
   List<MailboxAccount> _accounts = [];
+  Set<String> _reconnectIds = {};
+  int _authRequest = 0;
+  bool _editingMailbox = false;
   final _emailRules = ValueNotifier<List<MailRule>>(const []);
   CategoryRuleSettings? _categorySettings;
   List<SavedTransaction> _transactions = [];
   TransactionFilter _transactionFilter = const TransactionFilter();
   List<MailHeader> _headers = [];
-  List<int> _uids = [];
+  List<String> _messageIds = [];
   MailboxAccount? _account;
   InboxSearch _search = const InboxSearch();
-  int? _uidValidity;
+  String? _generation;
   MaterialPageRoute<void>? _inboxRoute;
   int _page = 0;
   int _request = 0;
@@ -214,7 +220,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
 
   static const _pageSize = InboxLoader.pageSize;
   List<MailRule> get _rules => _emailRules.value;
-  int get _total => _uids.length;
+  int get _total => _messageIds.length;
   int get _pages => _total == 0 ? 1 : (_total + _pageSize - 1) ~/ _pageSize;
 
   @override
@@ -235,6 +241,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     _active = state == AppLifecycleState.resumed;
     if (_active) {
+      unawaited(_reloadReconnectStatus());
       _scheduleCacheCleanup();
       unawaited(_syncAccounts());
       if (widget.androidSync) {
@@ -289,8 +296,8 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
         _account = accounts.firstOrNull;
         _search = const InboxSearch();
         _headers = [];
-        _uids = [];
-        _uidValidity = null;
+        _messageIds = [];
+        _generation = null;
         _page = 0;
         _storageError = null;
         _workspaceLoading = false;
@@ -307,10 +314,12 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
       _notice(message, error: true);
       return;
     }
+    await _reloadReconnectStatus();
+    if (!mounted) return;
     if (widget.androidSync) unawaited(_scheduleAndroidSync());
     unawaited(_syncAccounts());
     if (_inboxRoute?.isActive == true) {
-      await _loadPage(0, reload: true, cacheFirst: widget.androidSync);
+      await _loadPage(0, reload: true, cacheFirst: true);
     }
   }
 
@@ -378,8 +387,8 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
             account,
             search,
             page: page,
-            uids: _uids,
-            validity: _uidValidity,
+            ids: _messageIds,
+            generation: _generation,
             refresh: reload,
             isCurrent: isCurrent,
           );
@@ -389,15 +398,15 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
       AppLog.debug('inbox.page_loaded', {
         'page': result.number + 1,
         'headers': result.headers.length,
-        'matches': result.uids.length,
+        'matches': result.ids.length,
         'searchActive': !search.isEmpty,
         'elapsedMs': elapsed.elapsedMilliseconds,
       });
       final loaded = result;
       _setInboxState(() {
         _headers = loaded.headers;
-        _uids = loaded.uids;
-        _uidValidity = loaded.validity;
+        _messageIds = loaded.ids;
+        _generation = loaded.generation;
         _page = loaded.number;
         _inboxLoadFailed = false;
       });
@@ -407,6 +416,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
         'searchActive': !search.isEmpty,
         'elapsedMs': elapsed.elapsedMilliseconds,
       });
+      if (error is MailboxReconnectRequired) await _reloadReconnectStatus();
       if (!isCurrent() || quiet) return;
       _setInboxState(() => _inboxLoadFailed = true);
       if (_inboxRoute?.isActive == true) {
@@ -427,13 +437,13 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
       _account = account;
       _search = const InboxSearch();
       _headers = [];
-      _uids = [];
-      _uidValidity = null;
+      _messageIds = [];
+      _generation = null;
       _page = 0;
       _loading = false;
     });
     if (_inboxRoute?.isActive == true) {
-      await _loadPage(0, reload: true, cacheFirst: widget.androidSync);
+      await _loadPage(0, reload: true, cacheFirst: true);
     }
   }
 
@@ -449,8 +459,8 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
       _search = search;
       _page = 0;
       _headers = [];
-      _uids = [];
-      _uidValidity = null;
+      _messageIds = [];
+      _generation = null;
     });
     await _loadPage(0, reload: true);
   }
@@ -492,7 +502,12 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
         rulesChanged: rulesChanged,
       );
     }
-    if (_rules.isEmpty) return Future.value();
+    if (_rules.isEmpty &&
+        !_accounts.any(
+          (account) => account.provider == MailboxProvider.gmail,
+        )) {
+      return Future.value();
+    }
     final accounts = List.of(_accounts);
     final rules = List.of(_rules);
     final future = _runSync(accounts, rules, categorySettings);
@@ -522,6 +537,8 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   }
 
   Future<void> _onWorkerCompleted() async {
+    if (!mounted) return;
+    await _reloadReconnectStatus();
     if (!mounted || _sync != null) return;
     _transactionUpdatePending = true;
     _inboxUpdatePending = true;
@@ -569,7 +586,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
       reload: true,
       cacheFirst: true,
       cacheOnly: cacheOnly,
-      quiet: _uidValidity != null,
+      quiet: _generation != null,
     );
   }
 
@@ -583,14 +600,20 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
       for (final account in accounts) {
         if (!mounted) return;
         try {
+          if (await widget.store.reconnectRequired(account.id)) continue;
           await _workspace.syncAccount(
             account,
             rules,
             categorySettings: categorySettings,
+            cache: account.provider == MailboxProvider.gmail
+                ? _inboxCache
+                : null,
           );
         } catch (error, stack) {
           AppLog.error('sync.mailbox_failed', error, stack);
-          failure ??= '${account.username}: ${_errorMessage(error)}';
+          if (error is! MailboxReconnectRequired) {
+            failure ??= '${account.username}: ${_errorMessage(error)}';
+          }
         }
       }
       if (mounted) await _reloadTransactions();
@@ -599,6 +622,11 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
       failure ??= 'Saved transactions could not be loaded.';
     } finally {
       _sync = null;
+      await _reloadReconnectStatus();
+      if (_account?.provider == MailboxProvider.gmail) {
+        _inboxUpdatePending = true;
+        unawaited(_updateInboxFromCache(cacheOnly: true));
+      }
       if (mounted && failure != null) {
         _notice('Import delayed for $failure', error: true);
       }
@@ -608,12 +636,12 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   Future<void> _openMessage(MailHeader header) async {
     final route = _inboxRoute;
     final account = _account;
-    final expectedValidity = _uidValidity;
+    final expectedGeneration = _generation;
     final categorySettings = _categorySettings;
     if (_opening ||
         _loading ||
         account == null ||
-        expectedValidity == null ||
+        expectedGeneration == null ||
         categorySettings == null) {
       return;
     }
@@ -621,7 +649,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     try {
       final (message: opened, :mailboxChanged) = await _withMailbox(
         account.id,
-        () => _inbox.openMessage(account, expectedValidity, header.uid),
+        () => _inbox.openMessage(account, expectedGeneration, header.id!),
       );
       if (!mounted || route?.isCurrent != true) return;
       if (opened == null) {
@@ -668,6 +696,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
       }
     } catch (error, stack) {
       AppLog.error('inbox.message_open_failed', error, stack);
+      if (error is MailboxReconnectRequired) await _reloadReconnectStatus();
       if (mounted && route?.isCurrent == true) {
         _notice(_errorMessage(error), error: true);
       }
@@ -739,7 +768,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     );
     _inboxRoute = route;
     final closing = Navigator.of(context).push(route);
-    final reusePage = _uidValidity != null && !_inboxLoadFailed;
+    final reusePage = _generation != null && !_inboxLoadFailed;
     AppLog.info('navigation.rule_sample_inbox_opened', {
       'mailboxes': _accounts.length,
       'reusedPage': reusePage,
@@ -747,7 +776,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
       'searchActive': !_search.isEmpty,
     });
     if (!_loading && !reusePage) {
-      unawaited(_loadPage(_page, reload: true, cacheFirst: widget.androidSync));
+      unawaited(_loadPage(_page, reload: true, cacheFirst: true));
     } else if (widget.androidSync) {
       unawaited(_updateInboxFromCache(cacheOnly: true));
     }
@@ -758,7 +787,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   Future<void> _showEmailRules() async {
     if (!widget.androidSync &&
         _account != null &&
-        _uidValidity == null &&
+        _generation == null &&
         !_loading &&
         !_inboxLoadFailed) {
       AppLog.debug('inbox.preload_started');
@@ -1124,6 +1153,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
       AppLog.info('capture.completed', captureStats());
     } catch (error, stack) {
       AppLog.error('capture.failed', error, stack, captureStats());
+      if (error is MailboxReconnectRequired) await _reloadReconnectStatus();
       failure = _errorMessage(error);
     }
     if (!mounted) return;
@@ -1150,21 +1180,175 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   }
 
   Future<void> _addMailbox() async {
-    final account = await showDialog<MailboxAccount>(
-      context: context,
-      barrierDismissible: false,
-      builder: (_) => _AddMailboxDialog(
-        existing: _accounts.map((account) => account.id).toSet(),
-        onConnect: _workspace.addAccount,
-      ),
-    );
-    if (account == null || !mounted) return;
-    AppLog.info('mailbox.connected');
-    _setInboxState(() => _accounts = [..._accounts, account]);
-    _notice('Mailbox connected.');
-    if (widget.androidSync) unawaited(_scheduleAndroidSync());
-    await _switchMailbox(account);
+    if (_editingMailbox) return;
+    _setInboxState(() => _editingMailbox = true);
+    try {
+      final provider = await showDialog<MailboxProvider>(
+        context: context,
+        builder: (context) => SimpleDialog(
+          title: const Text('Add mailbox'),
+          children: [
+            for (final (provider, label, logo) in [
+              (
+                MailboxProvider.gmail,
+                'Gmail',
+                Image.asset('assets/gmail.png', width: 32, height: 32),
+              ),
+              (
+                MailboxProvider.imap,
+                'Other',
+                const Icon(Icons.mail_outline, size: 32),
+              ),
+            ])
+              ListTile(
+                contentPadding: const EdgeInsets.symmetric(
+                  horizontal: 24,
+                  vertical: 4,
+                ),
+                leading: logo,
+                title: Text(label),
+                titleTextStyle: Theme.of(context).textTheme.bodyLarge
+                    ?.copyWith(fontSize: 18),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () => Navigator.pop(context, provider),
+              ),
+          ],
+        ),
+      );
+      if (provider == null || !mounted) return;
+      AppLog.debug('mailbox.provider_selected', {'provider': provider.name});
+      final MailboxAccount? account;
+      switch (provider) {
+        case MailboxProvider.gmail:
+          account = await _workspace.authorizeGmail();
+        case MailboxProvider.imap:
+          account = await showDialog<MailboxAccount>(
+            context: context,
+            barrierDismissible: false,
+            builder: (_) => _AddMailboxDialog(
+              existing: _accounts.map((account) => account.id).toSet(),
+              onConnect: _workspace.addAccount,
+            ),
+          );
+      }
+      if (account == null || !mounted) return;
+      AppLog.info('mailbox.connected', {'provider': account.provider.name});
+      _inboxCache.allowAccount(account.id);
+      final accounts = [..._accounts, account];
+      _setInboxState(() => _accounts = accounts);
+      _notice('Mailbox connected.');
+      if (widget.androidSync) unawaited(_scheduleAndroidSync());
+      await _switchMailbox(account);
+    } catch (error, stack) {
+      AppLog.error('mailbox.connect_failed', error, stack);
+      if (mounted) _notice(_errorMessage(error), error: true);
+    } finally {
+      if (mounted) _setInboxState(() => _editingMailbox = false);
+    }
   }
+
+  Future<void> _reconnectMailbox(MailboxAccount account) async {
+    if (_editingMailbox) return;
+    _setInboxState(() => _editingMailbox = true);
+    try {
+      await _sync;
+      if (!mounted) return;
+      final MailboxAccount? connected;
+      switch (account.provider) {
+        case MailboxProvider.gmail:
+          connected = await _withMailbox(account.id, () async {
+            final authorized = await _workspace.authorizeGmail(
+              reconnect: account,
+            );
+            if (authorized != null && widget.androidSync) {
+              await _androidSync.cancelReconnectNotification(account.id);
+            }
+            return authorized;
+          });
+        case MailboxProvider.imap:
+          connected = await showDialog<MailboxAccount>(
+            context: context,
+            barrierDismissible: false,
+            builder: (_) => _AddMailboxDialog(
+              existing: const {},
+              reconnect: account,
+              onConnect: (mailbox, password, {onProgress}) => _withMailbox(
+                mailbox.id,
+                () async {
+                  await _workspace.reconnectImap(
+                    mailbox,
+                    password,
+                    onProgress: onProgress,
+                  );
+                  if (widget.androidSync) {
+                    await _androidSync.cancelReconnectNotification(mailbox.id);
+                  }
+                },
+              ),
+            ),
+          );
+      }
+      if (connected == null || !mounted) return;
+      await _reloadReconnectStatus();
+      if (!mounted) return;
+      _notice('Mailbox reconnected.');
+      if (!widget.androidSync &&
+          _account?.id == account.id &&
+          _inboxRoute?.isActive == true) {
+        unawaited(_loadPage(0, reload: true));
+      }
+      if (_sync case final running?) await running;
+      if (mounted) unawaited(_syncAccounts(force: true));
+    } catch (error, stack) {
+      AppLog.error('mailbox.reconnect_failed', error, stack);
+      if (mounted) _notice(_errorMessage(error), error: true);
+    } finally {
+      if (mounted) _setInboxState(() => _editingMailbox = false);
+    }
+  }
+
+  Future<void> _reloadReconnectStatus() async {
+    final request = ++_authRequest;
+    final accounts = List.of(_accounts);
+    try {
+      final flags = await Future.wait(
+        accounts.map((account) => widget.store.reconnectRequired(account.id)),
+      );
+      if (!mounted || request != _authRequest) return;
+      final next = {
+        for (final (index, account) in accounts.indexed)
+          if (flags[index]) account.id,
+      };
+      if (_reconnectIds.length == next.length &&
+          _reconnectIds.containsAll(next)) {
+        return;
+      }
+      _setInboxState(() => _reconnectIds = next);
+    } catch (error, stack) {
+      AppLog.error('mailbox.reconnect_status_failed', error, stack);
+    }
+  }
+
+  Widget _reconnectBanner(MailboxAccount account) => Padding(
+    padding: const EdgeInsets.only(bottom: 8),
+    child: Material(
+      color: Theme.of(context).colorScheme.errorContainer,
+      borderRadius: BorderRadius.circular(12),
+      child: ListTile(
+        leading: const Icon(Icons.link_off),
+        title: const Text('Mailbox needs reconnecting'),
+        subtitle: Text(
+          account.username,
+          maxLines: 1,
+          overflow: TextOverflow.ellipsis,
+        ),
+        trailing: TextButton(
+          onPressed: _editingMailbox ? null : () => _reconnectMailbox(account),
+          child: const Text('Reconnect'),
+        ),
+      ),
+    ),
+  );
 
   Future<void> _disconnectMailbox() async {
     final account = _account;
@@ -1196,10 +1380,14 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
       });
       if (!widget.androidSync) await _sync;
       await _withMailbox(account.id, () async {
-        await widget.store.removeAccount(account);
+        await _workspace.removeAccount(account);
         await _inboxCache.disconnect(account.id);
+        if (widget.androidSync) {
+          await _androidSync.cancelReconnectNotification(account.id);
+        }
       });
       if (widget.androidSync) unawaited(_scheduleAndroidSync());
+      if (mounted) _setInboxState(() => _reconnectIds.remove(account.id));
       AppLog.info('mailbox.disconnected');
       if (mounted) await _switchMailbox(_accounts.firstOrNull);
     } catch (error, stack) {
@@ -1263,56 +1451,75 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     }
   }
 
-  Widget _homeContent(bool menuAvailable) => Scaffold(
-    key: _contentScaffoldKey,
-    drawer: menuAvailable
-        ? Drawer(
-            semanticLabel: 'App menu',
-            child: SafeArea(
-              child: ListView(
-                padding: const EdgeInsets.symmetric(vertical: 12),
-                children: [
-                  for (final item in _RuleMenu.values)
-                    ListTile(
-                      leading: Icon(item.icon),
-                      title: Text(item.label),
-                      trailing: const Icon(Icons.chevron_right),
-                      onTap: () => _openRulesFromMenu(item),
+  Widget _homeContent(bool menuAvailable) {
+    final reconnect = _accounts
+        .where((account) => _reconnectIds.contains(account.id))
+        .firstOrNull;
+    return Scaffold(
+      key: _contentScaffoldKey,
+      drawer: menuAvailable
+          ? Drawer(
+              semanticLabel: 'App menu',
+              child: SafeArea(
+                child: ListView(
+                  padding: const EdgeInsets.symmetric(vertical: 12),
+                  children: [
+                    for (final item in _RuleMenu.values)
+                      ListTile(
+                        leading: Icon(item.icon),
+                        title: Text(item.label),
+                        trailing: const Icon(Icons.chevron_right),
+                        onTap: () => _openRulesFromMenu(item),
+                      ),
+                  ],
+                ),
+              ),
+            )
+          : null,
+      onDrawerChanged: (open) {
+        AppLog.debug('navigation.app_menu_visibility', {'open': open});
+      },
+      body: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 760),
+          child: _workspaceLoading
+              ? const CircularProgressIndicator(
+                  semanticsLabel: 'Loading transactions',
+                )
+              : Column(
+                  children: [
+                    if (reconnect != null)
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+                        child: _reconnectBanner(reconnect),
+                      ),
+                    Expanded(
+                      child: TransactionsView(
+                        transactions: _transactions,
+                        filter: _transactionFilter,
+                        onFilterChanged: (filter) =>
+                            setState(() => _transactionFilter = filter),
+                        onAddTransaction: _openAddTransaction,
+                        onOpenTransaction: _openTransaction,
+                        onChangeTransactionCategories:
+                            _changeTransactionCategories,
+                        onDeleteTransactions: _deleteTransactions,
+                        onConnectMailbox:
+                            _accounts.isEmpty &&
+                                _storageError == null &&
+                                !_opening
+                            ? _addMailbox
+                            : null,
+                        busy: _writingTransactions,
+                        storageError: _storageError,
+                      ),
                     ),
-                ],
-              ),
-            ),
-          )
-        : null,
-    onDrawerChanged: (open) {
-      AppLog.debug('navigation.app_menu_visibility', {'open': open});
-    },
-    body: Center(
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 760),
-        child: _workspaceLoading
-            ? const CircularProgressIndicator(
-                semanticsLabel: 'Loading transactions',
-              )
-            : TransactionsView(
-                transactions: _transactions,
-                filter: _transactionFilter,
-                onFilterChanged: (filter) =>
-                    setState(() => _transactionFilter = filter),
-                onAddTransaction: _openAddTransaction,
-                onOpenTransaction: _openTransaction,
-                onChangeTransactionCategories: _changeTransactionCategories,
-                onDeleteTransactions: _deleteTransactions,
-                onConnectMailbox:
-                    _accounts.isEmpty && _storageError == null && !_opening
-                    ? _addMailbox
-                    : null,
-                busy: _writingTransactions,
-                storageError: _storageError,
-              ),
+                  ],
+                ),
+        ),
       ),
-    ),
-  );
+    );
+  }
 
   AppBar _homeHeader(bool menuAvailable) {
     final scheme = Theme.of(context).colorScheme;
@@ -1451,6 +1658,8 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           if (hasMailbox) ...[
+            if (_reconnectIds.contains(_account!.id))
+              _reconnectBanner(_account!),
             Row(
               children: [
                 Expanded(
@@ -1476,7 +1685,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
                       for (final account in _accounts)
                         DropdownMenuEntry(
                           value: account.id,
-                          label: '${account.username} · ${account.host}',
+                          label: account.label,
                         ),
                     ],
                   ),
@@ -1484,7 +1693,9 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
                 const SizedBox(width: 8),
                 IconButton(
                   tooltip: 'Disconnect mailbox',
-                  onPressed: _opening ? null : _disconnectMailbox,
+                  onPressed: _opening || _editingMailbox
+                      ? null
+                      : _disconnectMailbox,
                   icon: const Icon(Icons.link_off),
                 ),
               ],
@@ -1510,7 +1721,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
                 child: Align(
                   alignment: AlignmentDirectional.centerEnd,
                   child: FilledButton.tonalIcon(
-                    onPressed: _opening ? null : _addMailbox,
+                    onPressed: _opening || _editingMailbox ? null : _addMailbox,
                     icon: const Icon(Icons.add, size: 19),
                     label: const Text('Add mailbox'),
                   ),
@@ -1572,7 +1783,8 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
           const _Empty(
             icon: Icons.mail_outline,
             title: 'Connect a mailbox',
-            description: 'Use Add mailbox to connect an IMAP inbox.',
+            description:
+                'Use Add mailbox to connect Gmail or another IMAP mailbox.',
           ),
         if (!_loading && hasMailbox && _headers.isEmpty && !_inboxLoadFailed)
           _Empty(
@@ -1789,10 +2001,7 @@ class _ScanMailboxDialogState extends State<_ScanMailboxDialog> {
               },
               dropdownMenuEntries: [
                 for (final account in widget.accounts)
-                  DropdownMenuEntry(
-                    value: account,
-                    label: '${account.username} · ${account.host}',
-                  ),
+                  DropdownMenuEntry(value: account, label: account.label),
               ],
             ),
             const SizedBox(height: 16),
@@ -1848,7 +2057,13 @@ class _Empty extends StatelessWidget {
 }
 
 class _AddMailboxDialog extends StatefulWidget {
-  const _AddMailboxDialog({required this.existing, required this.onConnect});
+  const _AddMailboxDialog({
+    required this.existing,
+    required this.onConnect,
+    this.reconnect,
+  });
+
+  final MailboxAccount? reconnect;
 
   final Set<String> existing;
   final Future<void> Function(
@@ -1893,11 +2108,11 @@ class _AddMailboxDialogState extends State<_AddMailboxDialog> {
       });
       return;
     }
-    final host = _host.text.trim().toLowerCase();
-    final port = int.parse(_port.text.trim());
-    final username = _username.text.trim();
+    final host = widget.reconnect?.host ?? _host.text.trim().toLowerCase();
+    final port = widget.reconnect?.port ?? int.parse(_port.text.trim());
+    final username = widget.reconnect?.username ?? _username.text.trim();
     final id = sha256
-        .convert(utf8.encode('$host\n$port\n$username'))
+        .convert(utf8.encode('imap\n$host\n$port\n$username'))
         .toString();
     if (widget.existing.contains(id)) {
       setState(() => _error = 'This mailbox is already connected.');
@@ -1908,12 +2123,14 @@ class _AddMailboxDialogState extends State<_AddMailboxDialog> {
       _error = null;
     });
     try {
-      final account = MailboxAccount(
-        id: id,
-        host: host,
-        port: port,
-        username: username,
-      );
+      final account =
+          widget.reconnect ??
+          MailboxAccount.imap(
+            id: id,
+            host: host,
+            port: port,
+            username: username,
+          );
       await widget.onConnect(
         account,
         _password.text,
@@ -1955,7 +2172,9 @@ class _AddMailboxDialogState extends State<_AddMailboxDialog> {
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          const Text('Add IMAP mailbox'),
+          Text(
+            widget.reconnect == null ? 'Add IMAP mailbox' : 'Reconnect mailbox',
+          ),
           if (_progress case final status?) ...[
             const SizedBox(height: 12),
             const LinearProgressIndicator(),
@@ -1998,55 +2217,60 @@ class _AddMailboxDialogState extends State<_AddMailboxDialog> {
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              const Text(
-                'For Gmail, use imap.gmail.com, port 993, and a Google app password.',
-              ),
-              const SizedBox(height: 16),
-              TextFormField(
-                controller: _host,
-                enabled: !_connecting,
-                decoration: const InputDecoration(
-                  labelText: 'IMAP server',
-                  hintText: 'imap.example.com',
+              if (widget.reconnect case final account?) Text(account.label),
+              if (widget.reconnect == null) ...[
+                TextFormField(
+                  controller: _host,
+                  enabled: !_connecting,
+                  decoration: const InputDecoration(
+                    labelText: 'IMAP server',
+                    hintText: 'imap.example.com',
+                  ),
+                  keyboardType: TextInputType.url,
+                  textInputAction: TextInputAction.next,
+                  autocorrect: false,
+                  validator: (value) {
+                    final host = value?.trim().toLowerCase() ?? '';
+                    if ({
+                      'imap.gmail.com',
+                      'imap.googlemail.com',
+                    }.contains(host)) {
+                      return 'Choose Gmail to connect a Google mailbox.';
+                    }
+                    return RegExp(r'^[a-zA-Z0-9][a-zA-Z0-9.-]*$').hasMatch(host)
+                        ? null
+                        : 'Enter a server hostname.';
+                  },
                 ),
-                keyboardType: TextInputType.url,
-                textInputAction: TextInputAction.next,
-                autocorrect: false,
-                validator: (value) =>
-                    value == null ||
-                        !RegExp(r'^[a-zA-Z0-9][a-zA-Z0-9.-]*$')
-                            .hasMatch(value.trim())
-                    ? 'Enter a server hostname.'
-                    : null,
-              ),
-              const SizedBox(height: 10),
-              TextFormField(
-                controller: _port,
-                enabled: !_connecting,
-                decoration: const InputDecoration(labelText: 'TLS port'),
-                keyboardType: TextInputType.number,
-                textInputAction: TextInputAction.next,
-                validator: (value) {
-                  final port = int.tryParse(value?.trim() ?? '');
-                  return port == null || port < 1 || port > 65535
-                      ? 'Enter a valid port.'
-                      : null;
-                },
-              ),
-              const SizedBox(height: 10),
-              TextFormField(
-                controller: _username,
-                enabled: !_connecting,
-                decoration: const InputDecoration(
-                  labelText: 'Username or email address',
+                const SizedBox(height: 10),
+                TextFormField(
+                  controller: _port,
+                  enabled: !_connecting,
+                  decoration: const InputDecoration(labelText: 'TLS port'),
+                  keyboardType: TextInputType.number,
+                  textInputAction: TextInputAction.next,
+                  validator: (value) {
+                    final port = int.tryParse(value?.trim() ?? '');
+                    return port == null || port < 1 || port > 65535
+                        ? 'Enter a valid port.'
+                        : null;
+                  },
                 ),
-                keyboardType: TextInputType.emailAddress,
-                textInputAction: TextInputAction.next,
-                autocorrect: false,
-                validator: (value) => value == null || value.trim().isEmpty
-                    ? 'Enter a username.'
-                    : null,
-              ),
+                const SizedBox(height: 10),
+                TextFormField(
+                  controller: _username,
+                  enabled: !_connecting,
+                  decoration: const InputDecoration(
+                    labelText: 'Username or email address',
+                  ),
+                  keyboardType: TextInputType.emailAddress,
+                  textInputAction: TextInputAction.next,
+                  autocorrect: false,
+                  validator: (value) => value == null || value.trim().isEmpty
+                      ? 'Enter a username.'
+                      : null,
+                ),
+              ],
               const SizedBox(height: 10),
               TextFormField(
                 controller: _password,
@@ -2073,7 +2297,13 @@ class _AddMailboxDialogState extends State<_AddMailboxDialog> {
         ),
         FilledButton(
           onPressed: _connecting ? null : _submit,
-          child: Text(_connecting ? 'Connecting…' : 'Connect'),
+          child: Text(
+            _connecting
+                ? 'Connecting…'
+                : widget.reconnect == null
+                ? 'Connect'
+                : 'Reconnect',
+          ),
         ),
       ],
     ),
@@ -2082,6 +2312,9 @@ class _AddMailboxDialogState extends State<_AddMailboxDialog> {
 
 String _errorMessage(Object error) => switch (error) {
   ImapException() => error.message,
+  GmailException() => error.message,
+  GmailAuthException() || MailboxMessageTooLarge() => error.toString(),
+  MailboxReconnectRequired() => error.message,
   FormatException() => error.message,
   _ => 'Something went wrong. Please try again.',
 };

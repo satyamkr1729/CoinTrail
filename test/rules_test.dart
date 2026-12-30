@@ -22,7 +22,7 @@ TextMark mark(
 }
 
 MailMessage emailWithText(String subject, String body) => MailMessage(
-  header: MailHeader(uid: 1, sender: 'bank@example.test', subject: subject),
+  header: MailHeader(id: '1', sender: 'bank@example.test', subject: subject),
   body: body,
   hash: '$subject\n$body',
 );
@@ -247,7 +247,7 @@ void main() {
   test('Keeps date and time captures separated on the same line', () {
     MailMessage email(String timestamp) => MailMessage(
       header: MailHeader(
-        uid: 1,
+        id: '1',
         sender: 'bank@example.test',
         subject: 'Receipt',
         date: DateTime.utc(2026, 12, 28),
@@ -290,7 +290,7 @@ void main() {
         'Card payment\nAmount: 280\nMerchant: Northstar Coffee\n'
         'Transaction date: 25/12/2026\nTransaction time: 6:40 PM\nReceipt ends.';
     MailMessage email(String text) => MailMessage.parse(
-      1,
+      '1',
       Uint8List.fromList(
         utf8.encode(
           'From: bank@example.test\r\nSubject: Receipt\r\n'
@@ -427,7 +427,7 @@ void main() {
 
     final otherSender = MailMessage(
       header: const MailHeader(
-        uid: 10,
+        id: '10',
         sender: 'someone@example.com',
         subject: 'An identical message',
       ),
@@ -494,7 +494,7 @@ void main() {
   test('Payment instrument can be omitted and fixed text must match', () {
     const sample = MailMessage(
       header: MailHeader(
-        uid: 1,
+        id: '1',
         sender: 'wallet@example.com',
         subject: 'Payment',
       ),
@@ -512,7 +512,7 @@ void main() {
     );
     const next = MailMessage(
       header: MailHeader(
-        uid: 2,
+        id: '2',
         sender: 'wallet@example.com',
         subject: 'Payment',
       ),
@@ -541,7 +541,7 @@ void main() {
   test('Configured values round trip and only apply to matching mail', () {
     const sample = MailMessage(
       header: MailHeader(
-        uid: 1,
+        id: '1',
         sender: 'wallet@example.com',
         subject: 'Payment',
       ),
@@ -708,7 +708,7 @@ void main() {
   test('Validates captured amounts and stores exact hundredths', () {
     MailMessage email(String amount) => MailMessage(
       header: const MailHeader(
-        uid: 1,
+        id: '1',
         sender: 'bank@example.com',
         subject: 'Payment',
       ),

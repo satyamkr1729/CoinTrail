@@ -29,7 +29,7 @@ import 'package:material_ui/material_ui.dart'
         SnackBarBehavior,
         TextFormField;
 
-const _account = MailboxAccount(
+const _account = MailboxAccount.imap(
   id: 'inbox-test-account',
   host: 'imap.example.test',
   port: 993,
@@ -59,7 +59,7 @@ void main() {
       switch (call.method) {
         case 'listValues':
           final prefix = args['prefix'] as String;
-          if (prefix.startsWith('inboxHeaders/')) {
+          if (prefix.startsWith('inboxCache/')) {
             headerReads++;
             if (failHeaderReads) {
               throw PlatformException(
@@ -105,12 +105,12 @@ void main() {
     final server = _InboxServer();
     final cache = InboxCache(store, shared: true);
     const existing = MailHeader(
-      uid: 12,
+      id: '12',
       sender: 'bank@example.test',
       subject: 'Earlier email',
     );
-    await cache.saveHeaders(_account.id, 1, [existing]);
-    await cache.saveIndex(_account.id, 1, [12]);
+    await cache.saveHeaders(_account.id, '1', [existing]);
+    await cache.saveIndex(_account.id, '1', ['12']);
     final messenger =
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
     final requested = <MethodCall>[];
@@ -141,14 +141,14 @@ void main() {
     expect(find.text('Earlier email'), findsOneWidget);
     expect(headerReads - readsBeforeOpen, 1);
 
-    await cache.saveHeaders(_account.id, 1, [
+    await cache.saveHeaders(_account.id, '1', [
       const MailHeader(
-        uid: 13,
+        id: '13',
         sender: 'other@example.test',
         subject: 'New email from worker',
       ),
     ]);
-    await cache.saveIndex(_account.id, 1, [13, 12]);
+    await cache.saveIndex(_account.id, '1', ['13', '12']);
     final readsBeforeUpdate = headerReads;
     await messenger.handlePlatformMessage(
       AndroidMailSync.channel.name,
@@ -460,10 +460,10 @@ void main() {
 
       final first = await _load(inbox);
       final second = await _load(inbox, page: 1, previous: first);
-      expect(first.headers.first.uid, 45);
+      expect(first.headers.first.id, '45');
       expect(
-        second.headers.map((header) => header.uid),
-        List.generate(20, (i) => 25 - i),
+        second.headers.map((header) => header.id),
+        List.generate(20, (i) => (25 - i).toString()),
       );
       expect(server.connections, 2);
 
@@ -472,15 +472,15 @@ void main() {
       expect(server.connections, 2);
       expect(server.headerFetches, hasLength(2));
 
-      await cache.saveMessage(_account.id, 1, _message(second.headers.first));
+      await cache.saveMessage(_account.id, '1', _message(second.headers.first));
       server.uids.remove(25);
       final refreshed = await _load(inbox, previous: revisited);
-      expect(refreshed.uids, isNot(contains(25)));
+      expect(refreshed.ids, isNot(contains('25')));
       expect(server.connections, 3);
       expect(server.headerFetches, hasLength(2));
       await cache.pruning;
-      expect(await cache.message(_account.id, 1, 25), isNull);
-      expect(await cache.headers(_account.id, 1, [25]), isEmpty);
+      expect(await cache.message(_account.id, '1', '25'), isNull);
+      expect(await cache.headers(_account.id, '1', ['25']), isEmpty);
     },
   );
 
@@ -499,9 +499,9 @@ void main() {
 
       const query = InboxSearch(sender: 'bank@example.test', subject: 'RÉSUMÉ');
       final first = await _load(inbox, query: query);
-      expect(first.uids, hasLength(43));
-      expect(first.uids, isNot(contains(44)));
-      expect(first.uids, isNot(contains(43)));
+      expect(first.ids, hasLength(43));
+      expect(first.ids, isNot(contains('44')));
+      expect(first.ids, isNot(contains('43')));
       expect(first.headers, hasLength(20));
       final next = await _load(inbox, page: 1, previous: first, query: query);
       expect(next.headers, hasLength(20));
@@ -523,13 +523,13 @@ void main() {
       InboxCache(store),
     );
     final page = await _load(inbox);
-    final uid = page.headers.first.uid;
-    final first = await inbox.openMessage(_account, page.validity, uid);
+    final id = page.headers.first.id!;
+    final first = await inbox.openMessage(_account, page.generation, id);
     final count = server.commands.length;
     expect(first.message?.body, 'Receipt body');
     expect(server.connections, 2);
 
-    final reopened = await inbox.openMessage(_account, page.validity, uid);
+    final reopened = await inbox.openMessage(_account, page.generation, id);
     expect(reopened.message?.body, first.message?.body);
     expect(reopened.message?.hash, first.message?.hash);
     expect(reopened.message?.header.subject, first.message?.header.subject);
@@ -544,37 +544,37 @@ void main() {
       InboxCache newCache() => InboxCache(store, now: () => now);
       final original = newCache();
       const header = MailHeader(
-        uid: 7,
+        id: '7',
         sender: 'bank@example.test',
         subject: 'Receipt',
       );
-      await original.validate(_account.id, 10);
-      await original.saveHeaders(_account.id, 10, [header]);
-      await original.saveMessage(_account.id, 10, _message(header));
+      await original.validate(_account.id, '10');
+      await original.saveHeaders(_account.id, '10', [header]);
+      await original.saveMessage(_account.id, '10', _message(header));
 
       final restarted = newCache();
-      await restarted.validate(_account.id, 10);
+      await restarted.validate(_account.id, '10');
       expect(
-        (await restarted.headers(_account.id, 10, [7]))[7]?.subject,
+        (await restarted.headers(_account.id, '10', ['7']))['7']?.subject,
         'Receipt',
       );
-      final reopened = await restarted.message(_account.id, 10, 7);
+      final reopened = await restarted.message(_account.id, '10', '7');
       expect(reopened?.body, 'Cached receipt');
       expect(reopened?.hash, 'original-message-hash');
 
       now = now.add(const Duration(days: 7));
-      expect(await restarted.headers(_account.id, 10, [7]), isEmpty);
-      expect(await restarted.message(_account.id, 10, 7), isNull);
+      expect(await restarted.headers(_account.id, '10', ['7']), isEmpty);
+      expect(await restarted.message(_account.id, '10', '7'), isNull);
       await restarted.maintain([_account.id]);
 
-      await restarted.saveHeaders(_account.id, 10, [header]);
-      await restarted.saveMessage(_account.id, 10, _message(header));
-      await restarted.validate(_account.id, 11);
-      expect(await restarted.headers(_account.id, 11, [7]), isEmpty);
-      expect(await restarted.message(_account.id, 11, 7), isNull);
+      await restarted.saveHeaders(_account.id, '10', [header]);
+      await restarted.saveMessage(_account.id, '10', _message(header));
+      await restarted.validate(_account.id, '11');
+      expect(await restarted.headers(_account.id, '11', ['7']), isEmpty);
+      expect(await restarted.message(_account.id, '11', '7'), isNull);
       await restarted.disconnect(_account.id);
-      await restarted.saveMessage(_account.id, 11, _message(header));
-      expect(await restarted.message(_account.id, 11, 7), isNull);
+      await restarted.saveMessage(_account.id, '11', _message(header));
+      expect(await restarted.message(_account.id, '11', '7'), isNull);
     },
   );
 }
@@ -608,8 +608,11 @@ class _ObservedCache extends InboxCache {
   Future<void>? pruning;
 
   @override
-  Future<void> prune(String accountId, int validity, Set<int> liveUids) =>
-      pruning = super.prune(accountId, validity, liveUids);
+  Future<void> prune(
+    String accountId,
+    String generation,
+    Set<String> liveIds,
+  ) => pruning = super.prune(accountId, generation, liveIds);
 }
 
 Future<InboxPage> _load(
@@ -621,8 +624,8 @@ Future<InboxPage> _load(
   _account,
   query,
   page: page,
-  uids: previous?.uids ?? [],
-  validity: previous?.validity,
+  ids: previous?.ids ?? [],
+  generation: previous?.generation,
   refresh: page == 0,
   isCurrent: () => true,
 ))!;

@@ -9,13 +9,21 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
 const _sample = MailMessage(
-  header: MailHeader(uid: 1, sender: 'bank@example.com', subject: 'Card alert'),
+  header: MailHeader(
+    id: '1',
+    sender: 'bank@example.com',
+    subject: 'Card alert',
+  ),
   body: 'Amount: 50\nPaid to: Acme\nRef: abc',
   hash: 'first',
 );
 
 const _secondMessage = MailMessage(
-  header: MailHeader(uid: 2, sender: 'bank@example.com', subject: 'Card alert'),
+  header: MailHeader(
+    id: '2',
+    sender: 'bank@example.com',
+    subject: 'Card alert',
+  ),
   body: 'Amount: 120\nPaid to: Cafe\nRef: xyz',
   hash: 'second',
 );
@@ -461,7 +469,7 @@ void main() {
   ) async {
     const message = MailMessage(
       header: MailHeader(
-        uid: 1,
+        id: '1',
         sender: 'bank@example.com',
         subject: 'Card alert',
       ),
@@ -524,7 +532,7 @@ void main() {
         name: name,
         sample: MailMessage(
           header: MailHeader(
-            uid: 4,
+            id: '4',
             sender: sender,
             subject: _sample.header.subject,
           ),
@@ -623,7 +631,7 @@ void main() {
     (tester) async {
       const message = MailMessage(
         header: MailHeader(
-          uid: 3,
+          id: '3',
           sender: 'bank@example.com',
           subject: 'Timed alert',
         ),
@@ -969,7 +977,7 @@ void main() {
     const subject = RuleTextSource.subject;
     const message = MailMessage(
       header: MailHeader(
-        uid: 1,
+        id: '1',
         sender: 'bank@example.com',
         subject: 'Paid 50 to Acme. Reference abcd',
       ),
@@ -978,7 +986,7 @@ void main() {
     );
     const next = MailMessage(
       header: MailHeader(
-        uid: 2,
+        id: '2',
         sender: 'bank@example.com',
         subject: 'Paid 120 to Cafe. Reference wxyz',
       ),
@@ -1026,7 +1034,7 @@ void main() {
     const body = RuleTextSource.body;
     const message = MailMessage(
       header: MailHeader(
-        uid: 1,
+        id: '1',
         sender: 'bank@example.com',
         subject: 'Amount: 50 / Merchant: Cafe',
       ),
@@ -1093,7 +1101,7 @@ void main() {
     addTearDown(tester.view.resetPhysicalSize);
     const message = MailMessage(
       header: MailHeader(
-        uid: 3,
+        id: '3',
         sender: 'bank@example.com',
         subject: 'Timed alert',
       ),
@@ -1144,7 +1152,7 @@ void main() {
     tester,
   ) async {
     const message = MailMessage(
-      header: MailHeader(uid: 1, sender: 'bank@example.com', subject: 'Alert'),
+      header: MailHeader(id: '1', sender: 'bank@example.com', subject: 'Alert'),
       body:
           'Amount: 50\nPaid to: Acme\nDate: invalid 2026-12-11\nTime: unknown',
       hash: 'invalid-timestamps',

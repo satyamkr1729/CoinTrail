@@ -7,6 +7,7 @@ import 'package:cointrail/inbox.dart';
 import 'package:cointrail/inbox_cache.dart';
 import 'package:cointrail/inbox_search.dart';
 import 'package:cointrail/mail_content.dart';
+import 'package:cointrail/mailbox.dart';
 import 'package:cointrail/payment_mode.dart';
 import 'package:cointrail/rules.dart';
 import 'package:cointrail/transaction_category.dart';
@@ -14,7 +15,7 @@ import 'package:cointrail/workspace.dart';
 import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter_test/flutter_test.dart';
 
-const _account = MailboxAccount(
+const _account = MailboxAccount.imap(
   id: 'capture-account',
   host: 'example.test',
   port: 993,
@@ -39,7 +40,10 @@ void main() {
       const receipt = '${_receiptHeaders}Amount: 30.25';
       final rule = MailRule.fromSample(
         name: 'Amount only',
-        sample: MailMessage.parse(2, Uint8List.fromList(utf8.encode(receipt))),
+        sample: MailMessage.parse(
+          '2',
+          Uint8List.fromList(utf8.encode(receipt)),
+        ),
         marks: const [TextMark(8, 13, RuleField.amount)],
         configuredValues: const {RuleField.instrument: instrument},
         paymentMode: PaymentMode.upiRupay,
@@ -152,7 +156,7 @@ void main() {
   test('sets category and payment mode on direct saves', () async {
     final receipt = _receipt('First shop', '30.25');
     final message = MailMessage.parse(
-      2,
+      '2',
       Uint8List.fromList(utf8.encode(receipt)),
     );
     final rule = _receiptRule(
@@ -188,7 +192,7 @@ void main() {
       String headers(String subject) =>
           _receiptHeaders.replaceFirst('Subject: Receipt', 'Subject: $subject');
       final sample = MailMessage.parse(
-        1,
+        '1',
         Uint8List.fromList(
           utf8.encode('${headers('Paid: 12.30')}Merchant: Acme'),
         ),
@@ -245,7 +249,7 @@ void main() {
     final firstReceipt = _receipt('First shop', '1,280.15');
     final secondReceipt = _receipt('Second shop', '900.25');
     final sample = MailMessage.parse(
-      2,
+      '2',
       Uint8List.fromList(utf8.encode(firstReceipt)),
     );
     TextMark select(String value, RuleField field) {
@@ -384,7 +388,7 @@ void main() {
     final receipt = _receipt('Private shop', '97.25');
     MailRule makeRule(String name, String source) {
       final message = MailMessage.parse(
-        1,
+        '1',
         Uint8List.fromList(utf8.encode(source)),
       );
       TextMark mark(String value, RuleField field) {
@@ -590,7 +594,9 @@ void main() {
           ),
         ],
       );
-      final store = _CaptureStore(initialCursor: const InboxCursor(9, 1));
+      final store = _CaptureStore(
+        initialCursor: const InboxCursor(generation: '9', token: '1'),
+      );
       final reported = <SavedTransaction>[];
       final committedBeforeReporting = <bool>[];
       Future<void> report(SavedTransaction transaction) async {
@@ -624,13 +630,13 @@ void main() {
         _account,
         const InboxSearch(),
         page: 0,
-        uids: [],
-        validity: null,
+        ids: [],
+        generation: null,
         refresh: true,
         isCurrent: () => true,
       );
-      expect(foreground?.headers.map((header) => header.uid), [
-        for (var uid = 102; uid >= 83; uid--) uid,
+      expect(foreground?.headers.map((header) => header.id), [
+        for (var uid = 102; uid >= 83; uid--) uid.toString(),
       ]);
       commands.clear();
 
@@ -642,15 +648,17 @@ void main() {
         onTransactionSaved: report,
       );
       final initial = await cache.index(_account.id);
-      expect(initial?.validity, 9);
-      expect(initial?.syncedThrough, 102);
-      expect(initial?.uids, List.generate(102, (index) => 102 - index));
-      expect((await cache.headers(_account.id, 9, [2, 3, 102])).keys, [
-        2,
-        3,
-        102,
+      expect(initial?.generation, '9');
+      expect(
+        initial?.ids,
+        List.generate(102, (index) => (102 - index).toString()),
+      );
+      expect((await cache.headers(_account.id, '9', ['2', '3', '102'])).keys, [
+        '2',
+        '3',
+        '102',
       ]);
-      expect(store.currentCursor.lastUid, 1);
+      expect(store.currentCursor.token, '1');
       expect(store.saved, isEmpty);
       expect(reported, isEmpty);
       final uncached = List.generate(81, (index) => index + 2).join(',');
@@ -677,7 +685,7 @@ void main() {
         ),
         throwsStateError,
       );
-      expect(store.currentCursor.lastUid, 101);
+      expect(store.currentCursor.token, '101');
       expect(store.saved.values.single.values.merchant, 'First shop');
       expect(reported, [store.saved.values.single]);
       expect(
@@ -695,9 +703,8 @@ void main() {
         onTransactionSaved: report,
       );
       final indexed = await cache.index(_account.id);
-      expect(indexed?.uids.first, 104);
-      expect(indexed?.syncedThrough, 104);
-      expect(store.currentCursor.lastUid, 104);
+      expect(indexed?.ids.first, '104');
+      expect(store.currentCursor.token, '104');
       expect(store.saved.values.map((txn) => txn.values.merchant), [
         'First shop',
         'Second shop',
@@ -737,7 +744,9 @@ void main() {
   test('sync retries a batch that failed after saving some mail', () async {
     final logs = _recordDebugLogs();
     final receipt = _receipt('First shop', '1,280.15');
-    final store = _CaptureStore(initialCursor: const InboxCursor(9, 1));
+    final store = _CaptureStore(
+      initialCursor: const InboxCursor(generation: '9', token: '1'),
+    );
     final reported = <String>[];
     final commands = <String>[];
     final workspace = MailWorkspace(
@@ -769,11 +778,11 @@ void main() {
     );
 
     await expectLater(sync(), throwsStateError);
-    expect(store.currentCursor.lastUid, 1);
+    expect(store.currentCursor.token, '1');
     expect(reported, ['First shop']);
 
     await sync();
-    expect(store.currentCursor.lastUid, 4);
+    expect(store.currentCursor.token, '4');
     expect(store.saved, hasLength(3));
     expect(
       store.saved.values.map((transaction) => transaction.paymentMode),
@@ -806,7 +815,9 @@ void main() {
   test('sync continues and checkpoints after a notification fails', () async {
     final logs = _recordDebugLogs();
     final receipt = _receipt('First shop', '1,280.15');
-    final store = _CaptureStore(initialCursor: const InboxCursor(9, 1));
+    final store = _CaptureStore(
+      initialCursor: const InboxCursor(generation: '9', token: '1'),
+    );
     final reported = <String>[];
     final workspace = MailWorkspace(
       store,
@@ -838,7 +849,7 @@ void main() {
       store.saved.values.map((txn) => txn.category),
       everyElement(TransactionCategory.shopping),
     );
-    expect(store.currentCursor.lastUid, 3);
+    expect(store.currentCursor.token, '3');
     expect(
       logs.where(
         (line) => line.startsWith(
@@ -852,7 +863,9 @@ void main() {
   test(
     'scheduled sync rebuilds the first page after UIDVALIDITY changes',
     () async {
-      final store = _CaptureStore(initialCursor: const InboxCursor(9, 1));
+      final store = _CaptureStore(
+        initialCursor: const InboxCursor(generation: '9', token: '1'),
+      );
       final cache = InboxCache(store, shared: true);
       var validity = 9;
       final workspace = MailWorkspace(
@@ -874,7 +887,7 @@ void main() {
         categorySettings: categorySettings,
         cache: cache,
       );
-      expect((await cache.index(_account.id))?.uids, [3, 2]);
+      expect((await cache.index(_account.id))?.ids, ['3', '2']);
 
       validity++;
       await workspace.syncAccount(
@@ -884,13 +897,14 @@ void main() {
         cache: cache,
       );
       final current = await cache.index(_account.id);
-      expect(current?.validity, 10);
-      expect(current?.uids, [for (var uid = 20; uid >= 1; uid--) uid]);
-      expect(current?.syncedThrough, 21);
-      expect(await cache.headers(_account.id, 9, [2, 3]), isEmpty);
-      expect((await cache.headers(_account.id, 10, [1])).keys, [1]);
-      expect(store.currentCursor.uidValidity, 9);
-      expect(store.currentCursor.lastUid, 1);
+      expect(current?.generation, '10');
+      expect(current?.ids, [
+        for (var uid = 20; uid >= 1; uid--) uid.toString(),
+      ]);
+      expect(await cache.headers(_account.id, '9', ['2', '3']), isEmpty);
+      expect((await cache.headers(_account.id, '10', ['1'])).keys, ['1']);
+      expect(store.currentCursor.generation, '9');
+      expect(store.currentCursor.token, '1');
     },
   );
 }
@@ -903,7 +917,10 @@ MailRule _receiptRule(
   Map<RuleField, String> configuredValues = const {},
   PaymentMode paymentMode = PaymentMode.others,
 }) {
-  final sample = MailMessage.parse(2, Uint8List.fromList(utf8.encode(receipt)));
+  final sample = MailMessage.parse(
+    '2',
+    Uint8List.fromList(utf8.encode(receipt)),
+  );
   TextMark select(String value, RuleField field) {
     final start = sample.body.indexOf(value);
     return TextMark(start, start + value.length, field);
@@ -1010,8 +1027,9 @@ Future<ImapSession> _openMailbox(
 }
 
 class _CaptureStore extends CointrailStore {
-  _CaptureStore({InboxCursor initialCursor = const InboxCursor(8, 30)})
-    : currentCursor = initialCursor;
+  _CaptureStore({
+    InboxCursor initialCursor = const InboxCursor(generation: '8', token: '30'),
+  }) : currentCursor = initialCursor;
 
   final saved = <String, SavedTransaction>{};
   final _cachedHeaders = <String, String>{};

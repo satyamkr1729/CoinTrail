@@ -11,20 +11,20 @@ void main() {
     final boundary = DateTime.utc(2025, 12, 31, 23, 30);
     final headers = [
       MailHeader(
-        uid: 1,
+        id: '1',
         sender: 'sender@example.test',
         subject: 'East of UTC',
         date: boundary,
         sentOffsetMinutes: 60,
       ),
       MailHeader(
-        uid: 2,
+        id: '2',
         sender: 'sender@example.test',
         subject: 'Unknown offset',
         date: boundary,
       ),
       const MailHeader(
-        uid: 3,
+        id: '3',
         sender: 'sender@example.test',
         subject: 'No date',
       ),

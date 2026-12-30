@@ -2,6 +2,7 @@ package com.example.cointrail
 
 import android.Manifest
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.util.Log
@@ -13,7 +14,14 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
-        channels = EngineChannels(applicationContext, flutterEngine)
+        channels = EngineChannels(applicationContext, flutterEngine, activity = this)
+    }
+
+    @Deprecated("Overrides FlutterActivity's activity result callback")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (channels?.onActivityResult(requestCode, resultCode, data) != true) {
+            super.onActivityResult(requestCode, resultCode, data)
+        }
     }
 
     override fun onPostResume() {

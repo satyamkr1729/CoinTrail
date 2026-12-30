@@ -7,14 +7,15 @@ import 'package:html/parser.dart' as html;
 
 class MailHeader {
   const MailHeader({
-    required this.uid,
+    this.id,
     required this.sender,
     required this.subject,
     this.date,
     this.sentOffsetMinutes,
+    this.receivedAt,
   });
 
-  factory MailHeader.parse(int uid, List<int> bytes) {
+  factory MailHeader.parse(String? id, List<int> bytes) {
     final headers = _headers(_rawText(bytes));
     final from = _decodeUtf8Header(headers['from'] ?? '');
     final angleAddress = RegExp(r'<([^<>]+)>').firstMatch(from)?.group(1);
@@ -25,7 +26,7 @@ class MailHeader {
     ).firstMatch(angleAddress ?? from);
     final sent = _parseDate(headers['date'] ?? '');
     return MailHeader(
-      uid: uid,
+      id: id,
       sender: address?.group(0)?.toLowerCase() ?? '',
       subject: _decodeHeader(
         _decodeUtf8Header(headers['subject'] ?? '(No subject)'),
@@ -35,11 +36,12 @@ class MailHeader {
     );
   }
 
-  final int uid;
+  final String? id;
   final String sender;
   final String subject;
   final DateTime? date;
   final int? sentOffsetMinutes;
+  final DateTime? receivedAt;
 }
 
 class MailMessage {
@@ -49,11 +51,11 @@ class MailMessage {
     required this.hash,
   });
 
-  factory MailMessage.parse(int uid, Uint8List bytes) {
+  factory MailMessage.parse(String? id, Uint8List bytes) {
     final parts = _bodyParts(_rawText(bytes));
     final plain = parts.plain?.trim();
     return MailMessage(
-      header: MailHeader.parse(uid, bytes),
+      header: MailHeader.parse(id, bytes),
       body: plain != null && plain.isNotEmpty
           ? plain
           : htmlToPlainText(parts.html ?? ''),

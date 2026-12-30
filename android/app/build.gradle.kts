@@ -46,6 +46,7 @@ kotlin {
 
 dependencies {
     implementation("androidx.work:work-runtime:2.11.0")
+    implementation("com.google.android.gms:play-services-auth:21.5.1")
 }
 
 flutter {

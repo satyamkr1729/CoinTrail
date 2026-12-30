@@ -7,7 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 void main() {
   test('preserves UTF-8 sender addresses and subjects for inbox search', () {
     final header = MailHeader.parse(
-      1,
+      '1',
       utf8.encode(
         'From: Alerts <Àlerts@bücher.example>\r\nSubject: Résumé\r\n\r\n',
       ),
@@ -31,7 +31,10 @@ void main() {
     ];
 
     for (final (date, expectedTime, expectedOffset) in dates) {
-      final header = MailHeader.parse(12, ascii.encode('Date: $date\r\n\r\n'));
+      final header = MailHeader.parse(
+        '12',
+        ascii.encode('Date: $date\r\n\r\n'),
+      );
       expect(header.date, expectedTime, reason: date);
       expect(header.date!.isUtc, isTrue, reason: date);
       expect(header.sentOffsetMinutes, expectedOffset, reason: date);
@@ -54,7 +57,10 @@ void main() {
         '\r\n'
         '<p>Amount from the HTML alternative</p>\r\n'
         '--notice--\r\n';
-    final mail = MailMessage.parse(12, Uint8List.fromList(utf8.encode(source)));
+    final mail = MailMessage.parse(
+      '12',
+      Uint8List.fromList(utf8.encode(source)),
+    );
 
     expect(mail.header.sender, 'alerts@example.test');
     expect(mail.header.subject, 'Payment ₹');
@@ -79,7 +85,10 @@ void main() {
         '<ol start="2"><li>First <ul><li>Nested</li></ul></li>'
         '<li>Next</li></ol><script>Ignore script</script>\n'
         '--notice--\n';
-    final mail = MailMessage.parse(7, Uint8List.fromList(utf8.encode(source)));
+    final mail = MailMessage.parse(
+      '7',
+      Uint8List.fromList(utf8.encode(source)),
+    );
 
     expect(
       mail.body,

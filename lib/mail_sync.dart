@@ -3,6 +3,7 @@ import 'package:flutter/services.dart';
 import 'app_log.dart';
 import 'imap.dart';
 import 'inbox_cache.dart';
+import 'mailbox.dart';
 import 'workspace.dart';
 
 class AndroidMailSync {
@@ -45,18 +46,30 @@ class AndroidMailSync {
     }
   }
 
+  Future<void> cancelReconnectNotification(String mailboxId) async {
+    try {
+      await channel.invokeMethod<void>('cancelReconnectNotification', {
+        'mailboxId': mailboxId,
+      });
+      AppLog.debug('sync.reconnect_notification_cancelled');
+    } catch (error, stack) {
+      AppLog.error('sync.reconnect_notification_cancel_failed', error, stack);
+    }
+  }
+
   Future<void> runWorker() async {
     final elapsed = Stopwatch()..start();
     var mailboxCount = 0;
     var completed = 0;
     var skippedRecent = 0;
     var skippedDisconnected = 0;
+    var reconnectRequired = 0;
     var retry = false;
     final failures = <String>[];
     try {
       final request = await channel.invokeMapMethod<String, Object?>('ready');
       final force = request?['force'] == true;
-      final notifyTransactions = request?['notifyTransactions'] == true;
+      final notifyInBackground = request?['notifyTransactions'] == true;
       const store = CointrailStore();
       const workspace = MailWorkspace(store);
       final cache = InboxCache(store, shared: true);
@@ -73,21 +86,35 @@ class AndroidMailSync {
               skippedDisconnected++;
               return;
             }
-            if (!force && await _syncedRecently(store, account.id)) {
-              skippedRecent++;
-              return;
+            if (!await store.reconnectRequired(account.id)) {
+              if (!force && await _syncedRecently(store, account.id)) {
+                skippedRecent++;
+                return;
+              }
+              try {
+                await workspace.syncAccount(
+                  account,
+                  rules,
+                  categorySettings: categorySettings,
+                  cache: cache,
+                  onTransactionSaved: notifyInBackground
+                      ? _notifyTransactionSaved
+                      : null,
+                );
+                await store.markMailboxSynced(account.id, DateTime.now());
+                completed++;
+                return;
+              } on MailboxReconnectRequired catch (error, stack) {
+                AppLog.error('sync.mailbox_authorization_failed', error, stack);
+                await store.setReconnectRequired(account.id);
+                AppLog.info('sync.mailbox_reconnect_required');
+              }
             }
-            await workspace.syncAccount(
-              account,
-              rules,
-              categorySettings: categorySettings,
-              cache: cache,
-              onTransactionSaved: notifyTransactions
-                  ? _notifyTransactionSaved
-                  : null,
-            );
-            await store.markMailboxSynced(account.id, DateTime.now());
-            completed++;
+            reconnectRequired++;
+            AppLog.debug('sync.mailbox_paused_for_reconnect');
+            if (notifyInBackground) {
+              await _notifyMailboxReconnectRequired(store, account.id);
+            }
           });
         } catch (error, stack) {
           AppLog.error('sync.mailbox_failed', error, stack);
@@ -107,6 +134,7 @@ class AndroidMailSync {
       'completed': completed,
       'skippedRecent': skippedRecent,
       'skippedDisconnected': skippedDisconnected,
+      'reconnectRequired': reconnectRequired,
       'failures': failures.length,
       'retry': retry,
       'elapsedMs': elapsed.elapsedMilliseconds,
@@ -115,6 +143,28 @@ class AndroidMailSync {
       'retry': retry,
       'failures': failures,
     });
+  }
+
+  Future<void> _notifyMailboxReconnectRequired(
+    CointrailStore store,
+    String mailboxId,
+  ) async {
+    try {
+      if (await store.reconnectNotificationPosted(mailboxId)) return;
+      AppLog.debug('sync.reconnect_notification_requested');
+      final posted = await channel.invokeMethod<bool>(
+        'notifyMailboxReconnectRequired',
+        {'mailboxId': mailboxId},
+      );
+      if (posted == true) {
+        await store.markReconnectNotificationPosted(mailboxId);
+        AppLog.info('sync.reconnect_notification_posted');
+      } else {
+        AppLog.debug('sync.reconnect_notification_skipped');
+      }
+    } catch (error, stack) {
+      AppLog.error('sync.reconnect_notification_failed', error, stack);
+    }
   }
 
   Future<void> _notifyTransactionSaved(SavedTransaction transaction) async {

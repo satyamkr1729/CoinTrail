@@ -101,7 +101,6 @@ class RuleSample {
     return RuleSample(
       MailMessage(
         header: MailHeader(
-          uid: json['uid'] as int,
           sender: sender,
           subject: json['subject'] as String,
           date: date == null ? null : DateTime.parse(date),
@@ -121,7 +120,6 @@ class RuleSample {
   final List<TextMark> marks;
 
   Map<String, dynamic> toJson() => {
-    'uid': message.header.uid,
     'subject': message.header.subject,
     'date': message.header.date?.toIso8601String(),
     'sentOffsetMinutes': ?message.header.sentOffsetMinutes,
