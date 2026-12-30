@@ -1495,6 +1495,162 @@ void main() {
     expect(drawer, findsNothing);
     expect(find.text('Transactions'), findsOneWidget);
   });
+
+  testWidgets('Filters email rules by name below a fixed header', (
+    tester,
+  ) async {
+    tester.view.devicePixelRatio = 1;
+    tester.view.physicalSize = const Size(360, 640);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    addTearDown(tester.view.resetPhysicalSize);
+    const names = ['Local Market', 'Weekly shop', 'MARKET delivery'];
+    await _pumpEmailRules(tester, [
+      ...names,
+      for (var index = 1; index <= 9; index++) 'Card $index',
+    ], connected: true);
+
+    final search = find.byType(TextField);
+    final scan = find.text('Scan mailbox');
+    final header = [search, find.text('Create & test rules'), scan];
+    final headerRects = header.map(tester.getRect).toList();
+    expect(
+      tester.widget<TextField>(search).decoration!.hintText,
+      'Search by name',
+    );
+    expect(headerRects.first.width, tester.getSize(find.byType(Card)).width);
+    for (final button in headerRects.skip(1)) {
+      expect(headerRects.first.bottom, lessThan(button.top));
+    }
+
+    final first = find.text(names.first);
+    expect(first.hitTestable(), findsOneWidget);
+    await tester.drag(first, const Offset(0, -300));
+    await tester.pumpAndSettle();
+    expect(first.hitTestable(), findsNothing);
+    expect(header.map(tester.getRect), headerRects);
+
+    await tester.enterText(search, '  mArKeT  ');
+    await tester.pumpAndSettle();
+    expect(_listedRules(tester), ['Local Market', 'MARKET delivery']);
+    expect(first.hitTestable(), findsOneWidget);
+
+    final noMatches = find.text('No email rules match your search.');
+    expect(noMatches, findsNothing);
+    await tester.enterText(search, 'harborbank');
+    await tester.pumpAndSettle();
+    expect(_listedRules(tester), isEmpty);
+    expect(noMatches, findsOneWidget);
+    expect(find.text('No rules yet'), findsNothing);
+    await tester.tap(scan);
+    await tester.pumpAndSettle();
+    expect(find.widgetWithText(AlertDialog, 'Scan mailbox'), findsOneWidget);
+    await tester.tap(find.widgetWithText(TextButton, 'Cancel'));
+    await tester.pumpAndSettle();
+    expect(noMatches, findsOneWidget);
+
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    await _openEmailRules(tester);
+    expect(tester.widget<TextField>(search).controller!.text, isEmpty);
+    expect(noMatches, findsNothing);
+    expect(first, findsOneWidget);
+  });
+
+  testWidgets('Keeps the no rules message while searching email rules', (
+    tester,
+  ) async {
+    await _pumpEmailRules(tester, []);
+    expect(find.text('No rules yet'), findsOneWidget);
+    await tester.enterText(find.byType(TextField), 'market');
+    await tester.pumpAndSettle();
+    expect(find.text('No rules yet'), findsOneWidget);
+    expect(find.text('No email rules match your search.'), findsNothing);
+  });
+
+  testWidgets('Keeps and logs the email rule search while changing rules', (
+    tester,
+  ) async {
+    final logs = <String>[];
+    final previousDebugPrint = debugPrint;
+    debugPrint = (message, {wrapWidth}) => logs.add(message ?? '');
+    addTearDown(() => debugPrint = previousDebugPrint);
+    var failDelete = true;
+    final rules = await _pumpEmailRules(
+      tester,
+      ['Local Market', 'Weekly shop', 'Market delivery'],
+      onDelete: () {
+        if (failDelete) throw PlatformException(code: 'storage_error');
+      },
+    );
+    Iterable<String> logged(String event) =>
+        logs.where((line) => line.startsWith('Cointrail $event '));
+    void expectSearchLog({required bool active, required int results}) =>
+        expect(
+          logged('DEBUG email_rules.search_changed').last,
+          endsWith(' {"searchActive":$active,"results":$results}'),
+        );
+
+    await tester.tap(find.text('Weekly shop'));
+    await tester.pumpAndSettle();
+    expect(find.text('Edit rule'), findsOneWidget);
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    expect(logged('INFO email_rules.search_result_opened'), isEmpty);
+
+    final search = find.byType(TextField);
+    await tester.enterText(search, 'market');
+    await tester.pumpAndSettle();
+    expect(logged('DEBUG email_rules.search_changed'), hasLength(1));
+    expectSearchLog(active: true, results: 2);
+
+    await tester.tap(find.text('Local Market'));
+    await tester.pumpAndSettle();
+    expect(
+      logged('INFO email_rules.search_result_opened').single,
+      endsWith(' {"ruleId":"${rules.first.id}"}'),
+    );
+    final nameField = find.widgetWithText(TextFormField, 'Rule name');
+    await tester.scrollUntilVisible(
+      nameField,
+      120,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await tester.enterText(nameField, 'Local bakery');
+    await tester.tap(find.text('Save changes'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<TextField>(search).controller!.text, 'market');
+    expect(_listedRules(tester), ['Market delivery']);
+
+    Future<void> delete() async {
+      await tester.tap(find.byTooltip('Delete Market delivery'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(FilledButton, 'Delete'));
+      await tester.pumpAndSettle();
+    }
+
+    await delete();
+    expect(
+      logged('ERROR rule.delete_failed').single,
+      contains('"searchActive":true'),
+    );
+    expect(_listedRules(tester), ['Market delivery']);
+    failDelete = false;
+    await delete();
+    expect(tester.widget<TextField>(search).controller!.text, 'market');
+    expect(find.text('No email rules match your search.'), findsOneWidget);
+
+    await tester.tap(find.byTooltip('Clear email rule search'));
+    await tester.pumpAndSettle();
+    expectSearchLog(active: false, results: 2);
+    expect(_listedRules(tester), ['Local bakery', 'Weekly shop']);
+    final output = logs
+        .where((line) => line.contains(' email_rules.'))
+        .join('\n')
+        .toLowerCase();
+    for (final private in ['market', 'bakery', 'weekly']) {
+      expect(output, isNot(contains(private)));
+    }
+  });
 }
 
 Future<ThemeData> _storedTheme(WidgetTester tester, ThemeMode mode) async {
@@ -1526,6 +1682,84 @@ Future<void> _openEmailRules(WidgetTester tester) async {
   await tester.tap(find.text('Email rules'));
   await tester.pumpAndSettle();
 }
+
+Future<List<MailRule>> _pumpEmailRules(
+  WidgetTester tester,
+  List<String> names, {
+  bool connected = false,
+  void Function()? onDelete,
+}) async {
+  const account = MailboxAccount.imap(
+    id: 'primary',
+    host: 'imap.example.test',
+    port: 993,
+    username: 'me@example.test',
+  );
+  final sample = demoMessages.first;
+  final amount = sample.body.indexOf('280.00');
+  final rules = [
+    for (final name in names)
+      MailRule.fromSample(
+        name: name,
+        sample: sample,
+        marks: [TextMark(amount, amount + '280.00'.length, RuleField.amount)],
+      ),
+  ];
+  final rows = {
+    if (connected) ...{
+      'account/${account.id}': jsonEncode(account),
+      'cursor/${account.id}': jsonEncode(
+        const InboxCursor(generation: '2', token: '18').toJson(),
+      ),
+    },
+    for (final rule in rules) 'rule/${rule.id}': jsonEncode(rule),
+  };
+  final messenger =
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+  messenger.setMockMethodCallHandler(CointrailStore.channel, (call) async {
+    switch (call.method) {
+      case 'listValues':
+        final prefix = call.arguments['prefix'] as String;
+        return [
+          for (final row in rows.entries)
+            if (row.key.startsWith(prefix)) row.value,
+        ];
+      case 'listTransactions':
+        return <String>[];
+      case 'writeValue':
+        rows[call.arguments['key'] as String] =
+            call.arguments['value'] as String;
+        return null;
+      case 'deleteValue':
+        onDelete?.call();
+        rows.remove(call.arguments['key'] as String);
+        return null;
+      case 'inboxCacheDirectory':
+        return null;
+      case 'readSecret':
+        return 'test-password';
+      default:
+        throw StateError('Unexpected storage request: ${call.method}');
+    }
+  });
+  addTearDown(
+    () => messenger.setMockMethodCallHandler(CointrailStore.channel, null),
+  );
+  await tester.pumpWidget(
+    MyApp(
+      openImapSession: (account, password, {onProgress}) =>
+          _imapSession(account, password, [], onProgress: onProgress),
+    ),
+  );
+  await tester.pumpAndSettle();
+  await _openEmailRules(tester);
+  return rules;
+}
+
+List<String?> _listedRules(WidgetTester tester) => [
+  for (final tile in tester.widgetList<ListTile>(find.byType(ListTile)))
+    (tile.title! as Text).data,
+];
 
 Future<EditableTextState> _selectRuleWord(
   WidgetTester tester,

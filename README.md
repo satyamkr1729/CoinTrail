@@ -8,7 +8,7 @@ Standalone Flutter test app for turning bank and wallet emails into structured t
 2. Select **Create rule** in the email preview and choose **Debit** or **Credit**. Long-press to label the amount, selecting just the number, such as `1,250.50` from `INR 1,250.50`. You can label a merchant or payment instrument in the email or enter one under **Optional Label value**. Transactions without a merchant show **Not Available**. Mark changing text such as a reference number as **Ignore text**.
 3. Save the rule to return to **Email rules**. To check what it extracts, open the Inbox again with **Create & test rules**, open another receipt, and choose **Test rules**. **Save transaction** writes one record to SQLite per matching email.
 
-Use **Edit** on a rule in **Email rules** to open its stored email and change its labels or ignored text.
+Search **Email rules** by name to find a rule. Use **Edit** on a rule to open its stored email and change its labels or ignored text.
 
 **Transaction date** and **Transaction time** are optional labels. An invalid selection shows a warning on its label and uses the corresponding part of the email's sent timestamp when saving a transaction. Cointrail reads ambiguous numeric dates as day-first. A valid transaction time uses its explicit offset when supplied and the device's time zone otherwise.
 

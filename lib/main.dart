@@ -18,6 +18,7 @@ import 'mail_sync.dart';
 import 'mailbox.dart';
 import 'rule_editor.dart';
 import 'rules.dart';
+import 'search_field.dart';
 import 'transaction_category.dart';
 import 'transaction_details_page.dart';
 import 'transactions_view.dart';
@@ -192,6 +193,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   int _authRequest = 0;
   bool _editingMailbox = false;
   final _emailRules = ValueNotifier<List<MailRule>>(const []);
+  final _emailRuleSearch = TextEditingController();
   CategoryRuleSettings? _categorySettings;
   List<SavedTransaction> _transactions = [];
   TransactionFilter _transactionFilter = const TransactionFilter();
@@ -220,6 +222,15 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
 
   static const _pageSize = InboxLoader.pageSize;
   List<MailRule> get _rules => _emailRules.value;
+  String get _emailRuleQuery => _emailRuleSearch.text.trim().toLowerCase();
+  List<MailRule> get _listedEmailRules {
+    final query = _emailRuleQuery;
+    return [
+      for (final rule in _rules)
+        if (rule.name.toLowerCase().contains(query)) rule,
+    ];
+  }
+
   int get _total => _messageIds.length;
   int get _pages => _total == 0 ? 1 : (_total + _pageSize - 1) ~/ _pageSize;
 
@@ -265,6 +276,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     WidgetsBinding.instance.removeObserver(this);
     _inboxChanges.dispose();
     _emailRules.dispose();
+    _emailRuleSearch.dispose();
     super.dispose();
   }
 
@@ -793,7 +805,12 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
       AppLog.debug('inbox.preload_started');
       unawaited(_loadPage(0, reload: true));
     }
-    final changes = Listenable.merge([_emailRules, _inboxChanges]);
+    _emailRuleSearch.clear();
+    final changes = Listenable.merge([
+      _emailRules,
+      _emailRuleSearch,
+      _inboxChanges,
+    ]);
     final scan = await Navigator.of(context).push<_MailboxScan>(
       MaterialPageRoute(
         builder: (pageContext) => Scaffold(
@@ -803,7 +820,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
               constraints: const BoxConstraints(maxWidth: 760),
               child: ListenableBuilder(
                 listenable: changes,
-                builder: (_, _) => _emailRulesList(
+                builder: (_, _) => _emailRulesView(
                   onScan: () => _requestMailboxScan(pageContext),
                 ),
               ),
@@ -871,6 +888,9 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   }
 
   Future<void> _openRuleEditor(MailRule rule) async {
+    if (_emailRuleQuery.isNotEmpty) {
+      AppLog.info('email_rules.search_result_opened', {'ruleId': rule.id});
+    }
     final sample = rule.sample;
     final updated = await Navigator.of(context).push<MailRule>(
       MaterialPageRoute(
@@ -917,6 +937,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
       AppLog.error('rule.delete_failed', error, stack, {
         'ruleId': rule.id,
         'ruleName': rule.name,
+        'searchActive': _emailRuleQuery.isNotEmpty,
       });
       if (mounted) _notice(_errorMessage(error));
     }
@@ -1863,9 +1884,40 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     );
   }
 
-  Widget _emailRulesList({required VoidCallback onScan}) => ListView(
-    padding: const EdgeInsets.fromLTRB(20, 10, 20, 20),
+  void _logEmailRuleSearch(String _) =>
+      AppLog.debug('email_rules.search_changed', {
+        'searchActive': _emailRuleQuery.isNotEmpty,
+        'results': _listedEmailRules.length,
+      });
+
+  Widget _emailRulesView({required VoidCallback onScan}) => LayoutBuilder(
+    builder: (context, constraints) => Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        // Lets the header scroll when a keyboard leaves too little height.
+        ConstrainedBox(
+          constraints: BoxConstraints(maxHeight: constraints.maxHeight),
+          child: SingleChildScrollView(
+            primary: false,
+            padding: const EdgeInsets.fromLTRB(20, 10, 20, 12),
+            child: _emailRulesHeader(onScan: onScan),
+          ),
+        ),
+        Expanded(child: _emailRulesList(_listedEmailRules)),
+      ],
+    ),
+  );
+
+  Widget _emailRulesHeader({required VoidCallback onScan}) => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
     children: [
+      SearchField(
+        controller: _emailRuleSearch,
+        hintText: 'Search by name',
+        clearTooltip: 'Clear email rule search',
+        onChanged: _logEmailRuleSearch,
+      ),
+      const SizedBox(height: 10),
       Wrap(
         spacing: 8,
         runSpacing: 8,
@@ -1884,21 +1936,39 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
           ),
         ],
       ),
-      const SizedBox(height: 12),
       if (_accounts.isEmpty && _rules.isNotEmpty)
         const Padding(
-          padding: EdgeInsets.only(bottom: 12),
+          padding: EdgeInsets.only(top: 12),
           child: Text('Connect a mailbox to scan it.'),
         ),
+    ],
+  );
+
+  Widget _emailRulesList(List<MailRule> listed) => ListView(
+    // Start at the top whenever the search changes.
+    key: ValueKey(_emailRuleQuery),
+    padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
+    children: [
       if (_rules.isEmpty)
         const _Empty(
           icon: Icons.rule_folder_outlined,
           title: 'No rules yet',
           description: 'Choose a sample email to create your first rule.',
         )
+      else if (listed.isEmpty)
+        Padding(
+          padding: const EdgeInsets.symmetric(vertical: 36),
+          child: Semantics(
+            liveRegion: true,
+            child: const Text(
+              'No email rules match your search.',
+              textAlign: TextAlign.center,
+            ),
+          ),
+        )
       else
         _panel([
-          for (final rule in _rules)
+          for (final rule in listed)
             ListTile(
               leading: const Icon(Icons.rule),
               title: Text(rule.name),

@@ -4,6 +4,7 @@ import 'app_log.dart';
 import 'category_icon.dart';
 import 'inbox_search.dart';
 import 'rules.dart';
+import 'search_field.dart';
 import 'transaction_category.dart';
 import 'workspace.dart';
 
@@ -358,7 +359,13 @@ class _TransactionsViewState extends State<TransactionsView> {
           ],
         ),
         const SizedBox(height: 12),
-        _searchField(),
+        SearchField(
+          controller: _search,
+          hintText: 'Search description or merchant',
+          clearTooltip: 'Clear transaction search',
+          enabled: !_busy,
+          onChanged: (query) => _changeFilter(widget.filter.withQuery(query)),
+        ),
         const SizedBox(height: 10),
         Row(
           crossAxisAlignment: CrossAxisAlignment.start,
@@ -423,41 +430,6 @@ class _TransactionsViewState extends State<TransactionsView> {
       ],
     );
   }
-
-  static const _searchBorder = OutlineInputBorder(
-    borderRadius: BorderRadius.all(Radius.circular(24)),
-  );
-  static final _idleSearchBorder = _searchBorder.copyWith(
-    borderSide: BorderSide.none,
-  );
-
-  Widget _searchField() => TextField(
-    controller: _search,
-    enabled: !_busy,
-    textInputAction: TextInputAction.search,
-    onChanged: (query) => _changeFilter(widget.filter.withQuery(query)),
-    onTapOutside: (_) => FocusManager.instance.primaryFocus?.unfocus(),
-    decoration: InputDecoration(
-      border: _searchBorder,
-      enabledBorder: _idleSearchBorder,
-      disabledBorder: _idleSearchBorder,
-      hintText: 'Search description or merchant',
-      filled: true,
-      fillColor: Theme.of(context).colorScheme.surfaceContainerHigh,
-      isDense: true,
-      prefixIcon: const Icon(Icons.search, size: 20),
-      suffixIcon: _search.text.isEmpty
-          ? null
-          : IconButton(
-              tooltip: 'Clear transaction search',
-              icon: const Icon(Icons.close, size: 20),
-              onPressed: () {
-                _search.clear();
-                _changeFilter(widget.filter.withQuery(''));
-              },
-            ),
-    ),
-  );
 
   Widget _list(
     List<SavedTransaction> inPeriod,
