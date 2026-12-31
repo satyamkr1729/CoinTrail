@@ -238,7 +238,8 @@ class ImapSession {
   }
 
   /// Returns candidate UIDs, limited to [senders] when the server can match
-  /// them. IMAP FROM matches substrings, so callers also check parsed headers.
+  /// them. IMAP FROM matches substrings and the dates cover an extra day on each
+  /// side, so callers also check parsed headers.
   Future<List<int>> searchSentDateRange(
     DateTime start,
     DateTime end, {
@@ -264,8 +265,9 @@ class ImapSession {
     return found.toList()..sort();
   }
 
-  /// Returns candidate UIDs. IMAP FROM matches substrings of the envelope,
-  /// so callers needing exact addresses also check the parsed headers.
+  /// Returns candidate UIDs. IMAP FROM matches substrings of the envelope and
+  /// the dates cover an extra day on each side, so callers needing exact
+  /// addresses or dates also check the parsed headers.
   Future<List<int>> searchInbox({
     String sender = '',
     String subject = '',
@@ -303,21 +305,7 @@ class ImapSession {
       segment.clear();
     }
 
-    if (start != null) {
-      final last = end ?? start;
-      final isSingleDay =
-          start.year == last.year &&
-          start.month == last.month &&
-          start.day == last.day;
-      if (isSingleDay) {
-        if (start.year < 1 || start.year > 9999) {
-          throw const FormatException('Select a valid email date.');
-        }
-        append('SENTON ${_searchDate(start)}');
-      } else {
-        append(_sentDateRange(start, last));
-      }
-    }
+    if (start != null) append(_sentDateRange(start, end));
     for (final (name, value) in fields) {
       if (_nonAscii.hasMatch(value)) {
         final bytes = utf8.encode(value);
@@ -336,14 +324,26 @@ class ImapSession {
     );
   }
 
-  static String _sentDateRange(DateTime start, DateTime end) {
+  /// IMAP compares the date as the sender wrote it, ignoring the time zone.
+  /// An extra day on each side covers mail sent on these days in local time.
+  static String _sentDateRange(DateTime start, DateTime? end) {
     final first = DateTime.utc(start.year, start.month, start.day);
+    if (first.year < 1 || first.year > 9999) {
+      throw const FormatException('Select a valid email date.');
+    }
+    final dayBefore = DateTime.utc(start.year, start.month, start.day - 1);
+    final since =
+        'SENTSINCE ${_searchDate(dayBefore.year < 1 ? first : dayBefore)}';
+    if (end == null) return since;
+
     final last = DateTime.utc(end.year, end.month, end.day);
     final exclusiveEnd = DateTime.utc(end.year, end.month, end.day + 1);
-    if (last.isBefore(first) || first.year < 1 || exclusiveEnd.year > 9999) {
+    if (last.isBefore(first) || exclusiveEnd.year > 9999) {
       throw const FormatException('Select a valid email date range.');
     }
-    return 'SENTSINCE ${_searchDate(first)} SENTBEFORE ${_searchDate(exclusiveEnd)}';
+    final dayAfter = DateTime.utc(end.year, end.month, end.day + 2);
+    return '$since SENTBEFORE '
+        '${_searchDate(dayAfter.year > 9999 ? exclusiveEnd : dayAfter)}';
   }
 
   static String _searchDate(DateTime date) {

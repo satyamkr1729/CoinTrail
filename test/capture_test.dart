@@ -15,6 +15,8 @@ import 'package:cointrail/workspace.dart';
 import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter_test/flutter_test.dart';
 
+import 'sent_date.dart';
+
 const _account = MailboxAccount.imap(
   id: 'capture-account',
   host: 'example.test',
@@ -124,7 +126,7 @@ void main() {
           ],
         ),
         start: DateTime(2026, 12, 31),
-        end: DateTime(2026, 12, 31),
+        end: DateTime(2027, 1, 1),
         onProgress: (_) {},
       );
 
@@ -229,7 +231,7 @@ void main() {
         [rule],
         categorySettings: CategoryRuleSettings(),
         start: DateTime(2026, 12, 31),
-        end: DateTime(2026, 12, 31),
+        end: DateTime(2027, 1, 1),
         onProgress: (_) {},
       );
 
@@ -296,6 +298,7 @@ void main() {
           commands,
           {2: firstReceipt, 102: secondReceipt},
           searchUids: '2:102',
+          headers: {for (var uid = 3; uid < 102; uid++) uid: _receiptHeaders},
           onProgress: onProgress,
           onClose: () => closes++,
         );
@@ -308,7 +311,7 @@ void main() {
       [rule],
       categorySettings: categorySettings,
       start: DateTime(2026, 12, 31),
-      end: DateTime(2026, 12, 31),
+      end: DateTime(2027, 1, 1),
       onProgress: progress.add,
     );
 
@@ -369,7 +372,7 @@ void main() {
     for (final commands in requests) {
       expect(
         commands[2],
-        'UID SEARCH SENTSINCE 31-Dec-2026 SENTBEFORE 1-Jan-2027 '
+        'UID SEARCH SENTSINCE 30-Dec-2026 SENTBEFORE 3-Jan-2027 '
         'FROM "bank@example.test"',
       );
       expect(commands.where((command) => command.contains('HEADER.FIELDS')), [
@@ -378,9 +381,80 @@ void main() {
       ]);
       expect(
         commands.where((command) => command.endsWith('(UID BODY.PEEK[])')),
-        ['UID FETCH 2 (UID BODY.PEEK[])', 'UID FETCH 102 (UID BODY.PEEK[])'],
+        [
+          'UID FETCH $firstBatch (UID BODY.PEEK[])',
+          'UID FETCH 102 (UID BODY.PEEK[])',
+        ],
       );
     }
+  });
+
+  test('scans local days and downloads only matching mail', () async {
+    final logs = _recordDebugLogs();
+    final day = DateTime(2026, 5, 1);
+    final nextDay = DateTime(2026, 5, 2);
+    const second = Duration(seconds: 1);
+    final dates = [
+      for (final offset in sentOffsets) ...[
+        sentDate(day.subtract(second), offset),
+        sentDate(day, offset),
+        sentDate(nextDay.subtract(second), offset),
+        sentDate(nextDay, offset),
+      ],
+    ];
+    final headers = {
+      for (final (index, date) in dates.indexed)
+        index + 1: 'From: bank@example.test\r\nDate: $date\r\n\r\n',
+      13: 'From: mybank@example.test\r\nDate: ${dates[1]}\r\n\r\n',
+      14: 'From: bank@example.test\r\n\r\n',
+    };
+    String receipt(int uid) =>
+        '${headers[uid]}Amount: 30.25\r\nMerchant: Shop $uid';
+    final store = _CaptureStore();
+    final commands = <String>[];
+    final progress = <CaptureProgress>[];
+    final workspace = MailWorkspace(
+      store,
+      openSession: (_, _, {onProgress}) => _openMailbox(
+        commands,
+        {for (final uid in headers.keys) uid: receipt(uid)},
+        searchUids: '1:14',
+        headers: headers,
+        onClose: () {},
+      ),
+    );
+
+    await workspace.captureAccount(
+      _account,
+      [_receiptRule(receipt(1), 'Shop 1', '30.25')],
+      categorySettings: CategoryRuleSettings(),
+      start: day,
+      end: day,
+      onProgress: progress.add,
+    );
+
+    expect(store.saved.values.map((saved) => saved.values.merchant), [
+      for (final uid in [2, 3, 6, 7, 10, 11]) 'Shop $uid',
+    ]);
+    expect(progress.last.total, 6);
+    expect(progress.last.saved, 6);
+    expect(commands.skip(2), [
+      'UID SEARCH SENTSINCE 30-Apr-2026 SENTBEFORE 3-May-2026 '
+          'FROM "bank@example.test"',
+      'UID FETCH ${headers.keys.join(',')} '
+          '(UID BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)])',
+      'UID FETCH 2,3,6,7,10,11 (UID RFC822.SIZE)',
+      'UID FETCH 2,3,6,7,10,11 (UID BODY.PEEK[])',
+    ]);
+    expect(
+      logs,
+      contains(
+        startsWith(
+          'Cointrail DEBUG inbox.search_completed '
+          '{"candidates":14,"matches":6,',
+        ),
+      ),
+    );
   });
 
   test('logs per-email capture decisions with safe rule diagnostics', () async {
@@ -464,13 +538,14 @@ void main() {
       rules,
       categorySettings: categorySettings,
       start: DateTime(2026, 12, 31),
-      end: DateTime(2026, 12, 31),
+      end: DateTime(2027, 1, 1),
       onProgress: progress.add,
     );
     await capture();
 
     final emails = _captureEntries(logs, 'message_outcome');
-    expect(emails, hasLength(7));
+    // The search leaves out mail without a header or from another sender.
+    expect(emails, hasLength(5));
     expect(emails.first, {
       'emailPosition': 1,
       'sender': 'bank@example.test',
@@ -480,29 +555,23 @@ void main() {
       'ruleId': rule.id,
       'ruleName': rule.name,
     });
-    expect(emails[1], {
-      'emailPosition': 2,
-      'outcome': 'skipped',
-      'reason': 'missing_header',
-    });
-    expect(emails.skip(2).map((email) => email['reason']), [
-      'no_sender_rule',
+    expect(emails.skip(1).map((email) => email['reason']), [
       'missing_message',
       'message_too_large',
       'no_matching_rule',
       'no_matching_rule',
     ]);
     expect(progress.last.saved, 1);
-    expect(progress.last.skipped, 6);
+    expect(progress.last.skipped, 4);
 
     final attempts = _captureEntries(logs, 'rule_evaluated');
     expect(attempts.map((attempt) => attempt['emailPosition']), [
       1,
       1,
-      6,
-      6,
-      7,
-      7,
+      4,
+      4,
+      5,
+      5,
     ]);
     expect(attempts.first, containsPair('ruleId', otherRule.id));
     expect(attempts.first, containsPair('ruleName', otherRule.name));

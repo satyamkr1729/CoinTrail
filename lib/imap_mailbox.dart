@@ -4,9 +4,11 @@ import 'mail_content.dart';
 import 'mailbox.dart';
 
 class ImapMailboxSession implements MailboxSession {
-  const ImapMailboxSession(this._session);
+  ImapMailboxSession(this._session);
 
   final ImapSession _session;
+  // Lets a scan reuse the headers its search already read.
+  final _matchedHeaders = <String, MailHeader>{};
   static final _nonAscii = RegExp(r'[^\x00-\x7F]');
   static const _searchBatchSize = 100;
 
@@ -37,40 +39,45 @@ class ImapMailboxSession implements MailboxSession {
     final elapsed = Stopwatch()..start();
     final start = query.start;
     final end = query.end;
+    var verifySubject = false;
+    List<int> candidates;
     if (query.scan && query.subject.isEmpty && start != null && end != null) {
-      final found = await _session.searchSentDateRange(
+      candidates = await _session.searchSentDateRange(
         start,
         end,
         senders: query.senders.toList(),
       );
-      return found.reversed.map((uid) => uid.toString()).toList();
+    } else {
+      final sender = query.senders.singleOrNull ?? '';
+      try {
+        candidates = await _session.searchInbox(
+          sender: sender,
+          subject: query.subject,
+          start: start,
+          end: end,
+        );
+      } on ImapSearchCharsetUnsupported {
+        if (isCurrent?.call() == false) return [];
+        verifySubject = _nonAscii.hasMatch(query.subject);
+        candidates = await _session.searchInbox(
+          sender: _nonAscii.hasMatch(sender) ? '' : sender,
+          subject: verifySubject ? '' : query.subject,
+          start: start,
+          end: end,
+        );
+      }
     }
-
-    final sender = query.senders.singleOrNull ?? '';
-    var verifySubject = false;
-    List<int> candidates;
-    try {
-      candidates = await _session.searchInbox(
-        sender: sender,
-        subject: query.subject,
-        start: start,
-        end: end,
-      );
-    } on ImapSearchCharsetUnsupported {
-      if (isCurrent?.call() == false) return [];
-      verifySubject = _nonAscii.hasMatch(query.subject);
-      candidates = await _session.searchInbox(
-        sender: _nonAscii.hasMatch(sender) ? '' : sender,
-        subject: verifySubject ? '' : query.subject,
-        start: start,
-        end: end,
-      );
-    }
-    if (sender.isEmpty && !verifySubject) {
+    // Leaves out a subject the server already matched.
+    final unverified = MailboxQuery(
+      senders: query.senders,
+      subject: verifySubject ? query.subject : '',
+      start: start,
+      end: end,
+    );
+    if (unverified.isEmpty) {
       return candidates.reversed.map((uid) => uid.toString()).toList();
     }
     final matches = <String>[];
-    final subject = query.subject.toLowerCase();
     for (
       var offset = 0;
       offset < candidates.length;
@@ -82,11 +89,9 @@ class ImapMailboxSession implements MailboxSession {
           uid.toString(),
       ];
       for (final header in await (readHeaders ?? headers)(batch)) {
-        if ((sender.isEmpty || header.sender == sender) &&
-            (!verifySubject ||
-                header.subject.toLowerCase().contains(subject))) {
-          matches.add(header.id!);
-        }
+        if (!unverified.matches(header)) continue;
+        matches.add(header.id!);
+        _matchedHeaders[header.id!] = header;
       }
     }
     AppLog.debug('inbox.search_completed', {
@@ -94,13 +99,22 @@ class ImapMailboxSession implements MailboxSession {
       'matches': matches.length,
       'milliseconds': elapsed.elapsedMilliseconds,
       'localSubjectMatch': verifySubject,
+      'localDateMatch': start != null,
     });
     return matches.reversed.toList();
   }
 
   @override
-  Future<List<MailHeader>> headers(List<String> ids) =>
-      _session.headers(ids.map(int.parse).toList());
+  Future<List<MailHeader>> headers(List<String> ids) async {
+    final missing = ids.where((id) => !_matchedHeaders.containsKey(id));
+    final fetched = {
+      for (final header in await _session.headers(
+        missing.map(int.parse).toList(),
+      ))
+        header.id!: header,
+    };
+    return [for (final id in ids) ?_matchedHeaders[id] ?? fetched[id]];
+  }
 
   @override
   Stream<MailboxDownload> messages(List<String> ids) => _session

@@ -3,8 +3,13 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:cointrail/imap.dart';
+import 'package:cointrail/imap_mailbox.dart';
+import 'package:cointrail/mail_content.dart';
+import 'package:cointrail/mailbox.dart';
 import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter_test/flutter_test.dart';
+
+import 'sent_date.dart';
 
 void main() {
   testWidgets('closes a stalled sign-in at the 25-second deadline', (
@@ -180,7 +185,7 @@ void main() {
     expect(commands.any((command) => command.contains('BODY.PEEK')), isFalse);
   });
 
-  test('combines sender, escaped subject, and inclusive sent dates', () async {
+  test('combines sender, escaped subject, and widened sent dates', () async {
     final commands = <String>[];
     final session = await _searchSession((wire, reply) {
       commands.add(wire.trimRight());
@@ -197,7 +202,14 @@ void main() {
       ),
       [7, 12],
     );
-    expect(await session.searchInbox(start: DateTime(2026, 1, 1)), [7, 12]);
+    for (final (start, end) in [
+      (DateTime(2026, 1, 1), DateTime(2026, 1, 1)),
+      (DateTime(2026, 1, 1), null),
+      (DateTime(1), DateTime(1)),
+      (DateTime(9999, 12, 30), DateTime(9999, 12, 30)),
+    ]) {
+      expect(await session.searchInbox(start: start, end: end), [7, 12]);
+    }
     await expectLater(
       session.searchInbox(subject: 'first\r\nsecond'),
       throwsFormatException,
@@ -210,10 +222,95 @@ void main() {
       throwsFormatException,
     );
     expect(commands, [
-      'A2 UID SEARCH SENTSINCE 30-Dec-2025 SENTBEFORE 1-Jan-2026 '
+      'A2 UID SEARCH SENTSINCE 29-Dec-2025 SENTBEFORE 2-Jan-2026 '
           r'FROM "sender@example.test" SUBJECT "\"Receipt\" \\ order"',
-      'A3 UID SEARCH SENTON 1-Jan-2026',
+      'A3 UID SEARCH SENTSINCE 31-Dec-2025 SENTBEFORE 3-Jan-2026',
+      'A4 UID SEARCH SENTSINCE 31-Dec-2025',
+      'A5 UID SEARCH SENTSINCE 1-Jan-0001 SENTBEFORE 3-Jan-0001',
+      'A6 UID SEARCH SENTSINCE 29-Dec-9999 SENTBEFORE 31-Dec-9999',
     ]);
+  });
+
+  test('finds mail sent on local days whatever zone stamped it', () async {
+    final day = DateTime(2026, 5, 1);
+    final nextDay = DateTime(2026, 5, 2);
+    const second = Duration(seconds: 1);
+    final dates = {
+      for (final (index, offset) in sentOffsets.indexed) ...{
+        index * 4 + 1: sentDate(day.subtract(second), offset),
+        index * 4 + 2: sentDate(day, offset),
+        index * 4 + 3: sentDate(nextDay.subtract(second), offset),
+        index * 4 + 4: sentDate(nextDay, offset),
+      },
+      13: 'not a date',
+    };
+    final commands = <String>[];
+    final session = await _datedSession(commands, dates);
+    final matches = ['11', '10', '7', '6', '3', '2'];
+    final query = MailboxQuery(
+      // The server's subject match stands even when the header text differs.
+      subject: 'Matched by server',
+      start: day,
+      end: day,
+    );
+
+    expect(await session.search(query), matches);
+    expect(commands, [
+      startsWith('UID SEARCH SENTSINCE 30-Apr-2026 SENTBEFORE 3-May-2026 '),
+      startsWith('UID FETCH ${dates.keys.join(',')} '),
+    ]);
+
+    commands.clear();
+    final headers = await session.headers(matches);
+    expect(headers.map((header) => header.id), matches);
+    expect(commands, isEmpty);
+
+    final requested = <List<String>>[];
+    final cached = await _datedSession(commands, dates);
+    expect(
+      await cached.search(
+        query,
+        readHeaders: (ids) async {
+          requested.add(ids);
+          return headers;
+        },
+      ),
+      matches.reversed,
+    );
+    expect(requested, [
+      [for (final uid in dates.keys) '$uid'],
+    ]);
+    expect(commands, [startsWith('UID SEARCH')]);
+
+    commands.clear();
+    expect(
+      await cached.search(const MailboxQuery(subject: 'Matched by server')),
+      [for (final uid in dates.keys.toList().reversed) '$uid'],
+    );
+    expect(commands, ['UID SEARCH SUBJECT "Matched by server"']);
+  });
+
+  test('checks sent dates in batches until the search is replaced', () async {
+    final day = DateTime(2026, 5, 1);
+    final commands = <String>[];
+    final session = await _datedSession(commands, {
+      for (var uid = 1; uid <= 101; uid++) uid: sentDate(day, 0),
+    });
+    final query = MailboxQuery(start: day, end: day);
+    final first = List.generate(100, (index) => index + 1).join(',');
+
+    expect(
+      await session.search(query, isCurrent: () => commands.length < 2),
+      isEmpty,
+    );
+    expect(commands, [
+      startsWith('UID SEARCH'),
+      startsWith('UID FETCH $first '),
+    ]);
+
+    commands.clear();
+    expect(await session.search(query), hasLength(101));
+    expect(commands, [startsWith('UID SEARCH'), startsWith('UID FETCH 101 ')]);
   });
 
   test(
@@ -419,7 +516,7 @@ void main() {
   });
 
   test('limits a sent date search to ASCII senders in batches', () async {
-    const range = 'UID SEARCH SENTSINCE 31-Dec-2026 SENTBEFORE 1-Jan-2027';
+    const range = 'UID SEARCH SENTSINCE 30-Dec-2026 SENTBEFORE 2-Jan-2027';
     final commands = <String>[];
     final session = await _searchSession((wire, reply) {
       commands.add(wire.trimRight());
@@ -485,6 +582,50 @@ Future<ImapSession> _downloadSession(
   }
   reply('$tag OK done\r\n');
 });
+
+/// Serves headers with the given Date values. Like a real server, it compares
+/// sent dates as written, without converting their time zones.
+Future<ImapMailboxSession> _datedSession(
+  List<String> commands,
+  Map<int, String> dates,
+) async {
+  MailHeader parse(String date) =>
+      MailHeader.parse(null, ascii.encode('Date: $date\r\n\r\n'));
+  bool found(String wire, String date) {
+    final header = parse(date);
+    final written = header.date?.add(
+      Duration(minutes: header.sentOffsetMinutes ?? 0),
+    );
+    DateTime? limit(String key) {
+      final value = RegExp('$key (\\S+)').firstMatch(wire)?[1];
+      return value == null
+          ? null
+          : parse('${value.replaceAll('-', ' ')} 00:00 +0000').date;
+    }
+
+    final since = limit('SENTSINCE');
+    final before = limit('SENTBEFORE');
+    return written == null ||
+        (since == null || !written.isBefore(since)) &&
+            (before == null || written.isBefore(before));
+  }
+
+  return ImapMailboxSession(
+    await _searchSession((wire, reply) {
+      final [tag, ...rest] = wire.trimRight().split(' ');
+      commands.add(rest.join(' '));
+      if (rest[1] == 'SEARCH') {
+        final uids = dates.keys.where((uid) => found(wire, dates[uid]!));
+        reply('* SEARCH ${uids.join(' ')}\r\n');
+      } else {
+        for (final uid in rest[2].split(',').map(int.parse)) {
+          reply(_literalReply(uid, 'Date: ${dates[uid]}\r\n\r\n'));
+        }
+      }
+      reply('$tag OK done\r\n');
+    }),
+  );
+}
 
 Future<ImapSession> _searchSession(
   void Function(String wire, void Function(String reply) respond) write, {

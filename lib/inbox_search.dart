@@ -18,11 +18,8 @@ String formatInboxDate(
   MailHeader header, {
   DateTime? now,
 }) {
-  final date = header.date;
-  if (date == null) return 'Date unavailable';
-  final sentDate = date.toUtc().add(
-    Duration(minutes: header.sentOffsetMinutes ?? 0),
-  );
+  final sentDate = header.date?.toLocal();
+  if (sentDate == null) return 'Date unavailable';
   final localizations = MaterialLocalizations.of(context);
   final monthDay = localizations.formatShortMonthDay(sentDate);
   return sentDate.year == (now ?? DateTime.now()).year

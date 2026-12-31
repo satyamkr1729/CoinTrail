@@ -14,7 +14,7 @@ Search **Email rules** by name to find a rule. Use **Edit** on a rule to open it
 
 ## Scan mailboxes and view transactions
 
-In **Email rules**, choose **Scan mailbox**, select a connected mailbox and an inclusive range of email sent dates, and start the scan. Cointrail shows its progress while applying your rules, then returns to **Transactions** and reports how many entries were added. Rules can assign a different transaction date from the email body. Entries outside the current date filter stay hidden until you change it. Repeating a scan preserves existing entries and saves any missing matches.
+In **Email rules**, choose **Scan mailbox**, select a connected mailbox and an inclusive range of email sent dates in the device's time zone, and start the scan. Cointrail shows its progress while applying your rules, then returns to **Transactions** and reports how many entries were added. Rules can assign a different transaction date from the email body. Entries outside the current date filter stay hidden until you change it. Repeating a scan preserves existing entries and saves any missing matches.
 
 **Transactions** is the home screen. Filter it by date with **Current month** (the default), **Last month**, **Current year**, or **Date range**, and by type with **All**, **Credit**, or **Debit**. You can also search by description or merchant. The **Money in** and **Total Spends** cards follow only the date filter. Entries are grouped by device-local date, and the total beside each date sums its listed debits. Amounts are stored as exact hundredths and displayed to two decimal places.
 

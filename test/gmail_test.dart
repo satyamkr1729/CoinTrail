@@ -11,6 +11,8 @@ import 'package:cointrail/workspace.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
+import 'sent_date.dart';
+
 void main() {
   test(
     'collects Gmail inbox pages without trusting the estimated count',
@@ -35,10 +37,22 @@ void main() {
   );
 
   test('search verifies sender, subject, and sent date from headers', () async {
+    final midnight = DateTime(2026, 1, 2);
+    final nextMidnight = DateTime(2026, 1, 3);
+    const second = Duration(seconds: 1);
+    final dates = {
+      'different-sender': sentDate(midnight, 0),
+      for (final offset in sentOffsets) ...{
+        'before$offset': sentDate(midnight.subtract(second), offset),
+        'first$offset': sentDate(midnight, offset),
+        'last$offset': sentDate(nextMidnight.subtract(second), offset),
+        'after$offset': sentDate(nextMidnight, offset),
+      },
+    };
     final api = _GmailApi((uri, _) {
       if (uri.pathSegments.last == 'messages') {
         expect(uri.queryParameters['q'], '{from:bank@example.org}');
-        return _ok(_listing(['match', 'different-sender', 'different-date']));
+        return _ok(_listing(dates.keys.toList()));
       }
       expect(uri.queryParameters['format'], 'metadata');
       final id = uri.pathSegments.last;
@@ -48,9 +62,7 @@ void main() {
           sender: id == 'different-sender'
               ? 'else@example.org'
               : 'bank@example.org',
-          date: id == 'different-date'
-              ? '3 Jan 2026 09:00:00 +0530'
-              : '2 Jan 2026 00:30:00 +0530',
+          date: dates[id]!,
         ),
       );
     });
@@ -62,13 +74,15 @@ void main() {
         MailboxQuery(
           senders: const {'bank@example.org'},
           subject: 'PAYMENT',
-          start: DateTime(2026, 1, 2),
-          end: DateTime(2026, 1, 2),
+          start: midnight,
+          end: midnight,
         ),
       ),
-      ['match'],
+      unorderedEquals([
+        for (final offset in sentOffsets) ...['first$offset', 'last$offset'],
+      ]),
     );
-    expect(api.batches, [3]);
+    expect(api.batches, [dates.length]);
   });
 
   test(

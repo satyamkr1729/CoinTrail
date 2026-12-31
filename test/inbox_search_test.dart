@@ -3,26 +3,25 @@ import 'package:cointrail/mail_content.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'sent_date.dart';
+
 void main() {
-  testWidgets('shows the sent day and includes a year only when needed', (
+  testWidgets('shows the device-local sent day and a year only when needed', (
     tester,
   ) async {
     final now = DateTime(2026, 1, 2);
-    final boundary = DateTime.utc(2025, 12, 31, 23, 30);
     final headers = [
-      MailHeader(
-        id: '1',
-        sender: 'sender@example.test',
-        subject: 'East of UTC',
-        date: boundary,
-        sentOffsetMinutes: 60,
-      ),
-      MailHeader(
-        id: '2',
-        sender: 'sender@example.test',
-        subject: 'Unknown offset',
-        date: boundary,
-      ),
+      for (final date in [
+        DateTime(2025, 12, 31, 23, 59, 59),
+        DateTime(2026, 1, 1),
+      ])
+        for (final offset in [...sentOffsets, null])
+          MailHeader(
+            sender: 'sender@example.test',
+            subject: 'Near midnight',
+            date: date.toUtc(),
+            sentOffsetMinutes: offset,
+          ),
       const MailHeader(
         id: '3',
         sender: 'sender@example.test',
@@ -42,8 +41,8 @@ void main() {
       ),
     );
 
-    expect(find.text('Jan 1'), findsOneWidget);
-    expect(find.text('Dec 31, 2025'), findsOneWidget);
+    expect(find.text('Jan 1'), findsNWidgets(4));
+    expect(find.text('Dec 31, 2025'), findsNWidgets(4));
     expect(find.text('Date unavailable'), findsOneWidget);
   });
 

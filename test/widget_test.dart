@@ -1206,7 +1206,7 @@ void main() {
           (command) => command.contains('SENTSINCE'),
         ),
         [
-          'UID SEARCH SENTSINCE 1-Jun-2025 SENTBEFORE 3-Jun-2025 '
+          'UID SEARCH SENTSINCE 31-May-2025 SENTBEFORE 4-Jun-2025 '
               'FROM "alerts@harborbank.example"',
         ],
       );

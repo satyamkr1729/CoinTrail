@@ -90,6 +90,7 @@ class MailboxQuery {
   bool get isEmpty =>
       senders.isEmpty && subject.isEmpty && start == null && end == null;
 
+  /// Counts [start] and [end] as whole days in the device's time zone.
   bool matches(MailHeader header) {
     if (senders.isNotEmpty && !senders.contains(header.sender)) return false;
     if (!header.subject.toLowerCase().contains(subject.toLowerCase())) {
@@ -98,16 +99,12 @@ class MailboxQuery {
     final first = start;
     final last = end;
     if (first == null && last == null) return true;
-    final sentAt = header.date;
-    if (sentAt == null) return false;
-    final sent = sentAt.toUtc().add(
-      Duration(minutes: header.sentOffsetMinutes ?? 0),
-    );
-    final date = DateTime.utc(sent.year, sent.month, sent.day);
+    final sent = header.date;
+    if (sent == null) return false;
     return (first == null ||
-            !date.isBefore(DateTime.utc(first.year, first.month, first.day))) &&
+            !sent.isBefore(DateTime(first.year, first.month, first.day))) &&
         (last == null ||
-            !date.isAfter(DateTime.utc(last.year, last.month, last.day)));
+            sent.isBefore(DateTime(last.year, last.month, last.day + 1)));
   }
 }
 
