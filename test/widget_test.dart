@@ -158,7 +158,11 @@ void main() {
     await tester.pumpWidget(const MyApp());
     await tester.pumpAndSettle();
     await tap(find.text('Corner Market'));
-    expect(find.text('Transaction details'), findsOneWidget);
+    final edit = find.byTooltip('Edit transaction');
+    expect(find.text('Original Email'), findsNothing);
+    expect(find.text('Delete transaction'), findsNothing);
+    await tap(edit);
+    expect(find.text('Edit Transaction'), findsOneWidget);
     expect(find.text('Original Email'), findsNothing);
     expect(find.text('Delete transaction'), findsOneWidget);
     expect(
@@ -179,6 +183,10 @@ void main() {
     await tap(save);
     expect(stored[hash]?['description'], 'Weekly groceries');
     expect(stored[hash]?['paymentMode'], 'cash');
+    expect(edit, findsOneWidget);
+    expect(find.text('Weekly groceries'), findsOneWidget);
+    expect(find.text('Cash'), findsOneWidget);
+    await tap(find.byType(BackButton));
 
     await tester.longPress(find.text('Weekly groceries'));
     await tester.pumpAndSettle();
@@ -195,6 +203,7 @@ void main() {
     await tap(find.byTooltip('Cancel'));
 
     await tap(find.text('Weekly groceries'));
+    await tap(edit);
     await tap(find.text('Delete transaction'));
     expect(
       find.text('Remove the 18.40 transaction for Corner Market?'),
@@ -202,6 +211,7 @@ void main() {
     );
     await tap(find.widgetWithText(FilledButton, 'Delete'));
     expect(stored.keys, ['receipt']);
+    expect(find.text('Transactions'), findsOneWidget);
     expect(find.text('Weekly groceries'), findsNothing);
   });
 
@@ -329,6 +339,9 @@ void main() {
 
     await tester.tap(find.text('Not Available'));
     await tester.pumpAndSettle();
+    final edit = find.byTooltip('Edit transaction');
+    await tester.tap(edit);
+    await tester.pumpAndSettle();
     final mode = find.byType(DropdownButtonFormField<PaymentMode>);
     expect(
       find.descendant(of: mode, matching: find.text('Others')),
@@ -447,8 +460,15 @@ void main() {
     expect(categoryLogs, everyElement(contains('"categoryChanged":true')));
     expect(logs.join('\n'), isNot(contains('daily_consumables')));
     expect(logs.join('\n'), isNot(contains('Daily Consumables')));
+    expect(edit, findsOneWidget);
+    expect(find.text('Books for class'), findsOneWidget);
+    await tester.tap(find.byType(BackButton));
+    await tester.pumpAndSettle();
+    expect(find.text('Transactions'), findsOneWidget);
     expect(find.text('Books for class'), findsOneWidget);
     await tester.tap(find.text('Books for class'));
+    await tester.pumpAndSettle();
+    await tester.tap(edit);
     await tester.pumpAndSettle();
     expect(body, findsNothing);
     expect(bodyReads, 1);
@@ -475,7 +495,7 @@ void main() {
     expect(failureLog, isNot(contains('Private transaction information')));
     expect(logs.join('\n'), isNot(contains('receipt-to-delete')));
     expect(transactions, hasLength(2));
-    expect(find.text('Transaction details'), findsOneWidget);
+    expect(find.text('Edit Transaction'), findsOneWidget);
 
     failDelete = false;
     await tester.tap(delete);
@@ -483,6 +503,7 @@ void main() {
     await tester.tap(find.text('Delete'));
     await tester.pumpAndSettle();
     expect(transactions.keys, ['other-receipt']);
+    expect(find.text('Transactions'), findsOneWidget);
     expect(logs, contains(startsWith('Cointrail INFO transaction.deleted')));
     expect(find.text('Books for class'), findsNothing);
     expect(find.text('Grocer'), findsOneWidget);
@@ -511,7 +532,7 @@ void main() {
     expect(find.text('Email body unavailable.'), findsOneWidget);
   });
 
-  testWidgets('Retries and applies a category to the selected transactions', (
+  testWidgets('Retries category changes from the selection and view page', (
     tester,
   ) async {
     tester.view
@@ -548,6 +569,7 @@ void main() {
     };
     final stored = original.map((hash, row) => MapEntry(hash, Map.of(row)));
     final writes = <Map<String, Object?>>[];
+    var failWrite = true;
     final messenger =
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
     messenger.setMockMethodCallHandler(CointrailStore.channel, (call) async {
@@ -559,7 +581,7 @@ void main() {
         case 'updateTransactionCategories':
           final fields = (call.arguments as Map).cast<String, Object?>();
           writes.add(fields);
-          if (writes.length == 1) {
+          if (failWrite) {
             throw PlatformException(code: 'storage_error');
           }
           for (final hash in fields['hashes'] as List) {
@@ -615,12 +637,15 @@ void main() {
       );
     }
     expect(
-      find.textContaining('category could not be changed. Try again.'),
+      find.text(
+        'The selected transactions’ category could not be changed. Try again.',
+      ),
       findsOneWidget,
     );
 
     await tester.pump(const Duration(seconds: 5));
     await tester.pumpAndSettle();
+    failWrite = false;
     await chooseGroceries();
 
     expect(writes, hasLength(2));
@@ -637,6 +662,57 @@ void main() {
     }
     expect(stored[unselected], original[unselected]);
     expect(inRow(unselected, find.text('Others')), findsOneWidget);
+
+    failWrite = true;
+    writes.clear();
+    final beforeView = stored.map((hash, row) => MapEntry(hash, Map.of(row)));
+    final viewCategory = find.byType(DropdownButton<TransactionCategory>);
+    TransactionCategory? shownCategory() =>
+        tester.widget<DropdownButton<TransactionCategory>>(viewCategory).value;
+    Future<void> chooseShopping() async {
+      await tester.tap(viewCategory);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Shopping').hitTestable());
+      await tester.pumpAndSettle();
+    }
+
+    await tester.tap(row(unselected));
+    await tester.pumpAndSettle();
+    expect(shownCategory(), TransactionCategory.others);
+    await chooseShopping();
+
+    const viewWrite = {
+      'hashes': [unselected],
+      'category': 'shopping',
+    };
+    expect(writes, [viewWrite]);
+    expect(stored, beforeView);
+    expect(shownCategory(), TransactionCategory.others);
+    expect(
+      find.text('The transaction’s category could not be changed. Try again.'),
+      findsOneWidget,
+    );
+
+    await tester.pump(const Duration(seconds: 5));
+    await tester.pumpAndSettle();
+    failWrite = false;
+    await chooseShopping();
+    expect(writes, [viewWrite, viewWrite]);
+    expect(stored, {
+      ...beforeView,
+      unselected: {...original[unselected]!, 'category': 'shopping'},
+    });
+    expect(shownCategory(), TransactionCategory.shopping);
+    expect(find.byTooltip('Edit transaction'), findsOneWidget);
+    expect(find.text('Edit Transaction'), findsNothing);
+
+    await tester.tap(find.byType(BackButton));
+    await tester.pumpAndSettle();
+    expect(find.text('Transactions'), findsOneWidget);
+    expect(inRow(unselected, find.text('Shopping')), findsOneWidget);
+    for (final hash in selected) {
+      expect(inRow(hash, find.text('Groceries')), findsOneWidget);
+    }
   });
 
   testWidgets('Closes the dialog and menu on Back before the selection', (

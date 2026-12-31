@@ -28,7 +28,7 @@ class PaymentModeField extends StatelessWidget {
             )
           : null,
       floatingLabelAlignment: pill ? FloatingLabelAlignment.center : null,
-      prefixIcon: Icon(_icon(mode), size: 20),
+      prefixIcon: Icon(paymentModeIcon(mode), size: 20),
       prefixIconConstraints: compact
           ? const BoxConstraints(minWidth: 36, minHeight: 48)
           : null,
@@ -42,7 +42,7 @@ class PaymentModeField extends StatelessWidget {
           value: option,
           child: Row(
             children: [
-              Icon(_icon(option), size: 20),
+              Icon(paymentModeIcon(option), size: 20),
               const SizedBox(width: 8),
               Flexible(child: Text(option.label)),
             ],
@@ -57,7 +57,7 @@ class PaymentModeField extends StatelessWidget {
   );
 }
 
-IconData _icon(PaymentMode mode) => switch (mode) {
+IconData paymentModeIcon(PaymentMode mode) => switch (mode) {
   PaymentMode.upi => Icons.qr_code_scanner,
   PaymentMode.upiRupay => Icons.contactless_outlined,
   PaymentMode.creditCard => Icons.credit_card_outlined,

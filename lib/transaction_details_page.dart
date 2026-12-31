@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'app_log.dart';
 import 'category_icon.dart';
+import 'original_email.dart';
 import 'payment_mode.dart';
 import 'payment_mode_field.dart';
 import 'rules.dart';
@@ -43,7 +44,6 @@ class _TransactionDetailsPageState extends State<TransactionDetailsPage> {
   late final TextEditingController _merchant;
   late final TextEditingController _amount;
   late final TextEditingController _instrument;
-  Future<String?>? _emailBody;
   late DateTime _date;
   late PaymentMode _paymentMode;
   late TransactionDirection _direction;
@@ -51,7 +51,6 @@ class _TransactionDetailsPageState extends State<TransactionDetailsPage> {
   bool _working = false;
   bool _confirmingDiscard = false;
   bool _saveFailed = false;
-  bool _showOriginalEmail = false;
 
   SavedTransaction get _original => widget.transaction;
   bool get _adding => widget.onDelete == null;
@@ -259,14 +258,6 @@ class _TransactionDetailsPageState extends State<TransactionDetailsPage> {
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
-    const emailLabelStyle = TextStyle(fontWeight: FontWeight.w600);
-    final emailValueStyle = TextStyle(
-      color: theme.colorScheme.onSurfaceVariant,
-    );
-    const emailShape = RoundedRectangleBorder(
-      borderRadius: BorderRadius.all(Radius.circular(14)),
-    );
-    final emailSurface = theme.colorScheme.surfaceContainer;
     final categories = TransactionCategory.forDirection(_direction);
     final localizations = MaterialLocalizations.of(context);
     final date = _date.toLocal();
@@ -283,7 +274,7 @@ class _TransactionDetailsPageState extends State<TransactionDetailsPage> {
       child: Scaffold(
         appBar: AppBar(
           leading: BackButton(onPressed: _requestClose),
-          title: Text(_adding ? 'Add transaction' : 'Transaction details'),
+          title: Text(_adding ? 'Add transaction' : 'Edit Transaction'),
         ),
         body: Center(
           child: ConstrainedBox(
@@ -431,64 +422,9 @@ class _TransactionDetailsPageState extends State<TransactionDetailsPage> {
                   ),
                   if (widget.readEmailBody case final readEmailBody?) ...[
                     const SizedBox(height: 20),
-                    ExpansionTile(
-                      title: const Text('Original Email'),
-                      backgroundColor: emailSurface,
-                      collapsedBackgroundColor: emailSurface,
-                      shape: emailShape,
-                      collapsedShape: emailShape,
-                      clipBehavior: Clip.antiAlias,
-                      tilePadding: const EdgeInsets.symmetric(horizontal: 16),
-                      childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
-                      expandedCrossAxisAlignment: CrossAxisAlignment.stretch,
-                      initiallyExpanded: _showOriginalEmail,
-                      onExpansionChanged: (expanded) =>
-                          _showOriginalEmail = expanded,
-                      children: [
-                        SelectableText.rich(
-                          TextSpan(
-                            children: [
-                              const TextSpan(
-                                text: 'Sender: ',
-                                style: emailLabelStyle,
-                              ),
-                              TextSpan(
-                                text: _original.sender.isEmpty
-                                    ? 'Unknown sender'
-                                    : _original.sender,
-                                style: emailValueStyle,
-                              ),
-                            ],
-                          ),
-                        ),
-                        SelectableText.rich(
-                          TextSpan(
-                            children: [
-                              const TextSpan(
-                                text: 'Subject: ',
-                                style: emailLabelStyle,
-                              ),
-                              TextSpan(
-                                text: _original.subject.isEmpty
-                                    ? '(No subject)'
-                                    : _original.subject,
-                                style: emailValueStyle,
-                              ),
-                            ],
-                          ),
-                        ),
-                        const SizedBox(height: 16),
-                        const SelectableText(
-                          'Message Body:',
-                          style: emailLabelStyle,
-                        ),
-                        const SizedBox(height: 16),
-                        _OriginalEmailBody(
-                          load: () => _emailBody ??= Future<String?>.sync(
-                            readEmailBody,
-                          ),
-                        ),
-                      ],
+                    OriginalEmail(
+                      transaction: _original,
+                      readBody: readEmailBody,
                     ),
                   ],
                 ],
@@ -545,49 +481,4 @@ class _TransactionDetailsPageState extends State<TransactionDetailsPage> {
       ),
     );
   }
-}
-
-class _OriginalEmailBody extends StatefulWidget {
-  const _OriginalEmailBody({required this.load});
-
-  final Future<String?> Function() load;
-
-  @override
-  State<_OriginalEmailBody> createState() => _OriginalEmailBodyState();
-}
-
-class _OriginalEmailBodyState extends State<_OriginalEmailBody> {
-  late final Future<String?> _body;
-
-  @override
-  void initState() {
-    super.initState();
-    _body = widget.load();
-  }
-
-  @override
-  Widget build(BuildContext context) => FutureBuilder<String?>(
-    future: _body,
-    builder: (context, state) {
-      if (state.connectionState != ConnectionState.done) {
-        return const LinearProgressIndicator(
-          semanticsLabel: 'Loading email body',
-        );
-      }
-      if (state.hasError) {
-        return const Text('Email body could not be loaded.');
-      }
-      final body = state.data;
-      if (body == null) {
-        return const Text('Email body unavailable.');
-      }
-      if (body.trim().isEmpty) {
-        return const Text('This message has no readable text.');
-      }
-      return SelectableText(
-        body,
-        style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant),
-      );
-    },
-  );
 }

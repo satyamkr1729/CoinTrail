@@ -83,7 +83,7 @@ class TransactionFilter {
 }
 
 // Match the debit and credit colors used by Android transaction notifications.
-Color _directionColor(BuildContext context, TransactionDirection direction) {
+Color directionColor(BuildContext context, TransactionDirection direction) {
   final isLight = Theme.of(context).brightness == Brightness.light;
   return switch (direction) {
     TransactionDirection.debit =>
@@ -451,7 +451,7 @@ class _TransactionsViewState extends State<TransactionsView> {
                       child: _SummaryCard(
                         label: 'Money in',
                         amount: _total(inPeriod, TransactionDirection.credit),
-                        color: _directionColor(
+                        color: directionColor(
                           context,
                           TransactionDirection.credit,
                         ),
@@ -462,7 +462,7 @@ class _TransactionsViewState extends State<TransactionsView> {
                       child: _SummaryCard(
                         label: 'Total Spends',
                         amount: _total(inPeriod, TransactionDirection.debit),
-                        color: _directionColor(
+                        color: directionColor(
                           context,
                           TransactionDirection.debit,
                         ),
@@ -741,7 +741,7 @@ class _TransactionDay extends StatelessWidget {
                         amount,
                         semanticsLabel: 'Daily expenditure $amount',
                         style: theme.textTheme.titleSmall?.copyWith(
-                          color: _directionColor(
+                          color: directionColor(
                             context,
                             TransactionDirection.debit,
                           ),
@@ -898,7 +898,7 @@ class _TransactionCard extends StatelessWidget {
             child: Text(
               transaction.values.amount,
               style: theme.textTheme.titleMedium?.copyWith(
-                color: _directionColor(context, transaction.direction),
+                color: directionColor(context, transaction.direction),
                 fontSize: 16,
                 fontWeight: FontWeight.w700,
               ),

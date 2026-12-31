@@ -23,6 +23,7 @@ import 'rules.dart';
 import 'search_field.dart';
 import 'transaction_category.dart';
 import 'transaction_details_page.dart';
+import 'transaction_view_page.dart';
 import 'transactions_view.dart';
 import 'workspace.dart';
 
@@ -1314,15 +1315,18 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
       );
 
   void _openTransaction(SavedTransaction transaction) {
+    AppLog.debug('transaction.view_opened', {'manual': transaction.isManual});
     Navigator.of(context).push<void>(
       MaterialPageRoute(
-        builder: (_) => TransactionDetailsPage(
+        builder: (_) => TransactionViewPage(
           transaction: transaction,
           readEmailBody: transaction.isManual
               ? null
               : () => widget.store.readTransactionEmailBody(transaction.hash),
-          onSave: (updated) => _saveTransactionEdits(transaction, updated),
-          onDelete: () => _deleteTransactions([transaction]),
+          onChangeCategory: (transaction, category) =>
+              _changeTransactionCategories([transaction], category),
+          onSave: _saveTransactionEdits,
+          onDelete: (transaction) => _deleteTransactions([transaction]),
         ),
       ),
     );
@@ -1368,7 +1372,9 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
         for (final item in _transactions)
           hashes.contains(item.hash) ? item.copyWith(category: category) : item,
       ],
-      errorMessage: 'The selected transactions’ category could not be changed. Try again.',
+      errorMessage: hashes.length == 1
+          ? 'The transaction’s category could not be changed. Try again.'
+          : 'The selected transactions’ category could not be changed. Try again.',
     );
   }
 
