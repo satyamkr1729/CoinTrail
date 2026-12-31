@@ -567,6 +567,204 @@ void main() {
       contains(startsWith('UID SEARCH SENTSINCE')),
     );
   });
+
+  testWidgets('Reloads every mailbox and can retry after a failure', (
+    tester,
+  ) async {
+    final logs = <String>[];
+    final previousDebugPrint = debugPrint;
+    debugPrint = (message, {wrapWidth}) => logs.add(message ?? '');
+    addTearDown(() => debugPrint = previousDebugPrint);
+    final workspace = _TestWorkspace(const [_primary, _secondary]);
+    await workspace.start(tester, android: true);
+    expect(workspace.forcedSyncs, 0);
+
+    var reload = workspace.holdSync();
+    await tester.tap(_reloadAll);
+    await tester.pump();
+    expect(workspace.requestedMailboxes, [null, null]);
+    expect(workspace.forcedSyncs, 1);
+    expect(_reloadAllProgress, findsOneWidget);
+    expect(_reloadAll, findsNothing);
+
+    reload.complete({'failures': <String>[]});
+    await tester.pumpAndSettle();
+    expect(find.text('Sync completed'), findsOneWidget);
+    expect(_reloadAllProgress, findsNothing);
+    await _dismissNotice(tester);
+
+    const failure = 'Mail sync delayed.';
+    reload = workspace.holdSync();
+    await tester.tap(_reloadAll);
+    await tester.pump();
+    reload.complete({
+      'failures': [failure],
+    });
+    await tester.pumpAndSettle();
+    expect(find.text(failure), findsOneWidget);
+    expect(_reloadAllProgress, findsNothing);
+    await _dismissNotice(tester);
+    expect(find.byType(SnackBar), findsNothing);
+
+    await tester.tap(_reloadAll);
+    await tester.pumpAndSettle();
+    expect(find.text('Sync completed'), findsOneWidget);
+    expect(workspace.forcedSyncs, 3);
+
+    Iterable<String> logged(String event) =>
+        logs.where((line) => line.startsWith('Cointrail $event '));
+    expect(logged('DEBUG sync.reload_requested'), hasLength(3));
+    expect(logged('INFO sync.reload_completed'), hasLength(2));
+    expect(
+      logged('INFO sync.reload_completed'),
+      everyElement(contains('"elapsedMs":')),
+    );
+    expect(logged('ERROR sync.reload_failed'), hasLength(1));
+    for (final account in const [_primary, _secondary]) {
+      expect(logs.join('\n'), isNot(contains(account.username)));
+    }
+  });
+
+  testWidgets('Reloading every mailbox needs a connected mailbox', (
+    tester,
+  ) async {
+    final workspace = _TestWorkspace(const []);
+    await workspace.start(tester, android: true);
+    expect(tester.widget<IconButton>(_reloadAll).onPressed, isNull);
+  });
+
+  testWidgets('Reloading every mailbox joins an automatic sync', (
+    tester,
+  ) async {
+    final workspace = _TestWorkspace(const [_primary]);
+    final sync = workspace.holdSync();
+    await workspace.start(tester, android: true);
+    expect(workspace.requestedMailboxes, [null]);
+    expect(_reloadAllProgress, findsNothing);
+
+    await tester.tap(_reloadAll);
+    await tester.pump();
+    expect(_reloadAllProgress, findsOneWidget);
+    sync.complete({'failures': <String>[]});
+    await tester.pumpAndSettle();
+    expect(workspace.requestedMailboxes, [null]);
+    expect(find.text('Sync completed'), findsOneWidget);
+    expect(_reloadAllProgress, findsNothing);
+  });
+
+  testWidgets('Reloading every mailbox waits for a mailbox reload', (
+    tester,
+  ) async {
+    final workspace = _TestWorkspace(const [_primary, _secondary]);
+    await workspace.start(tester, android: true);
+    await _openMenuItem(tester, 'Mailboxes');
+    final reload = workspace.holdReload();
+    await tester.tap(_action(_secondary, 'Reload mailbox'));
+    await tester.pump();
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+
+    await tester.tap(_reloadAll);
+    await tester.pump();
+    expect(_reloadAllProgress, findsOneWidget);
+    expect(workspace.requestedMailboxes, [null, _secondary.id]);
+
+    reload.complete({'failures': <String>[]});
+    await tester.pumpAndSettle();
+    expect(workspace.requestedMailboxes, [null, _secondary.id, null]);
+    expect(workspace.forcedSyncs, 1);
+    expect(_reloadAllProgress, findsNothing);
+  });
+
+  testWidgets('A mailbox reload waits for every mailbox to reload', (
+    tester,
+  ) async {
+    final workspace = _TestWorkspace(const [_primary, _secondary]);
+    await workspace.start(tester, android: true);
+    final reload = workspace.holdSync();
+    await tester.tap(_reloadAll);
+    await tester.pump();
+    await tester.tap(find.byTooltip('App menu'));
+    await _finishNavigation(tester);
+    await tester.tap(find.text('Mailboxes'));
+    await _finishNavigation(tester);
+
+    await tester.tap(_action(_primary, 'Reload mailbox'));
+    await tester.pump();
+    expect(_reloadProgress, findsOneWidget);
+    expect(workspace.requestedMailboxes, [null, null]);
+
+    reload.complete({'failures': <String>[]});
+    await tester.pumpAndSettle();
+    expect(workspace.requestedMailboxes, [null, null, _primary.id]);
+    expect(_reloadProgress, findsNothing);
+  });
+
+  for (final android in [false, true]) {
+    testWidgets('Reloading reports a mailbox to reconnect '
+        '${android ? 'on Android' : 'in the app'}', (tester) async {
+      final workspace = _TestWorkspace(const [_primary, _outlook]);
+      final server = OutlookServer();
+      const store = CointrailStore();
+      await store.saveCursor(_outlook.id, server.checkpoint);
+      await store.setReconnectRequired(_primary.id);
+      await workspace.start(
+        tester,
+        android: android,
+        outlookTransport: server.request,
+      );
+      await tester.tap(_reloadAll);
+      await tester.pumpAndSettle();
+      final notice = find.widgetWithText(
+        SnackBar,
+        'Sync incomplete. Reconnect the mailbox and try again.',
+      );
+      expect(notice, findsOneWidget);
+      await _dismissNotice(tester);
+      expect(find.byType(SnackBar), findsNothing);
+    });
+  }
+
+  testWidgets('Reloading IMAP in the app asks for an email rule', (
+    tester,
+  ) async {
+    final workspace = _TestWorkspace(const [_primary]);
+    await workspace.start(tester);
+    const notice = 'Add an email rule to sync IMAP mailboxes.';
+    await tester.tap(_reloadAll);
+    await tester.pumpAndSettle();
+    expect(find.text(notice), findsOneWidget);
+    expect(workspace.commands, isEmpty);
+    await _dismissNotice(tester);
+    expect(find.byType(SnackBar), findsNothing);
+  });
+
+  testWidgets(
+    'Reloading in the app reports skipped IMAP and failed mailboxes',
+    (tester) async {
+      final workspace = _TestWorkspace(const [_primary, _outlook]);
+      final server = OutlookServer();
+      await const CointrailStore().saveCursor(_outlook.id, server.checkpoint);
+      await workspace.start(tester, outlookTransport: server.request);
+      server.requests.clear();
+      await tester.tap(_reloadAll);
+      await tester.pumpAndSettle();
+      expect(server.requests, ['delta 0']);
+      expect(workspace.commands, isEmpty);
+      expect(
+        find.text('Add an email rule to sync IMAP mailboxes.'),
+        findsOneWidget,
+      );
+      await _dismissNotice(tester);
+
+      server.statuses['delta 0'] = 400;
+      await tester.tap(_reloadAll);
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Import delayed for'), findsOneWidget);
+      await _dismissNotice(tester);
+      expect(find.byType(SnackBar), findsNothing);
+    },
+  );
 }
 
 Finder _cardFor(MailboxAccount account) =>
@@ -583,6 +781,16 @@ final _reloadProgress = find.byWidgetPredicate(
   (widget) =>
       widget is CircularProgressIndicator &&
       widget.semanticsLabel == 'Reloading mailbox',
+);
+
+final _reloadAll = find.byWidgetPredicate(
+  (widget) => widget is IconButton && widget.tooltip == 'Reload all mailboxes',
+);
+
+final _reloadAllProgress = find.byWidgetPredicate(
+  (widget) =>
+      widget is CircularProgressIndicator &&
+      widget.semanticsLabel == 'Reloading all mailboxes',
 );
 
 Finder _action(MailboxAccount account, String tooltip) => find.descendant(
@@ -624,6 +832,11 @@ Future<void> _finishNavigation(WidgetTester tester) async {
   await tester.pump();
   await tester.pump(const Duration(milliseconds: 400));
   await tester.pump();
+}
+
+Future<void> _dismissNotice(WidgetTester tester) async {
+  await tester.pump(const Duration(seconds: 5));
+  await tester.pumpAndSettle();
 }
 
 Future<void> _reloadWithMessageParsing(
@@ -713,6 +926,12 @@ class _TestWorkspace {
               _pendingReload = null;
               return pending.future;
             }
+          } else {
+            if (call.arguments['force'] == true) forcedSyncs++;
+            if (_pendingSync case final pending?) {
+              _pendingSync = null;
+              return pending.future;
+            }
           }
           return {'failures': <String>[]};
         case 'schedule' ||
@@ -730,9 +949,11 @@ class _TestWorkspace {
   final messages = <String, Map<int, String>>{};
   final removedPasswords = <String>[];
   final requestedMailboxes = <String?>[];
+  var forcedSyncs = 0;
   var insertAttempts = 0;
   final _cache = InboxCache(const CointrailStore(), shared: true);
   Completer<Map<String, Object>>? _pendingReload;
+  Completer<Map<String, Object>>? _pendingSync;
 
   Future<void> start(
     WidgetTester tester, {
@@ -758,6 +979,10 @@ class _TestWorkspace {
 
   Completer<Map<String, Object>> holdReload() =>
       _pendingReload = Completer<Map<String, Object>>();
+
+  /// Delays the next request that covers every mailbox.
+  Completer<Map<String, Object>> holdSync() =>
+      _pendingSync = Completer<Map<String, Object>>();
 
   Future<ImapSession> _openSession(
     MailboxAccount account,

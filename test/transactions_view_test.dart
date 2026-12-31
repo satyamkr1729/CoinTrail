@@ -6,6 +6,7 @@ import 'package:cointrail/transaction_category.dart';
 import 'package:cointrail/transaction_details_page.dart';
 import 'package:cointrail/transactions_view.dart';
 import 'package:cointrail/workspace.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart' show SystemChannels;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
@@ -106,6 +107,69 @@ Future<void> _enterDateRange(
 Future<void> _search(WidgetTester tester, String query) async {
   await tester.enterText(find.byType(TextField), query);
   await tester.pumpAndSettle();
+}
+
+ScrollPosition _scrollPosition(WidgetTester tester) => tester
+    .state<ScrollableState>(
+      find.descendant(
+        of: find.byType(CustomScrollView),
+        matching: find.byType(Scrollable),
+      ),
+    )
+    .position;
+
+Finder _dayRow(String date) =>
+    find.ancestor(of: find.text(date), matching: find.byType(ColoredBox)).first;
+
+/// Checks the row's geometry, semantics and the pixels already on screen, so a
+/// row that moved without repainting fails.
+Future<void> _expectDayRow(WidgetTester tester, String date, Rect rect) async {
+  final row = _dayRow(date);
+  expect(tester.getRect(row), rectMoreOrLessEquals(rect));
+
+  final text = find.text(date);
+  SemanticsNode? node = tester.getSemantics(text);
+  var bounds = node.rect;
+  while (node != null) {
+    bounds = MatrixUtils.transformRect(
+      node.transform ?? Matrix4.identity(),
+      bounds,
+    );
+    node = node.parent;
+  }
+  final viewport = tester.getRect(find.byType(CustomScrollView));
+  expect(
+    bounds,
+    rectMoreOrLessEquals(tester.getRect(text).intersect(viewport)),
+  );
+
+  final screen = tester.renderObject<RenderRepaintBoundary>(
+    find.byType(RepaintBoundary).first,
+  );
+  final (width, pixels) = (await tester.runAsync(() async {
+    final image = await screen.toImage();
+    final data = (await image.toByteData())!;
+    image.dispose();
+    return (image.width, data);
+  }))!;
+  Color pixel(Offset point) {
+    final offset = 4 * (point.dy.floor() * width + point.dx.floor());
+    return Color.fromARGB(
+      pixels.getUint8(offset + 3),
+      pixels.getUint8(offset),
+      pixels.getUint8(offset + 1),
+      pixels.getUint8(offset + 2),
+    );
+  }
+
+  final background = Theme.of(tester.element(row)).scaffoldBackgroundColor;
+  for (final x in [rect.left + 1, rect.center.dx, rect.right - 1]) {
+    expect(pixel(Offset(x, rect.center.dy)), isSameColorAs(background));
+  }
+  expect(
+    pixel(tester.getRect(text).centerLeft + const Offset(5, 0)),
+    isNot(isSameColorAs(background)),
+  );
 }
 
 Future<void> _goBack(WidgetTester tester) async {
@@ -786,7 +850,7 @@ void main() {
     expect(tester.widget<Checkbox>(find.byType(Checkbox)).value, isTrue);
   });
 
-  testWidgets('Keeps the header and selection pill fixed while scrolling', (
+  testWidgets('Fixes only the search box and selection pill while scrolling', (
     tester,
   ) async {
     await _pumpView(tester, [
@@ -798,38 +862,189 @@ void main() {
     final pill = tester.getRect(_selectionPill);
     expect(pill.center.dx, 400);
     expect(pill.bottom, 584);
-    final header = [
-      find.text('Transactions'),
+    final search = tester.getRect(find.byType(TextField));
+    final scrolling = [
       find.text('Connect mailbox'),
-      find.byType(TextField),
       find.byTooltip('Filter by date'),
       find.byTooltip('Filter by type'),
+      find.byTooltip('Add transaction'),
+      find.text('Money in'),
+      find.text('Total Spends'),
     ];
-    final headerRects = header.map(tester.getRect).toList();
-    final summaryTop = tester.getTopLeft(find.text('Money in')).dy;
+    List<double> tops() =>
+        scrolling.map((finder) => tester.getTopLeft(finder).dy).toList();
+    final initialTops = tops();
+    expect(initialTops, everyElement(greaterThan(search.bottom)));
 
-    await tester.drag(find.byType(ListView), const Offset(0, -40));
+    await tester.drag(find.byType(CustomScrollView), const Offset(0, -40));
     await tester.pumpAndSettle();
-    expect(tester.getTopLeft(find.text('Money in')).dy, lessThan(summaryTop));
-    final position = tester
-        .state<ScrollableState>(
-          find.descendant(
-            of: find.byType(ListView),
-            matching: find.byType(Scrollable),
-          ),
-        )
-        .position;
+    final moved = initialTops.first - tops().first;
+    expect(moved, greaterThan(0));
+    expect(tops(), initialTops.map((top) => top - moved));
+    final position = _scrollPosition(tester);
     while (position.extentAfter > 0) {
       position.jumpTo(position.maxScrollExtent);
       await tester.pumpAndSettle();
     }
 
-    expect(header.map(tester.getRect), headerRects);
+    for (final finder in scrolling) {
+      expect(finder, findsNothing);
+    }
+    expect(tester.getRect(find.byType(TextField)), search);
     expect(tester.getRect(_selectionPill), pill);
     expect(
       tester.getRect(find.byKey(const ValueKey('Shop 1'))).bottom,
       lessThanOrEqualTo(pill.top),
     );
+  });
+
+  testWidgets('Pins each day until its last card has scrolled away', (
+    tester,
+  ) async {
+    final semantics = tester.ensureSemantics();
+    final opened = <String>[];
+    await _pumpView(tester, [
+      for (final day in [12, 11, 10])
+        for (var item = 1; item <= 5; item++)
+          _transaction('Shop $day-$item', DateTime(2026, 1, day, 20 - item), 1),
+    ], onOpen: (transaction) => opened.add(transaction.hash));
+    final position = _scrollPosition(tester);
+    final viewport = tester.getRect(find.byType(CustomScrollView));
+    final search = tester.getRect(find.byType(TextField));
+    expect(viewport.top, search.bottom + 10);
+    Rect card(String hash) => tester.getRect(
+      find
+          .descendant(
+            of: find.ancestor(
+              of: find.byKey(ValueKey(hash)),
+              matching: find.byType(Card),
+            ),
+            matching: find.byType(Material),
+          )
+          .first,
+    );
+    Future<void> scrollBy(double distance) async {
+      position.jumpTo(position.pixels + distance);
+      await tester.pump();
+    }
+
+    const first = 'Mon, Jan 12';
+    const next = 'Sun, Jan 11';
+    Rect row(String date) => tester.getRect(_dayRow(date));
+    final height = row(first).height;
+    final pinned = viewport.topLeft & Size(viewport.width, height);
+    expect(row(first).top, greaterThan(viewport.top));
+    expect(card('Shop 12-1').top, row(first).bottom);
+    await _expectDayRow(tester, first, row(first));
+
+    await scrollBy(row(first).top - viewport.top + 40);
+    await _expectDayRow(tester, first, pinned);
+    expect(card('Shop 12-1').top, lessThan(pinned.bottom));
+    expect(tester.widget<ColoredBox>(_dayRow(first)).color.a, 1);
+    await tester.tapAt(pinned.center);
+    expect(opened, isEmpty);
+    await tester.tapAt(card('Shop 12-2').center);
+    expect(opened, ['Shop 12-2']);
+
+    await scrollBy(card('Shop 12-5').bottom - pinned.bottom - 1);
+    expect(card('Shop 12-5').bottom, moreOrLessEquals(pinned.bottom + 1));
+    await _expectDayRow(tester, first, pinned);
+    expect(row(next).top, greaterThan(pinned.bottom));
+
+    await scrollBy(1);
+    await _expectDayRow(tester, first, pinned);
+
+    await scrollBy(row(next).top - pinned.bottom + 4);
+    await _expectDayRow(tester, first, pinned.shift(const Offset(0, -4)));
+    await _expectDayRow(tester, next, pinned.shift(Offset(0, height - 4)));
+
+    await scrollBy(row(next).top - viewport.top);
+    expect(find.text(first), findsNothing);
+    await _expectDayRow(tester, next, pinned);
+    await scrollBy(40);
+    await _expectDayRow(tester, next, pinned);
+    semantics.dispose();
+  });
+
+  testWidgets('Moves the pinned day when content above changes height', (
+    tester,
+  ) async {
+    final semantics = tester.ensureSemantics();
+    final transactions = [
+      for (var item = 1; item <= 15; item++)
+        _transaction('Shop $item', DateTime(2026, 1, 12, 20 - item), 1),
+    ];
+    const date = 'Mon, Jan 12';
+    await _pumpView(tester, transactions);
+    final viewport = tester.getRect(find.byType(CustomScrollView));
+    final start = tester.getRect(_dayRow(date));
+    final pinned = viewport.topLeft & start.size;
+    final position = _scrollPosition(tester);
+    final scrolled = start.top - viewport.top + 40;
+    position.jumpTo(scrolled);
+    await tester.pump();
+    await _expectDayRow(tester, date, pinned);
+
+    await _pumpView(tester, transactions, onConnectMailbox: () {});
+    final added =
+        tester.getSize(find.byType(FilledButton, skipOffstage: false)).height +
+        10;
+    expect(added, greaterThan(40));
+    await _expectDayRow(tester, date, pinned.shift(Offset(0, added - 40)));
+
+    await _pumpView(tester, transactions);
+    await _expectDayRow(tester, date, pinned);
+    expect(_scrollPosition(tester), same(position));
+    expect(position.pixels, scrolled);
+    semantics.dispose();
+  });
+
+  testWidgets('Builds only the days near the visible ones', (tester) async {
+    await _pumpView(
+      tester,
+      [
+        for (var day = 0; day < 365; day++)
+          _transaction('Shop $day', DateTime(2025, 12, 31 - day), 100),
+      ],
+      filter: TransactionFilter(
+        period: TransactionPeriod.dateRange,
+        dates: DateTimeRange(start: DateTime(2025), end: DateTime(2026)),
+      ),
+    );
+    void expectFewDays() => expect(
+      find.byType(ListTile, skipOffstage: false).evaluate().length,
+      inInclusiveRange(1, 20),
+    );
+    expect(find.text('Shop 0'), findsOneWidget);
+    expect(find.text('Shop 364', skipOffstage: false), findsNothing);
+    expectFewDays();
+    await _search(tester, 'shop');
+    expectFewDays();
+
+    final position = _scrollPosition(tester);
+    position.jumpTo(position.maxScrollExtent);
+    await tester.pumpAndSettle();
+    expect(find.text('Shop 0', skipOffstage: false), findsNothing);
+    expectFewDays();
+  });
+
+  testWidgets('Returns to the top when the filter changes', (tester) async {
+    await _pumpView(tester, [
+      for (var day = 1; day <= 15; day++)
+        _transaction('Shop $day', DateTime(2026, 1, day), 100),
+    ]);
+    for (final change in [
+      () => _search(tester, 'shop'),
+      () => _choose(tester, 'Filter by type', 'Debit'),
+    ]) {
+      final position = _scrollPosition(tester);
+      position.jumpTo(20);
+      await tester.pumpAndSettle();
+      expect(position.pixels, 20);
+      await change();
+      expect(_scrollPosition(tester).pixels, 0);
+      expect(find.text('Shop 15'), findsOneWidget);
+    }
   });
 
   testWidgets('Keeps filter labels full size and Add at the right edge', (
@@ -913,10 +1128,12 @@ void main() {
       tester.view.physicalSize = size;
       await tester.pumpAndSettle();
       expect(tester.takeException(), isNull);
-      expect(find.text('Dec 20, 2025 – Jan 20, 2026'), findsOneWidget);
       expect(_selectionPill, findsOneWidget);
-      await tester.ensureVisible(find.byTooltip('Filter by type'));
+      await tester.ensureVisible(
+        find.byTooltip('Filter by type', skipOffstage: false),
+      );
       await tester.pumpAndSettle();
+      expect(find.text('Dec 20, 2025 – Jan 20, 2026'), findsOneWidget);
       await _choose(tester, 'Filter by type', 'Debit');
       expect(tester.takeException(), isNull);
       expect(_selectionPill, findsNothing);
@@ -986,7 +1203,7 @@ void main() {
     expectFocus(false);
     await focus();
     await _search(tester, 'bak');
-    await tester.tap(find.text('Transactions'));
+    await tester.tap(find.text('Money in'));
     await tester.pumpAndSettle();
     expectFocus(false);
     expect(tester.widget<TextField>(field).controller!.text, 'bak');
@@ -1008,7 +1225,7 @@ void main() {
 
     final summaryTop = tester.getTopLeft(find.text('Money in')).dy;
     final drag = await tester.startGesture(
-      tester.getCenter(find.byType(ListView)),
+      tester.getCenter(find.byType(CustomScrollView)),
     );
     await drag.moveBy(const Offset(0, -40));
     await tester.pump();
@@ -1063,7 +1280,7 @@ void main() {
       ).deflate(1),
     );
 
-    await tester.tap(find.text('Transactions'));
+    await tester.tap(find.text('Money in'));
     await tester.pumpAndSettle();
     expect(visibleOutlines(), isEmpty);
 

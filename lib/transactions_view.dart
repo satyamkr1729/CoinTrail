@@ -1,3 +1,4 @@
+import 'package:flutter/rendering.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'app_log.dart';
@@ -303,13 +304,20 @@ class _TransactionsViewState extends State<TransactionsView> {
         builder: (context, constraints) => Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            // Lets the header scroll when a keyboard leaves too little height.
+            // Lets the search box scroll when a keyboard leaves too little height.
             ConstrainedBox(
               constraints: BoxConstraints(maxHeight: constraints.maxHeight),
               child: SingleChildScrollView(
                 primary: false,
-                padding: const EdgeInsets.fromLTRB(20, 10, 20, 12),
-                child: _header(),
+                padding: const EdgeInsets.fromLTRB(20, 10, 20, 10),
+                child: SearchField(
+                  controller: _search,
+                  hintText: 'Search description or merchant',
+                  clearTooltip: 'Clear transaction search',
+                  enabled: !_busy,
+                  onChanged: (query) =>
+                      _changeFilter(widget.filter.withQuery(query)),
+                ),
               ),
             ),
             Expanded(
@@ -334,98 +342,65 @@ class _TransactionsViewState extends State<TransactionsView> {
     );
   }
 
-  Widget _header() {
+  Widget _filters() {
     final filter = widget.filter;
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
+    return Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Wrap(
-          spacing: 12,
-          runSpacing: 8,
-          alignment: WrapAlignment.spaceBetween,
-          crossAxisAlignment: WrapCrossAlignment.center,
-          children: [
-            Text(
-              'Transactions',
-              style: Theme.of(context).textTheme.headlineMedium
-                  ?.copyWith(fontWeight: FontWeight.w700),
-            ),
-            if (widget.onConnectMailbox case final connect?)
-              FilledButton.tonalIcon(
-                onPressed: connect,
-                icon: const Icon(Icons.add),
-                label: const Text('Connect mailbox'),
-              ),
-          ],
-        ),
-        const SizedBox(height: 12),
-        SearchField(
-          controller: _search,
-          hintText: 'Search description or merchant',
-          clearTooltip: 'Clear transaction search',
-          enabled: !_busy,
-          onChanged: (query) => _changeFilter(widget.filter.withQuery(query)),
-        ),
-        const SizedBox(height: 10),
-        Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Expanded(
-              child: Wrap(
-                spacing: 8,
-                runSpacing: 8,
-                crossAxisAlignment: WrapCrossAlignment.center,
-                children: [
-                  _FilterPill(
-                    icon: Icons.calendar_month_outlined,
-                    label: filter.dates == null
-                        ? filter.period.label
-                        : formatInboxDateRange(context, filter.dates!),
-                    tooltip: 'Filter by date',
-                    enabled: !_busy,
-                    options: [
-                      for (final period in TransactionPeriod.values)
-                        (
-                          label: period.label,
-                          selected: period == filter.period,
-                          onSelected: period == TransactionPeriod.dateRange
-                              ? _pickDateRange
-                              : () => _changePeriod(period),
-                        ),
-                    ],
-                  ),
-                  _FilterPill(
-                    icon: Icons.swap_vert,
-                    label: filter.direction?.label ?? 'All',
-                    tooltip: 'Filter by type',
-                    enabled: !_busy,
-                    options: [
-                      for (final direction in [
-                        null,
-                        TransactionDirection.credit,
-                        TransactionDirection.debit,
-                      ])
-                        (
-                          label: direction?.label ?? 'All',
-                          selected: direction == filter.direction,
-                          onSelected: () =>
-                              _changeFilter(filter.withDirection(direction)),
-                        ),
-                    ],
-                  ),
+        Expanded(
+          child: Wrap(
+            spacing: 8,
+            runSpacing: 8,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              _FilterPill(
+                icon: Icons.calendar_month_outlined,
+                label: filter.dates == null
+                    ? filter.period.label
+                    : formatInboxDateRange(context, filter.dates!),
+                tooltip: 'Filter by date',
+                enabled: !_busy,
+                options: [
+                  for (final period in TransactionPeriod.values)
+                    (
+                      label: period.label,
+                      selected: period == filter.period,
+                      onSelected: period == TransactionPeriod.dateRange
+                          ? _pickDateRange
+                          : () => _changePeriod(period),
+                    ),
                 ],
               ),
-            ),
-            const SizedBox(width: 8),
-            IconButton.filledTonal(
-              tooltip: 'Add transaction',
-              style: IconButton.styleFrom(minimumSize: const Size.square(48)),
-              onPressed: _busy || widget.storageError != null
-                  ? null
-                  : widget.onAddTransaction,
-              icon: const Icon(Icons.add),
-            ),
-          ],
+              _FilterPill(
+                icon: Icons.swap_vert,
+                label: filter.direction?.label ?? 'All',
+                tooltip: 'Filter by type',
+                enabled: !_busy,
+                options: [
+                  for (final direction in [
+                    null,
+                    TransactionDirection.credit,
+                    TransactionDirection.debit,
+                  ])
+                    (
+                      label: direction?.label ?? 'All',
+                      selected: direction == filter.direction,
+                      onSelected: () =>
+                          _changeFilter(filter.withDirection(direction)),
+                    ),
+                ],
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(width: 8),
+        IconButton.filledTonal(
+          tooltip: 'Add transaction',
+          style: IconButton.styleFrom(minimumSize: const Size.square(48)),
+          onPressed: _busy || widget.storageError != null
+              ? null
+              : widget.onAddTransaction,
+          icon: const Icon(Icons.add),
         ),
       ],
     );
@@ -441,58 +416,82 @@ class _TransactionsViewState extends State<TransactionsView> {
       final day = DateUtils.dateOnly(transaction.date.toLocal());
       byDay.putIfAbsent(day, () => []).add(transaction);
     }
+    final days = byDay.entries.toList();
 
-    return ListView(
+    return CustomScrollView(
       // Start at the top whenever the filter changes.
       key: ObjectKey(widget.filter),
-      padding: EdgeInsets.fromLTRB(
-        20,
-        4,
-        20,
-        MediaQuery.paddingOf(context).bottom + (selecting ? 96 : 20),
-      ),
-      children: [
-        if (widget.storageError case final error?)
-          Text(
-            error,
-            style: TextStyle(color: Theme.of(context).colorScheme.error),
-          )
-        else ...[
-          Row(
+      slivers: [
+        SliverPadding(
+          padding: const EdgeInsets.symmetric(horizontal: 20),
+          sliver: SliverList.list(
             children: [
-              Expanded(
-                child: _SummaryCard(
-                  label: 'Money in',
-                  amount: _total(inPeriod, TransactionDirection.credit),
-                  color: _directionColor(context, TransactionDirection.credit),
+              if (widget.onConnectMailbox case final connect?) ...[
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: FilledButton.tonalIcon(
+                    onPressed: connect,
+                    icon: const Icon(Icons.add),
+                    label: const Text('Connect mailbox'),
+                  ),
                 ),
-              ),
-              const SizedBox(width: 10),
-              Expanded(
-                child: _SummaryCard(
-                  label: 'Total Spends',
-                  amount: _total(inPeriod, TransactionDirection.debit),
-                  color: _directionColor(context, TransactionDirection.debit),
+                const SizedBox(height: 10),
+              ],
+              _filters(),
+              const SizedBox(height: 16),
+              if (widget.storageError case final error?)
+                Text(
+                  error,
+                  style: TextStyle(color: Theme.of(context).colorScheme.error),
+                )
+              else ...[
+                Row(
+                  children: [
+                    Expanded(
+                      child: _SummaryCard(
+                        label: 'Money in',
+                        amount: _total(inPeriod, TransactionDirection.credit),
+                        color: _directionColor(
+                          context,
+                          TransactionDirection.credit,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: 10),
+                    Expanded(
+                      child: _SummaryCard(
+                        label: 'Total Spends',
+                        amount: _total(inPeriod, TransactionDirection.debit),
+                        color: _directionColor(
+                          context,
+                          TransactionDirection.debit,
+                        ),
+                      ),
+                    ),
+                  ],
                 ),
-              ),
+                const SizedBox(height: 18),
+                if (listed.isEmpty)
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 36),
+                    child: Text(
+                      inPeriod.isEmpty
+                          ? 'No transactions for this period.'
+                          : 'No transactions match your search or filter.',
+                      textAlign: TextAlign.center,
+                    ),
+                  ),
+              ],
             ],
           ),
-          const SizedBox(height: 18),
-          if (listed.isEmpty)
-            Padding(
-              padding: const EdgeInsets.symmetric(vertical: 36),
-              child: Text(
-                inPeriod.isEmpty
-                    ? 'No transactions for this period.'
-                    : 'No transactions match your search or filter.',
-                textAlign: TextAlign.center,
-              ),
-            ),
-        ],
-        for (final day in byDay.entries)
-          _TransactionDay(
-            day: day.key,
-            transactions: day.value,
+        ),
+        SliverList.builder(
+          // Lets the pinned rows repaint whenever the list scrolls.
+          addRepaintBoundaries: false,
+          itemCount: days.length,
+          itemBuilder: (context, index) => _TransactionDay(
+            day: days[index].key,
+            transactions: days[index].value,
             selectedHashes: selecting ? _selected : null,
             onActivate: _busy
                 ? null
@@ -501,6 +500,13 @@ class _TransactionsViewState extends State<TransactionsView> {
                 : widget.onOpenTransaction,
             onStartSelection: _busy || selecting ? null : _toggleSelection,
           ),
+        ),
+        SliverPadding(
+          padding: EdgeInsets.only(
+            bottom:
+                MediaQuery.paddingOf(context).bottom + (selecting ? 96 : 20),
+          ),
+        ),
       ],
     );
   }
@@ -686,51 +692,125 @@ class _TransactionDay extends StatelessWidget {
       (transaction) => transaction.direction == TransactionDirection.debit,
     );
 
-    return Padding(
-      padding: const EdgeInsets.only(bottom: 14),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Padding(
-            padding: const EdgeInsets.fromLTRB(2, 0, 2, 8),
-            child: Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      // Paints and hit tests the pinned row above the cards.
+      verticalDirection: VerticalDirection.up,
+      children: [
+        RepaintBoundary(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(20, 0, 20, 14),
+            child: Column(
               children: [
-                Expanded(
-                  child: Text(
-                    localizations.formatMediumDate(day),
-                    style: theme.textTheme.titleSmall,
+                for (final transaction in transactions)
+                  _TransactionCard(
+                    transaction: transaction,
+                    selected: selectedHashes?.contains(transaction.hash),
+                    onTap: onActivate == null
+                        ? null
+                        : () => onActivate!(transaction),
+                    onLongPress: onStartSelection == null
+                        ? null
+                        : () => onStartSelection!(transaction),
                   ),
-                ),
-                if (hasDebits) ...[
-                  const SizedBox(width: 12),
-                  Text(
-                    amount,
-                    semanticsLabel: 'Daily expenditure $amount',
-                    style: theme.textTheme.titleSmall?.copyWith(
-                      color: _directionColor(
-                        context,
-                        TransactionDirection.debit,
-                      ),
-                    ),
-                  ),
-                ],
               ],
             ),
           ),
-          for (final transaction in transactions)
-            _TransactionCard(
-              transaction: transaction,
-              selected: selectedHashes?.contains(transaction.hash),
-              onTap: onActivate == null ? null : () => onActivate!(transaction),
-              onLongPress: onStartSelection == null
-                  ? null
-                  : () => onStartSelection!(transaction),
+        ),
+        _StickyHeader(
+          child: Semantics(
+            container: true,
+            explicitChildNodes: true,
+            // Hides the cards that scroll beneath the pinned row.
+            child: ColoredBox(
+              color: theme.scaffoldBackgroundColor,
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(22, 0, 22, 8),
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Expanded(
+                      child: Text(
+                        localizations.formatMediumDate(day),
+                        style: theme.textTheme.titleSmall,
+                      ),
+                    ),
+                    if (hasDebits) ...[
+                      const SizedBox(width: 12),
+                      Text(
+                        amount,
+                        semanticsLabel: 'Daily expenditure $amount',
+                        style: theme.textTheme.titleSmall?.copyWith(
+                          color: _directionColor(
+                            context,
+                            TransactionDirection.debit,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ],
+                ),
+              ),
             ),
-        ],
-      ),
+          ),
+        ),
+      ],
     );
   }
+}
+
+/// Keeps [child] at the top of the viewport while its parent box is there.
+class _StickyHeader extends SingleChildRenderObjectWidget {
+  const _StickyHeader({required super.child});
+
+  @override
+  RenderObject createRenderObject(BuildContext context) =>
+      _RenderStickyHeader();
+}
+
+/// Reads its position while painting, so nothing between it and the viewport
+/// may be a repaint boundary.
+class _RenderStickyHeader extends RenderProxyBox {
+  Offset? _paintedShift;
+
+  Offset get _shift {
+    final top = localToGlobal(
+      Offset.zero,
+      ancestor: RenderAbstractViewport.of(this),
+    ).dy;
+    final room = (parent! as RenderBox).size.height - size.height;
+    return Offset(0, (-top).clamp(0, room));
+  }
+
+  @override
+  void paint(PaintingContext context, Offset offset) {
+    final shift = _shift;
+    if (shift != _paintedShift) {
+      _paintedShift = shift;
+      markNeedsSemanticsUpdate();
+    }
+    super.paint(context, offset + shift);
+  }
+
+  @override
+  void applyPaintTransform(RenderBox child, Matrix4 transform) {
+    final shift = _shift;
+    transform.translateByDouble(shift.dx, shift.dy, 0, 1);
+  }
+
+  // The shifted child can lie outside this box.
+  @override
+  bool hitTest(BoxHitTestResult result, {required Offset position}) =>
+      hitTestChildren(result, position: position);
+
+  @override
+  bool hitTestChildren(BoxHitTestResult result, {required Offset position}) =>
+      result.addWithPaintOffset(
+        offset: _shift,
+        position: position,
+        hitTest: (result, position) =>
+            super.hitTestChildren(result, position: position),
+      );
 }
 
 class _TransactionCard extends StatelessWidget {

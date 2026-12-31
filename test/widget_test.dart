@@ -917,7 +917,7 @@ void main() {
     );
 
     Brightness appearance() =>
-        Theme.of(tester.element(find.text('Cointrail'))).brightness;
+        Theme.of(tester.element(find.byType(AppBar))).brightness;
 
     Future<void> choose(String option) async {
       await tester.tap(find.byTooltip('Appearance'));
@@ -1049,6 +1049,121 @@ void main() {
     expect(find.text('Inbox'), findsNothing);
     expect(find.byType(NavigationBar), findsNothing);
     expect(find.text('Capture transactions'), findsNothing);
+  });
+
+  testWidgets('Scrolls to the top from the Transactions title', (tester) async {
+    tester.view
+      ..devicePixelRatio = 1
+      ..physicalSize = const Size(320, 640);
+    addTearDown(tester.view.reset);
+    final logs = <String>[];
+    final previousDebugPrint = debugPrint;
+    debugPrint = (message, {wrapWidth}) => logs.add(message ?? '');
+    addTearDown(() => debugPrint = previousDebugPrint);
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(
+      CointrailStore.channel,
+      (call) async => switch (call.method) {
+        'listValues' => <String>[],
+        'listTransactions' => [
+          for (var index = 0; index < 20; index++)
+            {
+              'hash': 'manual:$index',
+              'merchant': 'Shop $index',
+              'amountMinor': 100,
+              'occurredAtUtcUs': DateTime.now().microsecondsSinceEpoch,
+              'direction': 'debit',
+              'paymentMode': 'others',
+              'category': 'others',
+              'description': '',
+              'captureMetadata': jsonEncode({
+                'subject': 'Receipt',
+                'sender': 'bank@example.test',
+                'ruleName': 'Card payment',
+              }),
+            },
+        ],
+        _ => throw StateError('Unexpected storage request: ${call.method}'),
+      },
+    );
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(CointrailStore.channel, null),
+    );
+    await tester.pumpWidget(const MyApp());
+    await tester.pumpAndSettle();
+    expect(find.text('Cointrail'), findsNothing);
+    final title = find.widgetWithText(TextButton, 'Transactions');
+    expect(title, findsOneWidget);
+    expect(tester.getSize(title).height, greaterThanOrEqualTo(48));
+    final semantics = tester.ensureSemantics();
+    expect(
+      tester.getSemantics(title),
+      isSemantics(
+        label: 'Transactions',
+        tooltip: 'Scroll to top',
+        isButton: true,
+        isEnabled: true,
+        hasTapAction: true,
+      ),
+    );
+    semantics.dispose();
+
+    ScrollPosition position() =>
+        PrimaryScrollController.of(tester.element(find.byType(AppBar)))
+            .position;
+    await tester.drag(find.byType(CustomScrollView), const Offset(0, -400));
+    await tester.pumpAndSettle();
+    final scrolled = position().pixels;
+    expect(scrolled, greaterThan(0));
+
+    await tester.tap(title);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    expect(position().pixels, inExclusiveRange(0, scrolled));
+    await tester.pumpAndSettle();
+    expect(position().pixels, 0);
+    expect(
+      logs.where(
+        (line) => line.startsWith('Cointrail DEBUG transactions.scroll_to_top'),
+      ),
+      hasLength(1),
+    );
+
+    // The menu must not share the list's scroll controller.
+    await tester.tap(find.byTooltip('App menu'));
+    await tester.pumpAndSettle();
+    expect(find.byType(Drawer), findsOneWidget);
+    expect(position().pixels, 0);
+  });
+
+  testWidgets('Fits the home header on a narrow screen with large text', (
+    tester,
+  ) async {
+    tester.view
+      ..devicePixelRatio = 1
+      ..physicalSize = const Size(320, 640);
+    addTearDown(tester.view.reset);
+    tester.platformDispatcher.textScaleFactorTestValue = 2;
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    await _storedTheme(tester, ThemeMode.light);
+
+    expect(tester.takeException(), isNull);
+    final title = tester.getRect(find.text('Transactions'));
+    expect(
+      title.left,
+      greaterThanOrEqualTo(tester.getRect(find.byTooltip('App menu')).right),
+    );
+    expect(
+      title.right,
+      lessThanOrEqualTo(
+        tester.getRect(find.byTooltip('Reload all mailboxes')).left,
+      ),
+    );
+    expect(
+      tester.getRect(find.byTooltip('Appearance')).right,
+      lessThanOrEqualTo(320),
+    );
   });
 
   testWidgets(
@@ -1339,7 +1454,7 @@ void main() {
       drawerBounds.bottom,
       tester.view.physicalSize.height / tester.view.devicePixelRatio,
     );
-    expect(find.text('Cointrail'), findsOneWidget);
+    expect(find.text('Transactions').hitTestable(), findsOneWidget);
     expect(appMenu.hitTestable(), findsOneWidget);
     await tester.tap(appMenu);
     await tester.pumpAndSettle();
@@ -1674,7 +1789,7 @@ Future<ThemeData> _storedTheme(WidgetTester tester, ThemeMode mode) async {
 
   await tester.pumpWidget(const MyApp());
   await tester.pumpAndSettle();
-  return Theme.of(tester.element(find.text('Cointrail')));
+  return Theme.of(tester.element(find.byType(AppBar)));
 }
 
 Future<void> _openEmailRules(WidgetTester tester) async {

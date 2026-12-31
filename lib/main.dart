@@ -172,6 +172,8 @@ class _Home extends StatefulWidget {
 
 typedef _MailboxScan = ({MailboxAccount account, DateTimeRange range});
 
+enum _SyncOutcome { completed, failed, skipped }
+
 enum _AppMenu {
   emailRules('Email rules', Icons.rule_outlined),
   categoryRules('Category rules', Icons.category_outlined),
@@ -228,8 +230,9 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   bool _rulesSyncPending = false;
   bool _inboxUpdatePending = false;
   bool _transactionUpdatePending = false;
-  Future<void>? _sync;
+  Future<_SyncOutcome>? _sync;
   ({String mailboxId, Future<void> completion})? _mailboxReload;
+  bool _reloadingAll = false;
   Timer? _timer;
 
   static const _pageSize = InboxLoader.pageSize;
@@ -524,11 +527,14 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     await Future.wait([_loadPage(0, reload: true), _syncAccounts()]);
   }
 
-  Future<void> _syncAccounts({bool force = false, bool rulesChanged = false}) {
+  Future<_SyncOutcome> _syncAccounts({
+    bool force = false,
+    bool rulesChanged = false,
+  }) {
     if (_captureProgress != null || _writingTransactions) {
       _syncPending = true;
       _rulesSyncPending |= rulesChanged;
-      return Future.value();
+      return Future.value(_SyncOutcome.skipped);
     }
     final reload = _mailboxReload?.completion;
     if (reload != null) {
@@ -536,6 +542,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
         if (mounted) {
           return _syncAccounts(force: force, rulesChanged: rulesChanged);
         }
+        return _SyncOutcome.skipped;
       });
     }
     _syncPending = false;
@@ -546,10 +553,13 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
       if (!rulesChanged) return running;
       return running.then((_) {
         if (mounted) return _syncAccounts(rulesChanged: true);
+        return _SyncOutcome.skipped;
       });
     }
     final categorySettings = _categorySettings;
-    if (_accounts.isEmpty || categorySettings == null) return Future.value();
+    if (_accounts.isEmpty || categorySettings == null) {
+      return Future.value(_SyncOutcome.skipped);
+    }
     if (widget.androidSync) {
       return _sync = _runAndroidSync(
         force: force || rulesChanged,
@@ -560,7 +570,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
         !_accounts.any(
           (account) => _syncsInboxInForeground(account.provider),
         )) {
-      return Future.value();
+      return Future.value(_SyncOutcome.skipped);
     }
     final accounts = List.of(_accounts);
     final rules = List.of(_rules);
@@ -569,7 +579,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     return future;
   }
 
-  Future<void> _runAndroidSync({
+  Future<_SyncOutcome> _runAndroidSync({
     required bool force,
     required bool rulesChanged,
   }) async {
@@ -581,9 +591,11 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
       if (mounted && failures.isNotEmpty) {
         _notice(failures.first, error: true);
       }
+      return failures.isEmpty ? _SyncOutcome.completed : _SyncOutcome.failed;
     } catch (error, stack) {
       AppLog.error('sync.request_failed', error, stack);
       if (mounted) _notice('Mail sync could not start.', error: true);
+      return _SyncOutcome.failed;
     } finally {
       _sync = null;
       await _onWorkerCompleted();
@@ -644,7 +656,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     );
   }
 
-  Future<void> _runSync(
+  Future<_SyncOutcome> _runSync(
     List<MailboxAccount> accounts,
     List<MailRule> rules,
     CategoryRuleSettings categorySettings,
@@ -652,7 +664,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     String? failure;
     try {
       for (final account in accounts) {
-        if (!mounted) return;
+        if (!mounted) return _SyncOutcome.skipped;
         try {
           if (await widget.store.reconnectRequired(account.id)) continue;
           await _workspace.syncAccount(
@@ -684,6 +696,57 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
       if (mounted && failure != null) {
         _notice('Import delayed for $failure', error: true);
       }
+    }
+    return failure == null ? _SyncOutcome.completed : _SyncOutcome.failed;
+  }
+
+  Future<void> _reloadAllMailboxes() async {
+    final elapsed = Stopwatch()..start();
+    final waiting = _mailboxReload != null;
+    AppLog.debug('sync.reload_requested', {
+      'waitingForMailboxReload': waiting,
+      'joiningSync': !waiting && _sync != null,
+    });
+    setState(() => _reloadingAll = true);
+    try {
+      final outcome = await _syncAccounts(force: true);
+      if (!mounted) return;
+      final fields = {'elapsedMs': elapsed.elapsedMilliseconds};
+      switch (outcome) {
+        case _SyncOutcome.completed:
+          AppLog.info('sync.reload_completed', {
+            ...fields,
+            'reconnectRequired': _reconnectIds.length,
+          });
+        case _SyncOutcome.failed:
+          // The sync has already shown a notice for this failure.
+          AppLog.error(
+            'sync.reload_failed',
+            StateError('A mailbox could not be synced.'),
+            StackTrace.current,
+            fields,
+          );
+          return;
+        case _SyncOutcome.skipped:
+          AppLog.debug('sync.reload_skipped', fields);
+      }
+      if (_reconnectIds.isNotEmpty) {
+        _notice(
+          'Sync incomplete. Reconnect the mailbox and try again.',
+          error: true,
+        );
+      } else if (!widget.androidSync &&
+          _rules.isEmpty &&
+          _accounts.any(
+            (account) => !_syncsInboxInForeground(account.provider),
+          )) {
+        _notice('Add an email rule to sync IMAP mailboxes.');
+      } else if (outcome == _SyncOutcome.completed &&
+          _captureProgress == null) {
+        _notice('Sync completed');
+      }
+    } finally {
+      if (mounted) setState(() => _reloadingAll = false);
     }
   }
 
@@ -1018,19 +1081,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
           mainAxisSize: MainAxisSize.min,
           children: [
             if (reloading)
-              const SizedBox(
-                width: 48,
-                height: 48,
-                child: Center(
-                  child: SizedBox.square(
-                    dimension: 22,
-                    child: CircularProgressIndicator(
-                      strokeWidth: 2,
-                      semanticsLabel: 'Reloading mailbox',
-                    ),
-                  ),
-                ),
-              )
+              _reloadProgress('Reloading mailbox')
             else
               IconButton(
                 tooltip: 'Reload mailbox',
@@ -1055,6 +1106,16 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
       ),
     );
   }
+
+  Widget _reloadProgress(String label) => SizedBox.square(
+    dimension: 48,
+    child: Center(
+      child: SizedBox.square(
+        dimension: 22,
+        child: CircularProgressIndicator(strokeWidth: 2, semanticsLabel: label),
+      ),
+    ),
+  );
 
   Future<void> _showEmailRules() async {
     if (!widget.androidSync &&
@@ -1777,6 +1838,19 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     }
   }
 
+  void _scrollToTop() {
+    AppLog.debug('transactions.scroll_to_top');
+    final controller = PrimaryScrollController.maybeOf(context);
+    if (controller == null || !controller.hasClients) return;
+    unawaited(
+      controller.animateTo(
+        0,
+        duration: const Duration(milliseconds: 300),
+        curve: Curves.easeOut,
+      ),
+    );
+  }
+
   Widget _homeContent(bool menuAvailable) {
     final reconnect = _accounts
         .where((account) => _reconnectIds.contains(account.id))
@@ -1788,6 +1862,8 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
               semanticLabel: 'App menu',
               child: SafeArea(
                 child: ListView(
+                  // Keeps the header title from scrolling the menu.
+                  primary: false,
                   padding: const EdgeInsets.symmetric(vertical: 12),
                   children: [
                     for (final item in _AppMenu.values)
@@ -1853,7 +1929,8 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   }
 
   AppBar _homeHeader(bool menuAvailable) {
-    final scheme = Theme.of(context).colorScheme;
+    final theme = Theme.of(context);
+    final scheme = theme.colorScheme;
     return AppBar(
       automaticallyImplyLeading: false,
       toolbarHeight: 68,
@@ -1877,14 +1954,40 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
               ),
             ),
           ),
-          const SizedBox(width: 4),
-          const Text(
-            'Cointrail',
-            style: TextStyle(fontWeight: FontWeight.w700),
+          Flexible(
+            child: TextButton(
+              style: TextButton.styleFrom(
+                foregroundColor: scheme.onSurface,
+                padding: const EdgeInsets.symmetric(horizontal: 4),
+                minimumSize: const Size.square(48),
+                textStyle: theme.textTheme.titleLarge?.copyWith(
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              onPressed: _scrollToTop,
+              child: const Tooltip(
+                message: 'Scroll to top',
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  child: Text('Transactions'),
+                ),
+              ),
+            ),
           ),
         ],
       ),
       actions: [
+        if (_reloadingAll)
+          _reloadProgress('Reloading all mailboxes')
+        else
+          IconButton(
+            tooltip: 'Reload all mailboxes',
+            onPressed:
+                _workspaceLoading || _writingTransactions || _accounts.isEmpty
+                ? null
+                : _reloadAllMailboxes,
+            icon: const Icon(Icons.refresh),
+          ),
         Padding(
           padding: const EdgeInsets.only(right: 12),
           child: PopupMenuButton<ThemeMode>(
