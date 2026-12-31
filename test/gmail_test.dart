@@ -85,6 +85,42 @@ void main() {
     expect(api.batches, [dates.length]);
   });
 
+  test('treats a reply without content as no matching emails', () async {
+    final api = _GmailApi((_, _) => (status: 204, json: const {}));
+    final session = api.open();
+    addTearDown(session.close);
+
+    expect(
+      await session.search(const MailboxQuery(senders: {'nobody@example.org'})),
+      isEmpty,
+    );
+    expect(await session.list(), isEmpty);
+    expect(api.requests, hasLength(2));
+    await expectLater(session.profile(), throwsA(isA<GmailException>()));
+  });
+
+  test('rejects a successful reply that is not valid JSON', () async {
+    final session = GmailSession.open(
+      getToken: ({rejectedToken}) async => 'original',
+      transport:
+          (
+            _,
+            _, {
+            required accessToken,
+            required maxBytes,
+            body,
+            contentType,
+          }) async => (
+            status: 200,
+            contentType: 'application/json',
+            body: Uint8List(0),
+          ),
+    );
+    addTearDown(session.close);
+
+    await expectLater(session.list(), throwsA(isA<GmailException>()));
+  });
+
   test(
     'batches raw bodies, preserves order, and only repeats rejected parts',
     () async {
@@ -712,7 +748,9 @@ class _GmailApi {
       return (
         status: response.status,
         contentType: 'application/json',
-        body: Uint8List.fromList(utf8.encode(jsonEncode(response.json))),
+        body: response.status == 204
+            ? Uint8List(0)
+            : Uint8List.fromList(utf8.encode(jsonEncode(response.json))),
       );
     }
     expect(method, 'POST');

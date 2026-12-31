@@ -114,7 +114,7 @@ void main() {
         (MailboxQuery(end: end), 'sentDateTime lt $until'),
       ]) {
         api.requests.clear();
-        await session.search(query);
+        expect(await session.search(query), isEmpty);
 
         final uri = api.requests.single;
         expect(uri.queryParameters, {

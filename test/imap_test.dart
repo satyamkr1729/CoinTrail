@@ -290,6 +290,27 @@ void main() {
     expect(commands, ['UID SEARCH SUBJECT "Matched by server"']);
   });
 
+  test('returns an empty list when a search matches nothing', () async {
+    final commands = <String>[];
+    final session = ImapMailboxSession(
+      await _searchSession((wire, reply) {
+        commands.add(wire);
+        reply('* SEARCH\r\n${wire.split(' ').first} OK done\r\n');
+      }),
+    );
+    final day = DateTime(2026, 5, 1);
+
+    for (final query in [
+      const MailboxQuery(),
+      const MailboxQuery(subject: 'Receipt'),
+      MailboxQuery(start: day, end: day, scan: true),
+    ]) {
+      expect(await session.search(query), isEmpty);
+    }
+    expect(commands, everyElement(contains('UID SEARCH')));
+    expect(commands, hasLength(3));
+  });
+
   test('checks sent dates in batches until the search is replaced', () async {
     final day = DateTime(2026, 5, 1);
     final commands = <String>[];

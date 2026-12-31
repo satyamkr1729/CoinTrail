@@ -169,6 +169,7 @@ class GmailSession implements MailboxSession {
       final order = b.received.compareTo(a.received);
       return order == 0 ? b.id.compareTo(a.id) : order;
     });
+    AppLog.info('gmail.search_completed', {'matches': matching.length});
     return [for (final match in matching) match.id];
   }
 
@@ -732,6 +733,8 @@ class GmailSession implements MailboxSession {
     String operation,
   ) {
     _requireSuccess(response.status, operation);
+    // Gmail sends no body when none of the requested fields have a value.
+    if (response.status == HttpStatus.noContent) return const {};
     return _json(response.body);
   }
 
