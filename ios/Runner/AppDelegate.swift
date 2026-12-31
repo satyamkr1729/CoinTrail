@@ -8,6 +8,7 @@ import UIKit
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
   let gmailAuth = GmailAuth()
+  let outlookAuth = OutlookAuth()
 
   override func application(
     _ application: UIApplication,
@@ -27,12 +28,17 @@ import UIKit
     channel.setMethodCallHandler(storage.handle)
     let gmailChannel = FlutterMethodChannel(name: "cointrail/gmailAuth", binaryMessenger: messenger)
     gmailChannel.setMethodCallHandler(gmailAuth.handle)
+    let outlookChannel = FlutterMethodChannel(name: "cointrail/outlookAuth", binaryMessenger: messenger)
+    outlookChannel.setMethodCallHandler(outlookAuth.handle)
   }
 
   override func application(
     _ application: UIApplication, open url: URL, options: [UIApplication.OpenURLOptionsKey: Any]
   ) -> Bool {
     if gmailAuth.resume(with: url) { return true }
+    if outlookAuth.resume(with: url, sourceApplication: options[.sourceApplication] as? String) {
+      return true
+    }
     return super.application(application, open: url, options: options)
   }
 }
@@ -128,6 +134,17 @@ private final class CointrailStorage {
       return directory.path
     case "listTransactions":
       return try listTransactions()
+    case "existingTransactionHashes":
+      guard let hashes = arguments?["hashes"] as? [String] else { throw Failure.invalidArguments }
+      var existing: [String] = []
+      for start in stride(from: 0, to: hashes.count, by: 100) {
+        let group = hashes[start..<min(start + 100, hashes.count)]
+        let placeholders = Array(repeating: "?", count: group.count).joined(separator: ",")
+        existing += try query(
+          "SELECT hash FROM transactions WHERE hash IN (\(placeholders))",
+          bindings: group.map(Binding.text))
+      }
+      return existing
     case "insertTransaction":
       try execute(
         """

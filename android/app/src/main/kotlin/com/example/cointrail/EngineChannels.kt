@@ -19,6 +19,7 @@ internal class EngineChannels(
 ) {
     private val storage = LocalStorage.get(context)
     private val gmailAuth = GmailAuth(context, activity)
+    private val outlookAuth = OutlookAuth(context, activity)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val storageLock = Any()
     private var storageClosed = false
@@ -33,11 +34,13 @@ internal class EngineChannels(
     )
     private val syncChannel = MethodChannel(messenger, "cointrail/sync")
     private val gmailAuthChannel = MethodChannel(messenger, "cointrail/gmailAuth")
+    private val outlookAuthChannel = MethodChannel(messenger, "cointrail/outlookAuth")
 
     init {
         storageChannel.setMethodCallHandler(::handleStorage)
         syncChannel.setMethodCallHandler(::handleSync)
         gmailAuthChannel.setMethodCallHandler(gmailAuth::handle)
+        outlookAuthChannel.setMethodCallHandler(outlookAuth::handle)
         if (headlessSync == null) MailSyncCoordinator.observe(syncChannel)
     }
 
@@ -51,6 +54,8 @@ internal class EngineChannels(
         storageChannel.setMethodCallHandler(null)
         gmailAuthChannel.setMethodCallHandler(null)
         gmailAuth.close()
+        outlookAuthChannel.setMethodCallHandler(null)
+        outlookAuth.close()
         MailboxLocks.removeWaiters(this)
         // A storage call that is already running can finish after the Dart engine stops.
         val idle = synchronized(storageLock) {

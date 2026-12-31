@@ -784,6 +784,7 @@ void main() {
       expect(find.text('Gmail'), findsOneWidget);
       for (final (label, logo) in [
         ('Gmail', find.byType(Image)),
+        ('Outlook', find.byIcon(Icons.mail)),
         ('Other', find.byIcon(Icons.mail_outline)),
       ]) {
         final row = find.widgetWithText(ListTile, label);

@@ -15,6 +15,8 @@
 		78A318202AECB46A00862997 /* FlutterGeneratedPluginSwiftPackage in Frameworks */ = {isa = PBXBuildFile; productRef = 78A3181F2AECB46A00862997 /* FlutterGeneratedPluginSwiftPackage */; };
 		A10501A42FA534A20009DCCA /* GmailAuth.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10501A32FA534A20009DCCA /* GmailAuth.swift */; };
 		A10501A62FA534A20009DCCA /* AppAuth in Frameworks */ = {isa = PBXBuildFile; productRef = A10501A52FA534A20009DCCA /* AppAuth */; };
+		A10501A82FA534A20009DCCA /* OutlookAuth.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10501A92FA534A20009DCCA /* OutlookAuth.swift */; };
+		A10501AA2FA534A20009DCCA /* MSAL in Frameworks */ = {isa = PBXBuildFile; productRef = A10501AB2FA534A20009DCCA /* MSAL */; };
 		97C146FC1CF9000F007C117D /* Main.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FA1CF9000F007C117D /* Main.storyboard */; };
 		97C146FE1CF9000F007C117D /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FD1CF9000F007C117D /* Assets.xcassets */; };
 		97C147011CF9000F007C117D /* LaunchScreen.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 97C146FF1CF9000F007C117D /* LaunchScreen.storyboard */; };
@@ -54,6 +56,7 @@
 		7884E8672EC3CC0400C636F2 /* SceneDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SceneDelegate.swift; sourceTree = "<group>"; };
 		78E0A7A72DC9AD7400C4905E /* FlutterGeneratedPluginSwiftPackage */ = {isa = PBXFileReference; lastKnownFileType = wrapper; name = FlutterGeneratedPluginSwiftPackage; path = Flutter/ephemeral/Packages/FlutterGeneratedPluginSwiftPackage; sourceTree = "<group>"; };
 		A10501A32FA534A20009DCCA /* GmailAuth.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GmailAuth.swift; sourceTree = "<group>"; };
+		A10501A92FA534A20009DCCA /* OutlookAuth.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OutlookAuth.swift; sourceTree = "<group>"; };
 		7AFA3C8E1D35360C0083082E /* Release.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; name = Release.xcconfig; path = Flutter/Release.xcconfig; sourceTree = "<group>"; };
 		9740EEB21CF90195004384FC /* Debug.xcconfig */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.xcconfig; name = Debug.xcconfig; path = Flutter/Debug.xcconfig; sourceTree = "<group>"; };
 		9740EEB31CF90195004384FC /* Generated.xcconfig */ = {isa = PBXFileReference; fileEncoding = 4; lastKnownFileType = text.xcconfig; name = Generated.xcconfig; path = Flutter/Generated.xcconfig; sourceTree = "<group>"; };
@@ -71,6 +74,7 @@
 			files = (
 				78A318202AECB46A00862997 /* FlutterGeneratedPluginSwiftPackage in Frameworks */,
 				A10501A62FA534A20009DCCA /* AppAuth in Frameworks */,
+				A10501AA2FA534A20009DCCA /* MSAL in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -128,6 +132,7 @@
 				74858FAE1ED2DC5600515810 /* AppDelegate.swift */,
 				7884E8672EC3CC0400C636F2 /* SceneDelegate.swift */,
 				A10501A32FA534A20009DCCA /* GmailAuth.swift */,
+				A10501A92FA534A20009DCCA /* OutlookAuth.swift */,
 				74858FAD1ED2DC5600515810 /* Runner-Bridging-Header.h */,
 			);
 			path = Runner;
@@ -172,6 +177,7 @@
 			packageProductDependencies = (
 				78A3181F2AECB46A00862997 /* FlutterGeneratedPluginSwiftPackage */,
 				A10501A52FA534A20009DCCA /* AppAuth */,
+				A10501AB2FA534A20009DCCA /* MSAL */,
 			);
 			productName = Runner;
 			productReference = 97C146EE1CF9000F007C117D /* Runner.app */;
@@ -209,6 +215,7 @@
 			packageReferences = (
 				781AD8BC2B33823900A9FFBB /* XCLocalSwiftPackageReference "Flutter/ephemeral/Packages/FlutterGeneratedPluginSwiftPackage" */,
 				A10501A72FA534A20009DCCA /* XCRemoteSwiftPackageReference "AppAuth-iOS" */,
+				A10501AC2FA534A20009DCCA /* XCRemoteSwiftPackageReference "microsoft-authentication-library-for-objc" */,
 			);
 			productRefGroup = 97C146EF1CF9000F007C117D /* Products */;
 			projectDirPath = "";
@@ -292,6 +299,7 @@
 				1498D2341E8E89220040F4C2 /* GeneratedPluginRegistrant.m in Sources */,
 				7884E8682EC3CC0700C636F2 /* SceneDelegate.swift in Sources */,
 				A10501A42FA534A20009DCCA /* GmailAuth.swift in Sources */,
+				A10501A82FA534A20009DCCA /* OutlookAuth.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -653,6 +661,14 @@
 				version = 3.1.0;
 			};
 		};
+		A10501AC2FA534A20009DCCA /* XCRemoteSwiftPackageReference "microsoft-authentication-library-for-objc" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/AzureAD/microsoft-authentication-library-for-objc.git";
+			requirement = {
+				kind = exactVersion;
+				version = 2.0.0;
+			};
+		};
 /* End XCRemoteSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
@@ -664,6 +680,11 @@
 			isa = XCSwiftPackageProductDependency;
 			package = A10501A72FA534A20009DCCA /* XCRemoteSwiftPackageReference "AppAuth-iOS" */;
 			productName = AppAuth;
+		};
+		A10501AB2FA534A20009DCCA /* MSAL */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = A10501AC2FA534A20009DCCA /* XCRemoteSwiftPackageReference "microsoft-authentication-library-for-objc" */;
+			productName = MSAL;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};

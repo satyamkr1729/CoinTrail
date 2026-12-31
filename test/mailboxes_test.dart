@@ -6,12 +6,17 @@ import 'package:cointrail/imap.dart';
 import 'package:cointrail/inbox_cache.dart';
 import 'package:cointrail/mail_content.dart';
 import 'package:cointrail/mail_sync.dart';
+import 'package:cointrail/mailbox.dart' show MailboxProvider;
 import 'package:cointrail/main.dart' show MyApp;
+import 'package:cointrail/outlook.dart' show OutlookHttpTransport;
+import 'package:cointrail/outlook_auth.dart';
 import 'package:cointrail/rules.dart';
 import 'package:cointrail/workspace.dart';
+import 'package:flutter/services.dart' show PlatformException;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'fixtures/outlook_server.dart';
 import 'fixtures/sample_mail.dart';
 
 const _primary = MailboxAccount.imap(
@@ -26,6 +31,12 @@ const _secondary = MailboxAccount.imap(
   port: 993,
   username: 'secondary@example.test',
 );
+const _outlook = MailboxAccount.outlook(
+  id: 'outlook-mailbox',
+  username: 'person@outlook.com',
+  authorizationId: 'outlook-auth',
+);
+const _reconnectBanner = 'Mailbox needs reconnecting';
 
 void main() {
   testWidgets('Adds a mailbox using the shared provider and connection flow', (
@@ -61,6 +72,242 @@ void main() {
     expect(find.widgetWithText(AppBar, 'Mailboxes'), findsOneWidget);
     expect(_cardFor(_primary), findsOneWidget);
     expect(workspace.commands.values.single, contains('EXAMINE INBOX'));
+  });
+
+  testWidgets('Outlook sign-in handles cancellation and missing setup', (
+    tester,
+  ) async {
+    final workspace = _TestWorkspace(const []);
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(OutlookAuth.channel, null),
+    );
+    var attempts = 0;
+    messenger.setMockMethodCallHandler(OutlookAuth.channel, (call) async {
+      expect(call.method, 'authorize');
+      expect(call.arguments, isEmpty);
+      if (++attempts == 1) return null;
+      throw PlatformException(code: 'unconfigured');
+    });
+    await workspace.start(tester);
+    await _openMenuItem(tester, 'Mailboxes');
+
+    await _chooseOutlook(tester);
+    expect(find.text('No mailboxes connected'), findsOneWidget);
+    expect(find.byType(SnackBar), findsNothing);
+
+    await _chooseOutlook(tester);
+    expect(find.text('No mailboxes connected'), findsOneWidget);
+    expect(
+      find.text('Outlook sign-in is not configured for this build.'),
+      findsOneWidget,
+    );
+    expect(attempts, 2);
+  });
+
+  testWidgets('Connects, refreshes, reconnects, and disconnects Outlook', (
+    tester,
+  ) async {
+    final workspace = _TestWorkspace(const [_primary]);
+    final server = OutlookServer()..receive('older', subject: 'Older receipt');
+    const store = CointrailStore();
+    await workspace.start(tester, outlookTransport: server.request);
+    await _openMenuItem(tester, 'Mailboxes');
+    await _chooseOutlook(tester);
+
+    final account = (await store.accounts()).singleWhere(
+      (account) => account.provider == MailboxProvider.outlook,
+    );
+    expect(account.username, server.email);
+    expect(_cardFor(_primary), findsOneWidget);
+    expect(
+      find.descendant(of: _cardFor(account), matching: find.byIcon(Icons.mail)),
+      findsOneWidget,
+    );
+    expect(server.requests, ['profile', 'delta start']);
+
+    await tester.tap(find.text(server.email));
+    await tester.pumpAndSettle();
+    expect(find.text('${server.email} · Outlook'), findsOneWidget);
+    expect(find.text('Older receipt'), findsOneWidget);
+
+    server.receive('recent', subject: 'Recent receipt');
+    await tester.tap(find.byTooltip('Refresh inbox'));
+    await tester.pumpAndSettle();
+    expect(find.text('Recent receipt'), findsOneWidget);
+    expect(server.requests, contains('delta 1'));
+
+    await store.setReconnectRequired(account.id);
+    await _resume(tester);
+    final cursor = await store.cursor(account.id);
+    server
+      ..authorizationId = 'new-sign-in'
+      ..receive('last', subject: 'Last receipt');
+    await tester.tap(find.text('Reconnect'));
+    await tester.pumpAndSettle();
+    expect(server.signInHints, [null, server.email]);
+    expect(cursor?.token, isNot(server.checkpoint.token));
+    expect((await store.cursor(account.id))?.token, server.checkpoint.token);
+    expect(await store.reconnectRequired(account.id), isFalse);
+    expect(find.text(_reconnectBanner), findsNothing);
+    expect(find.text('Last receipt'), findsOneWidget);
+
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    await _disconnect(tester, account);
+    expect(_cardFor(account), findsNothing);
+    expect(_cardFor(_primary), findsOneWidget);
+    expect(server.removedAuthorizations, ['new-sign-in']);
+    expect(await store.inboxHeaders(account.id), isNull);
+  });
+
+  testWidgets('Shows Outlook connection progress and a sign-in failure', (
+    tester,
+  ) async {
+    final workspace = _TestWorkspace(const []);
+    final server = OutlookServer()..statuses['delta start'] = 401;
+    final read = Completer<void>();
+    await workspace.start(
+      tester,
+      outlookTransport:
+          (method, uri, {required headers, required maxBytes, body}) async {
+            if (uri.path.endsWith('/delta')) await read.future;
+            return server.request(
+              method,
+              uri,
+              headers: headers,
+              maxBytes: maxBytes,
+              body: body,
+            );
+          },
+    );
+    await _openMenuItem(tester, 'Mailboxes');
+    await tester.tap(find.text('Add mailbox'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Outlook'));
+    await _finishNavigation(tester);
+    expect(find.text('Reading your inbox…'), findsOneWidget);
+    expect(find.byType(LinearProgressIndicator), findsOneWidget);
+
+    read.complete();
+    await tester.pumpAndSettle();
+    expect(
+      find.text('Outlook sign-in could not finish. Try again.'),
+      findsOneWidget,
+    );
+    expect(find.byType(LinearProgressIndicator), findsNothing);
+    expect(find.text('No mailboxes connected'), findsOneWidget);
+    expect(server.removedAuthorizations, ['outlook-auth']);
+  });
+
+  for (final android in [false, true]) {
+    testWidgets(
+      'Pages and searches Outlook ${android ? 'on Android' : 'in the app'}',
+      (tester) async {
+        final workspace = _TestWorkspace(const [_outlook]);
+        final server = OutlookServer();
+        for (var index = 1; index <= 25; index++) {
+          server.receive('mail-$index', subject: 'Receipt $index');
+        }
+        await const CointrailStore().saveCursor(_outlook.id, server.checkpoint);
+        await workspace.start(
+          tester,
+          android: android,
+          outlookTransport: server.request,
+        );
+        await _openMenuItem(tester, 'Mailboxes');
+        await tester.tap(find.text(_outlook.username));
+        await tester.pumpAndSettle();
+        expect(find.text('1–20 of 25'), findsOneWidget);
+        expect(find.text('Receipt 25'), findsOneWidget);
+
+        server.requests.clear();
+        await tester.scrollUntilVisible(
+          find.byTooltip('Next page'),
+          300,
+          scrollable: _inboxScroll,
+        );
+        await tester.tap(find.byTooltip('Next page'));
+        await tester.pumpAndSettle();
+        expect(find.text('Page 2 of 2'), findsOneWidget);
+        expect(server.requests, ['headers mail-5 mail-4 mail-3 mail-2 mail-1']);
+
+        server.requests.clear();
+        await tester.tap(find.text('Search emails'));
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.widgetWithText(TextFormField, 'Subject contains'),
+          'receipt 24',
+        );
+        await tester.tap(find.text('Search'));
+        await tester.pumpAndSettle();
+        expect(find.text('1–1 of 1'), findsOneWidget);
+        expect(find.text('Receipt 24'), findsOneWidget);
+        expect(server.requests, ['search']);
+      },
+    );
+  }
+
+  testWidgets('A mailbox being disconnected cannot be reconnected', (
+    tester,
+  ) async {
+    final workspace = _TestWorkspace(const [_outlook]);
+    final server = OutlookServer();
+    const store = CointrailStore();
+    await store.saveCursor(_outlook.id, server.checkpoint);
+    await store.setReconnectRequired(_outlook.id);
+    await workspace.start(tester, outlookTransport: server.request);
+    await _openMenuItem(tester, 'Mailboxes');
+    await tester.tap(find.text(_outlook.username));
+    await tester.pumpAndSettle();
+    final reconnect = find.widgetWithText(TextButton, 'Reconnect');
+    expect(tester.widget<TextButton>(reconnect).onPressed, isNotNull);
+
+    final removal = server.holdRemoval = Completer<void>();
+    await tester.tap(find.byTooltip('Disconnect mailbox'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, 'Disconnect'));
+    await _finishNavigation(tester);
+    expect(tester.widget<TextButton>(reconnect).onPressed, isNull);
+
+    removal.complete();
+    await tester.pumpAndSettle();
+    expect(server.signInHints, isEmpty);
+    expect(await store.accounts(), isEmpty);
+    expect(find.text('Connect a mailbox'), findsOneWidget);
+  });
+
+  testWidgets('The IMAP form points personal Outlook hosts to Outlook', (
+    tester,
+  ) async {
+    final workspace = _TestWorkspace(const []);
+    await workspace.start(tester);
+    await _openMenuItem(tester, 'Mailboxes');
+    await tester.tap(find.text('Add mailbox'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Other'));
+    await tester.pumpAndSettle();
+
+    final hint = find.text(
+      'Choose Outlook to connect a personal Microsoft mailbox.',
+    );
+    for (final (host, blocked) in const [
+      ('imap-mail.outlook.com', true),
+      ('imap.hotmail.com', true),
+      ('live.com', true),
+      ('outlook.office365.com', false),
+      ('imap.notoutlook.com', false),
+    ]) {
+      await tester.enterText(
+        find.widgetWithText(TextFormField, 'IMAP server'),
+        host,
+      );
+      await tester.tap(find.widgetWithText(FilledButton, 'Connect'));
+      await tester.pumpAndSettle();
+      expect(hint, blocked ? findsOneWidget : findsNothing, reason: host);
+    }
+    expect(workspace.commands, isEmpty);
   });
 
   testWidgets('Opens each Inbox and disconnects the selected card only', (
@@ -325,6 +572,13 @@ void main() {
 Finder _cardFor(MailboxAccount account) =>
     find.widgetWithText(Card, account.username);
 
+final _inboxScroll = find
+    .byWidgetPredicate(
+      (widget) =>
+          widget is Scrollable && widget.axisDirection == AxisDirection.down,
+    )
+    .last;
+
 final _reloadProgress = find.byWidgetPredicate(
   (widget) =>
       widget is CircularProgressIndicator &&
@@ -342,6 +596,27 @@ Future<void> _openMenuItem(WidgetTester tester, String item) async {
   await tester.tap(find.byTooltip('App menu'));
   await tester.pumpAndSettle();
   await tester.tap(find.text(item));
+  await tester.pumpAndSettle();
+}
+
+Future<void> _chooseOutlook(WidgetTester tester) async {
+  await tester.tap(find.text('Add mailbox'));
+  await tester.pumpAndSettle();
+  await tester.tap(find.text('Outlook'));
+  await tester.pumpAndSettle();
+}
+
+Future<void> _resume(WidgetTester tester) async {
+  for (final state in const [
+    AppLifecycleState.inactive,
+    AppLifecycleState.hidden,
+    AppLifecycleState.paused,
+    AppLifecycleState.hidden,
+    AppLifecycleState.inactive,
+    AppLifecycleState.resumed,
+  ]) {
+    tester.binding.handleAppLifecycleStateChanged(state);
+  }
   await tester.pumpAndSettle();
 }
 
@@ -459,9 +734,17 @@ class _TestWorkspace {
   final _cache = InboxCache(const CointrailStore(), shared: true);
   Completer<Map<String, Object>>? _pendingReload;
 
-  Future<void> start(WidgetTester tester, {bool android = false}) async {
+  Future<void> start(
+    WidgetTester tester, {
+    bool android = false,
+    OutlookHttpTransport? outlookTransport,
+  }) async {
     await tester.pumpWidget(
-      MyApp(androidSync: android, openImapSession: _openSession),
+      MyApp(
+        androidSync: android,
+        openImapSession: _openSession,
+        outlookTransport: outlookTransport,
+      ),
     );
     await tester.pumpAndSettle();
   }

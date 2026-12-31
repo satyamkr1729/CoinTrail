@@ -1,6 +1,6 @@
 import 'mail_content.dart';
 
-enum MailboxProvider { gmail, imap }
+enum MailboxProvider { gmail, imap, outlook }
 
 class MailboxAccount {
   const MailboxAccount.imap({
@@ -8,12 +8,22 @@ class MailboxAccount {
     required String this.host,
     required int this.port,
     required this.username,
-  }) : provider = MailboxProvider.imap;
+  }) : provider = MailboxProvider.imap,
+       authorizationId = null;
 
   const MailboxAccount.gmail({required this.id, required this.username})
     : provider = MailboxProvider.gmail,
       host = null,
-      port = null;
+      port = null,
+      authorizationId = null;
+
+  const MailboxAccount.outlook({
+    required this.id,
+    required this.username,
+    required String this.authorizationId,
+  }) : provider = MailboxProvider.outlook,
+       host = null,
+       port = null;
 
   factory MailboxAccount.fromJson(Map<String, dynamic> json) =>
       switch (MailboxProvider.values.byName(json['provider'] as String)) {
@@ -27,6 +37,11 @@ class MailboxAccount {
           id: json['id'] as String,
           username: json['username'] as String,
         ),
+        MailboxProvider.outlook => MailboxAccount.outlook(
+          id: json['id'] as String,
+          username: json['username'] as String,
+          authorizationId: json['authorizationId'] as String,
+        ),
       };
 
   final String id;
@@ -34,8 +49,14 @@ class MailboxAccount {
   final String username;
   final String? host;
   final int? port;
+  final String? authorizationId;
 
-  String get label => '$username · ${host ?? 'Gmail'}';
+  String get label =>
+      '$username · ${switch (provider) {
+        MailboxProvider.gmail => 'Gmail',
+        MailboxProvider.imap => host!,
+        MailboxProvider.outlook => 'Outlook',
+      }}';
 
   Map<String, Object> toJson() => {
     'id': id,
@@ -43,11 +64,17 @@ class MailboxAccount {
     'username': username,
     'host': ?host,
     'port': ?port,
+    'authorizationId': ?authorizationId,
   };
 }
 
 class InboxCursor {
-  const InboxCursor({required this.token, this.generation, this.boundary});
+  const InboxCursor({
+    required this.token,
+    this.generation,
+    this.boundary,
+    this.pending,
+  });
 
   factory InboxCursor.fromJson(Map<String, dynamic> json) => InboxCursor(
     token: json['token'] as String,
@@ -59,16 +86,21 @@ class InboxCursor {
       ),
       _ => null,
     },
+    pending: (json['pending'] as List?)?.cast<String>(),
   );
 
   final String token;
   final String? generation;
   final DateTime? boundary;
 
+  /// Mail still to capture, for a provider whose token covers a whole round.
+  final List<String>? pending;
+
   Map<String, Object> toJson() => {
     'token': token,
     'generation': ?generation,
     'boundary': ?boundary?.millisecondsSinceEpoch,
+    'pending': ?pending,
   };
 }
 
@@ -153,9 +185,13 @@ abstract interface class MailboxSession {
   });
   Future<List<MailHeader>> headers(List<String> ids);
   Stream<MailboxDownload> messages(List<String> ids);
+
+  /// [knownIds] are the inbox IDs saved by the previous sync, for a provider
+  /// whose changes don't tell arrivals from updates.
   Future<MailboxChanges> changes(
     InboxCursor checkpoint, {
     bool includeInbox = true,
+    Set<String>? knownIds,
   });
   void close();
 }

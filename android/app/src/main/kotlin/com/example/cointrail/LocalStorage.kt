@@ -75,6 +75,9 @@ internal class LocalStorage private constructor(context: Context) :
                 "deleteValue" -> deleteValue(required("key"))
                 "inboxCacheDirectory" -> inboxCacheDirectory.path
                 "listTransactions" -> listTransactions()
+                "existingTransactionHashes" -> existingTransactionHashes(
+                    requireNotNull(call.argument<List<String>>("hashes")),
+                )
                 "insertTransaction" -> insertTransaction(call, required("hash"), required("captureMetadata"))
                 "updateTransaction" -> {
                     updateTransaction(required("hash"), transactionValues(call))
@@ -137,6 +140,18 @@ internal class LocalStorage private constructor(context: Context) :
     private fun deleteValue(key: String): Nothing? {
         writableDatabase.delete("app_values", "key = ?", arrayOf(key))
         return null
+    }
+
+    private fun existingTransactionHashes(hashes: List<String>): List<String> = buildList {
+        for (group in hashes.chunked(100)) {
+            val placeholders = group.joinToString(",") { "?" }
+            readableDatabase.rawQuery(
+                "SELECT hash FROM transactions WHERE hash IN ($placeholders)",
+                group.toTypedArray(),
+            ).use { cursor ->
+                while (cursor.moveToNext()) add(cursor.getString(0))
+            }
+        }
     }
 
     private fun listTransactions(): List<Map<String, Any?>> = readableDatabase.rawQuery(

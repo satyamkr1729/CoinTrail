@@ -4,6 +4,7 @@ import 'app_log.dart';
 import 'imap.dart';
 import 'inbox_cache.dart';
 import 'mailbox.dart';
+import 'outlook.dart';
 import 'workspace.dart';
 
 class AndroidMailSync {
@@ -60,7 +61,7 @@ class AndroidMailSync {
     }
   }
 
-  Future<void> runWorker() async {
+  Future<void> runWorker({OutlookHttpTransport? outlookTransport}) async {
     final elapsed = Stopwatch()..start();
     var mailboxCount = 0;
     var completed = 0;
@@ -78,7 +79,10 @@ class AndroidMailSync {
       final notifyInBackground =
           !targeted && request?['notifyTransactions'] == true;
       const store = CointrailStore();
-      const workspace = MailWorkspace(store);
+      final workspace = MailWorkspace(
+        store,
+        outlookTransport: outlookTransport,
+      );
       final cache = InboxCache(store, shared: true);
       final (accounts, rules, categorySettings) = await (
         store.accounts(),

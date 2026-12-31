@@ -6,6 +6,7 @@ import 'inbox_cache.dart';
 import 'inbox_search.dart';
 import 'mail_content.dart';
 import 'mailbox.dart';
+import 'outlook.dart';
 import 'workspace.dart';
 
 typedef InboxPage = ({
@@ -61,6 +62,12 @@ class InboxLoader {
       if (result.tooLarge) throw const MailboxMessageTooLarge();
       final message = result.message;
       if (message == null) {
+        if (session is OutlookSession &&
+            session.failedIds.contains(messageId)) {
+          throw const OutlookException(
+            'This email could not be downloaded. Try again.',
+          );
+        }
         await cache.remove(id, generation, [messageId]);
       } else {
         await cache.saveMessage(id, generation, message);
@@ -99,6 +106,10 @@ class InboxLoader {
       }
     }
 
+    // Outlook's sync finds mail moved into the Inbox by its absence from the saved
+    // index. Only the sync updates it, or it would miss mail listed here first.
+    final savesIndex =
+        query.isEmpty && account.provider != MailboxProvider.outlook;
     return workspace.withSession(account, (session) async {
       if (!isCurrent()) return null;
       final currentGeneration = session.generation;
@@ -126,7 +137,7 @@ class InboxLoader {
           },
         );
         if (!isCurrent()) return null;
-        if (query.isEmpty) {
+        if (savesIndex) {
           final pruning = cache.prune(id, currentGeneration, ids.toSet());
           if (cache.shared) {
             await pruning;
@@ -152,7 +163,7 @@ class InboxLoader {
             .where((id) => !resolved.containsKey(id))
             .toSet();
         if (missing.isEmpty) {
-          if (searched && query.isEmpty) {
+          if (searched && savesIndex) {
             await cache.saveIndex(id, currentGeneration, ids);
           }
           return (

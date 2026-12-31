@@ -16,6 +16,8 @@ import 'inbox_search.dart';
 import 'mail_content.dart';
 import 'mail_sync.dart';
 import 'mailbox.dart';
+import 'outlook.dart';
+import 'outlook_auth.dart';
 import 'rule_editor.dart';
 import 'rules.dart';
 import 'search_field.dart';
@@ -37,11 +39,13 @@ class MyApp extends StatefulWidget {
     super.key,
     this.store = const CointrailStore(),
     this.openImapSession,
+    this.outlookTransport,
     this.androidSync = false,
   });
 
   final CointrailStore store;
   final ImapConnector? openImapSession;
+  final OutlookHttpTransport? outlookTransport;
   final bool androidSync;
 
   @override
@@ -137,6 +141,7 @@ class _MyAppState extends State<MyApp> {
     home: _Home(
       store: widget.store,
       openImapSession: widget.openImapSession,
+      outlookTransport: widget.outlookTransport,
       androidSync: widget.androidSync,
       themeMode: _themeMode,
       onThemeModeChanged: _loadingTheme || _savingTheme ? null : _setThemeMode,
@@ -148,6 +153,7 @@ class _Home extends StatefulWidget {
   const _Home({
     required this.store,
     this.openImapSession,
+    this.outlookTransport,
     required this.androidSync,
     required this.themeMode,
     required this.onThemeModeChanged,
@@ -155,6 +161,7 @@ class _Home extends StatefulWidget {
 
   final CointrailStore store;
   final ImapConnector? openImapSession;
+  final OutlookHttpTransport? outlookTransport;
   final bool androidSync;
   final ThemeMode themeMode;
   final Future<void> Function(ThemeMode mode)? onThemeModeChanged;
@@ -182,6 +189,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   late final MailWorkspace _workspace = MailWorkspace(
     widget.store,
     openSession: widget.openImapSession,
+    outlookTransport: widget.outlookTransport,
   );
   late final InboxCache _inboxCache = InboxCache(
     widget.store,
@@ -194,6 +202,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   Set<String> _reconnectIds = {};
   int _authRequest = 0;
   bool _editingMailbox = false;
+  String? _connectProgress;
   final _emailRules = ValueNotifier<List<MailRule>>(const []);
   final _emailRuleSearch = TextEditingController();
   CategoryRuleSettings? _categorySettings;
@@ -549,7 +558,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     }
     if (_rules.isEmpty &&
         !_accounts.any(
-          (account) => account.provider == MailboxProvider.gmail,
+          (account) => _syncsInboxInForeground(account.provider),
         )) {
       return Future.value();
     }
@@ -650,7 +659,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
             account,
             rules,
             categorySettings: categorySettings,
-            cache: account.provider == MailboxProvider.gmail
+            cache: _syncsInboxInForeground(account.provider)
                 ? _inboxCache
                 : null,
           );
@@ -668,7 +677,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     } finally {
       _sync = null;
       await _reloadReconnectStatus();
-      if (_account?.provider == MailboxProvider.gmail) {
+      if (_syncsInboxInForeground(_account?.provider)) {
         _inboxUpdatePending = true;
         unawaited(_updateInboxFromCache(cacheOnly: true));
       }
@@ -963,6 +972,11 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
                         child: _addMailboxButton(),
                       ),
                     ),
+                    if (_connectProgress case final status?)
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
+                        child: _ConnectionProgress(status),
+                      ),
                     Expanded(
                       child: ListView(
                         padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
@@ -971,7 +985,8 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
                             const _Empty(
                               icon: Icons.mail_outline,
                               title: 'No mailboxes connected',
-                              description: 'Use Add mailbox to connect Gmail or another IMAP mailbox.',
+                              description:
+                                  'Connect Gmail, Outlook, or an IMAP mailbox.',
                             ),
                           for (final account in _accounts)
                             _mailboxCard(account),
@@ -995,14 +1010,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
       key: ValueKey(account.id),
       clipBehavior: Clip.antiAlias,
       child: ListTile(
-        leading: switch (account.provider) {
-          MailboxProvider.gmail => Image.asset(
-            'assets/gmail.png',
-            width: 24,
-            height: 24,
-          ),
-          MailboxProvider.imap => const Icon(Icons.mail_outline),
-        },
+        leading: _mailboxIcon(account.provider, 24),
         title: Text(account.username),
         subtitle: reconnectRequired ? const Text('Reconnect required') : null,
         onTap: _opening ? null : () => _showInbox(mailbox: account),
@@ -1037,7 +1045,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
               ),
             IconButton(
               tooltip: 'Disconnect mailbox',
-              onPressed: _canDisconnectMailbox(account)
+              onPressed: _canEditMailbox(account)
                   ? () => _disconnectMailbox(account)
                   : null,
               icon: const Icon(Icons.link_off),
@@ -1474,25 +1482,21 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
         builder: (context) => SimpleDialog(
           title: const Text('Add mailbox'),
           children: [
-            for (final (provider, label, logo) in [
-              (
-                MailboxProvider.gmail,
-                'Gmail',
-                Image.asset('assets/gmail.png', width: 32, height: 32),
-              ),
-              (
-                MailboxProvider.imap,
-                'Other',
-                const Icon(Icons.mail_outline, size: 32),
-              ),
+            for (final (provider, label) in const [
+              (MailboxProvider.gmail, 'Gmail'),
+              (MailboxProvider.outlook, 'Outlook'),
+              (MailboxProvider.imap, 'Other'),
             ])
               ListTile(
                 contentPadding: const EdgeInsets.symmetric(
                   horizontal: 24,
                   vertical: 4,
                 ),
-                leading: logo,
+                leading: _mailboxIcon(provider, 32),
                 title: Text(label),
+                subtitle: provider == MailboxProvider.outlook
+                    ? const Text('Personal Microsoft account')
+                    : null,
                 titleTextStyle: Theme.of(context).textTheme.bodyLarge
                     ?.copyWith(fontSize: 18),
                 trailing: const Icon(Icons.chevron_right),
@@ -1507,6 +1511,16 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
       switch (provider) {
         case MailboxProvider.gmail:
           account = await _workspace.authorizeGmail();
+        case MailboxProvider.outlook:
+          try {
+            account = await _workspace.authorizeOutlook(
+              onProgress: (status) {
+                if (mounted) _setInboxState(() => _connectProgress = status);
+              },
+            );
+          } finally {
+            if (mounted) _setInboxState(() => _connectProgress = null);
+          }
         case MailboxProvider.imap:
           account = await showDialog<MailboxAccount>(
             context: context,
@@ -1534,18 +1548,21 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   }
 
   Future<void> _reconnectMailbox(MailboxAccount account) async {
-    if (_editingMailbox || _mailboxReload?.mailboxId == account.id) return;
+    if (!_canEditMailbox(account)) return;
+    AppLog.debug('mailbox.reconnect_requested', {
+      'provider': account.provider.name,
+    });
     _setInboxState(() => _editingMailbox = true);
     try {
       await _sync;
       if (!mounted) return;
       final MailboxAccount? connected;
       switch (account.provider) {
-        case MailboxProvider.gmail:
+        case MailboxProvider.gmail || MailboxProvider.outlook:
           connected = await _withMailbox(account.id, () async {
-            final authorized = await _workspace.authorizeGmail(
-              reconnect: account,
-            );
+            final authorized = account.provider == MailboxProvider.gmail
+                ? await _workspace.authorizeGmail(reconnect: account)
+                : await _workspace.authorizeOutlook(reconnect: account);
             if (authorized != null && widget.androidSync) {
               await _androidSync.cancelReconnectNotification(account.id);
             }
@@ -1575,8 +1592,18 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
           );
       }
       if (connected == null || !mounted) return;
+      if (account.provider == MailboxProvider.outlook) {
+        _setInboxState(() {
+          _accounts = [
+            for (final item in _accounts)
+              item.id == account.id ? connected! : item,
+          ];
+          if (_account?.id == account.id) _account = connected;
+        });
+      }
       await _reloadReconnectStatus();
       if (!mounted) return;
+      AppLog.info('mailbox.reconnected', {'provider': account.provider.name});
       _notice('Mailbox reconnected.');
       if (!widget.androidSync &&
           _account?.id == account.id &&
@@ -1586,7 +1613,9 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
       if (_sync case final running?) await running;
       if (mounted) unawaited(_syncAccounts(force: true));
     } catch (error, stack) {
-      AppLog.error('mailbox.reconnect_failed', error, stack);
+      AppLog.error('mailbox.reconnect_failed', error, stack, {
+        'provider': account.provider.name,
+      });
       if (mounted) _notice(_errorMessage(error), error: true);
     } finally {
       if (mounted) _setInboxState(() => _editingMailbox = false);
@@ -1629,20 +1658,20 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
           overflow: TextOverflow.ellipsis,
         ),
         trailing: TextButton(
-          onPressed: _editingMailbox || _mailboxReload?.mailboxId == account.id
-              ? null
-              : () => _reconnectMailbox(account),
+          onPressed: _canEditMailbox(account)
+              ? () => _reconnectMailbox(account)
+              : null,
           child: const Text('Reconnect'),
         ),
       ),
     ),
   );
 
-  bool _canDisconnectMailbox(MailboxAccount account) =>
+  bool _canEditMailbox(MailboxAccount account) =>
       !_opening && !_editingMailbox && _mailboxReload?.mailboxId != account.id;
 
   Future<void> _disconnectMailbox(MailboxAccount account) async {
-    if (!_canDisconnectMailbox(account)) return;
+    if (!_canEditMailbox(account)) return;
     AppLog.debug('mailbox.disconnect_requested', {
       'provider': account.provider.name,
     });
@@ -1663,7 +1692,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
         ],
       ),
     );
-    if (confirmed != true || !mounted || !_canDisconnectMailbox(account)) {
+    if (confirmed != true || !mounted || !_canEditMailbox(account)) {
       return;
     }
     try {
@@ -1789,6 +1818,11 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
                       Padding(
                         padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
                         child: _reconnectBanner(reconnect),
+                      ),
+                    if (_connectProgress case final status?)
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+                        child: _ConnectionProgress(status),
                       ),
                     Expanded(
                       child: TransactionsView(
@@ -1997,7 +2031,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
                 const SizedBox(width: 8),
                 IconButton(
                   tooltip: 'Disconnect mailbox',
-                  onPressed: _canDisconnectMailbox(account)
+                  onPressed: _canEditMailbox(account)
                       ? () => _disconnectMailbox(account)
                       : null,
                   icon: const Icon(Icons.link_off),
@@ -2067,7 +2101,10 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
                 _search.isEmpty ? 'Loading inbox…' : 'Searching emails…',
               ),
             ),
-          if (_loading || _opening) const LinearProgressIndicator(),
+          if (_connectProgress case final status?)
+            _ConnectionProgress(status)
+          else if (_loading || _opening)
+            const LinearProgressIndicator(),
         ],
       ),
     );
@@ -2083,8 +2120,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
           const _Empty(
             icon: Icons.mail_outline,
             title: 'Connect a mailbox',
-            description:
-                'Use Add mailbox to connect Gmail or another IMAP mailbox.',
+            description: 'Connect Gmail, Outlook, or an IMAP mailbox.',
           ),
         if (!_loading && hasMailbox && _headers.isEmpty && !_inboxLoadFailed)
           _Empty(
@@ -2405,6 +2441,26 @@ class _Empty extends StatelessWidget {
   );
 }
 
+class _ConnectionProgress extends StatelessWidget {
+  const _ConnectionProgress(this.status);
+
+  final String status;
+
+  @override
+  Widget build(BuildContext context) => Column(
+    mainAxisSize: MainAxisSize.min,
+    crossAxisAlignment: CrossAxisAlignment.stretch,
+    children: [
+      const LinearProgressIndicator(),
+      const SizedBox(height: 8),
+      Semantics(
+        liveRegion: true,
+        child: Text(status, style: Theme.of(context).textTheme.bodyMedium),
+      ),
+    ],
+  );
+}
+
 class _AddMailboxDialog extends StatefulWidget {
   const _AddMailboxDialog({
     required this.existing,
@@ -2427,6 +2483,9 @@ class _AddMailboxDialog extends StatefulWidget {
 }
 
 class _AddMailboxDialogState extends State<_AddMailboxDialog> {
+  // Work accounts use outlook.office365.com and can still connect with IMAP.
+  static final _outlookHost = RegExp(r'(^|\.)(outlook|hotmail|live)\.com$');
+
   final _form = GlobalKey<FormState>();
   final _host = TextEditingController();
   final _port = TextEditingController(text: '993');
@@ -2526,15 +2585,7 @@ class _AddMailboxDialogState extends State<_AddMailboxDialog> {
           ),
           if (_progress case final status?) ...[
             const SizedBox(height: 12),
-            const LinearProgressIndicator(),
-            const SizedBox(height: 8),
-            Semantics(
-              liveRegion: true,
-              child: Text(
-                status,
-                style: Theme.of(context).textTheme.bodyMedium,
-              ),
-            ),
+            _ConnectionProgress(status),
           ],
           if (_error case final error?) ...[
             const SizedBox(height: 8),
@@ -2585,6 +2636,9 @@ class _AddMailboxDialogState extends State<_AddMailboxDialog> {
                       'imap.googlemail.com',
                     }.contains(host)) {
                       return 'Choose Gmail to connect a Google mailbox.';
+                    }
+                    if (_outlookHost.hasMatch(host)) {
+                      return 'Choose Outlook to connect a personal Microsoft mailbox.';
                     }
                     return RegExp(r'^[a-zA-Z0-9][a-zA-Z0-9.-]*$').hasMatch(host)
                         ? null
@@ -2659,10 +2713,27 @@ class _AddMailboxDialogState extends State<_AddMailboxDialog> {
   );
 }
 
+Widget _mailboxIcon(MailboxProvider provider, double size) =>
+    switch (provider) {
+      MailboxProvider.gmail => Image.asset(
+        'assets/gmail.png',
+        width: size,
+        height: size,
+      ),
+      MailboxProvider.outlook => Icon(Icons.mail, size: size),
+      MailboxProvider.imap => Icon(Icons.mail_outline, size: size),
+    };
+
+bool _syncsInboxInForeground(MailboxProvider? provider) =>
+    provider == MailboxProvider.gmail || provider == MailboxProvider.outlook;
+
 String _errorMessage(Object error) => switch (error) {
   ImapException() => error.message,
   GmailException() => error.message,
-  GmailAuthException() || MailboxMessageTooLarge() => error.toString(),
+  OutlookException() => error.message,
+  GmailAuthException() ||
+  OutlookAuthException() ||
+  MailboxMessageTooLarge() => error.toString(),
   MailboxReconnectRequired() => error.message,
   FormatException() => error.message,
   _ => 'Something went wrong. Please try again.',

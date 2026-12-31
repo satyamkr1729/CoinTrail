@@ -14,6 +14,8 @@ import 'imap_mailbox.dart';
 import 'inbox_cache.dart';
 import 'mail_content.dart';
 import 'mailbox.dart';
+import 'outlook.dart';
+import 'outlook_auth.dart';
 import 'payment_mode.dart';
 import 'rules.dart';
 import 'transaction_category.dart';
@@ -171,6 +173,13 @@ class CointrailStore {
       MailboxAccount.fromJson(value),
   ];
 
+  Future<MailboxAccount?> account(String id) async {
+    final row = (await _values('account/$id'))
+        .where((row) => row['id'] == id)
+        .firstOrNull;
+    return row == null ? null : MailboxAccount.fromJson(row);
+  }
+
   Future<bool> hasMailbox(String id) async =>
       (await _values('account/$id')).any((row) => row['id'] == id);
 
@@ -240,6 +249,10 @@ class CointrailStore {
       rethrow;
     }
   }
+
+  /// Saves a reconnected account, whose authorization can be a new one.
+  Future<void> updateAccount(MailboxAccount account) =>
+      _write('account/${account.id}', account.toJson());
 
   Future<void> removeAccount(MailboxAccount account) async {
     await _delete('account/${account.id}');
@@ -338,6 +351,15 @@ class CointrailStore {
   Future<String?> readTransactionEmailBody(String hash) =>
       channel.invokeMethod<String>('readTransactionEmailBody', {'hash': hash});
 
+  Future<Set<String>> existingTransactionHashes(Iterable<String> hashes) async {
+    if (hashes.isEmpty) return const {};
+    final values = await channel.invokeListMethod<String>(
+      'existingTransactionHashes',
+      {'hashes': hashes.toList()},
+    );
+    return values?.toSet() ?? const {};
+  }
+
   Future<void> deleteTransactions(Iterable<String> hashes) => channel
       .invokeMethod<void>('deleteTransactions', {'hashes': hashes.toList()});
 
@@ -346,13 +368,20 @@ class CointrailStore {
 }
 
 class MailWorkspace {
-  const MailWorkspace(this.store, {this.openSession, this.gmailTransport});
+  const MailWorkspace(
+    this.store, {
+    this.openSession,
+    this.gmailTransport,
+    this.outlookTransport,
+  });
 
   final CointrailStore store;
   final ImapConnector? openSession;
   final GmailHttpTransport? gmailTransport;
+  final OutlookHttpTransport? outlookTransport;
 
   static const _gmailAuth = GmailAuth();
+  static const _outlookAuth = OutlookAuth();
 
   Future<T> withSession<T>(
     MailboxAccount account,
@@ -366,6 +395,7 @@ class MailWorkspace {
           transport: gmailTransport,
         ),
         MailboxProvider.imap => await _connectImap(account),
+        MailboxProvider.outlook => await _connectOutlook(account.id),
       };
       try {
         return await action(session);
@@ -378,6 +408,22 @@ class MailWorkspace {
       }
       rethrow;
     }
+  }
+
+  Future<OutlookSession> _connectOutlook(String id) async {
+    // A reconnect can replace the sign-in while the caller waits for the mailbox.
+    final account = await store.account(id);
+    if (account == null) {
+      throw const FormatException('This mailbox is no longer connected.');
+    }
+    return OutlookSession.open(
+      mailboxId: id,
+      getToken: ({rejectedToken}) => _outlookAuth.accessToken(
+        account.authorizationId!,
+        rejectedToken: rejectedToken,
+      ),
+      transport: outlookTransport,
+    );
   }
 
   Future<MailboxSession> _connectImap(MailboxAccount account) async {
@@ -500,9 +546,91 @@ class MailWorkspace {
     }
   }
 
+  Future<MailboxAccount?> authorizeOutlook({
+    MailboxAccount? reconnect,
+    ImapProgress? onProgress,
+  }) async {
+    final authorization = await _outlookAuth.authorize(
+      email: reconnect?.username,
+    );
+    if (authorization == null) return null;
+    onProgress?.call('Connecting to Outlook…');
+    final startedAt = DateTime.now().toUtc();
+    final authorizationId = authorization.authorizationId;
+    final session = OutlookSession.open(
+      mailboxId: '',
+      getToken: ({rejectedToken}) => rejectedToken == null
+          ? Future.value(authorization.token)
+          : _outlookAuth.accessToken(
+              authorizationId,
+              rejectedToken: rejectedToken,
+            ),
+      transport: outlookTransport,
+    );
+    try {
+      final profile = await session.profile();
+      final account = MailboxAccount.outlook(
+        id: sha256.convert(utf8.encode('outlook\n${profile.id}')).toString(),
+        username: profile.email,
+        authorizationId: authorizationId,
+      );
+      if (reconnect != null && reconnect.id != account.id) {
+        throw const FormatException(
+          'Choose the personal Microsoft account already linked to this mailbox.',
+        );
+      }
+      final connected = await store.hasMailbox(account.id);
+      if (reconnect == null) {
+        if (connected) {
+          throw const FormatException('This mailbox is already connected.');
+        }
+        onProgress?.call('Reading your inbox…');
+        final checkpoint = await session.initialCheckpoint(startedAt);
+        onProgress?.call('Saving mailbox…');
+        await store.addAccount(account, null, checkpoint);
+      } else {
+        if (!connected) {
+          throw const FormatException('This mailbox is no longer connected.');
+        }
+        await store.updateAccount(account);
+        await store.clearReconnectRequired(account.id);
+      }
+      AppLog.info('mailbox.outlook_authorized', {
+        'reconnect': reconnect != null,
+      });
+      return account;
+    } catch (error) {
+      await _discardOutlook(authorizationId);
+      if (error is MailboxReconnectRequired) throw const OutlookAuthException();
+      rethrow;
+    } finally {
+      session.close();
+    }
+  }
+
+  /// Removes a sign-in that could not be used, unless a mailbox depends on it.
+  Future<void> _discardOutlook(String authorizationId) async {
+    try {
+      final accounts = await store.accounts();
+      if (accounts.any((item) => item.authorizationId == authorizationId)) {
+        return;
+      }
+      await _outlookAuth.remove(authorizationId);
+    } catch (error, stack) {
+      AppLog.error(
+        'mailbox.outlook_authorization_cleanup_failed',
+        error,
+        stack,
+      );
+    }
+  }
+
   Future<void> removeAccount(MailboxAccount account) async {
     if (account.provider == MailboxProvider.gmail) {
       await _gmailAuth.remove(account.id);
+    }
+    if (account.provider == MailboxProvider.outlook) {
+      await _outlookAuth.remove(account.authorizationId!);
     }
     await store.removeAccount(account);
   }
@@ -586,7 +714,8 @@ class MailWorkspace {
         ids,
         bySender,
         categorySettings,
-        logMessages: AppLog.debugEnabled,
+        logMessages:
+            AppLog.debugEnabled && account.provider != MailboxProvider.outlook,
         onOutcome: (outcome) {
           processed++;
           switch (outcome) {
@@ -600,6 +729,11 @@ class MailWorkspace {
           showCounts();
         },
       );
+      if (session is OutlookSession && session.failedIds.isNotEmpty) {
+        throw const OutlookException(
+          'Some emails could not be downloaded. Scan again to retry them.',
+        );
+      }
     });
   }
 
@@ -624,8 +758,26 @@ class MailWorkspace {
       final changes = await session.changes(
         cursor,
         includeInbox: cache != null,
+        knownIds: (await cache?.index(
+          account.id,
+          allowExpired: true,
+        ))?.ids.toSet(),
       );
+      final pending = changes.checkpoint.pending;
       if (cache != null) {
+        if (pending != null && pending.isNotEmpty) {
+          // The new index makes these messages known. If this sync stops before
+          // saving its checkpoint, the repeated round finds them here instead.
+          await store.saveCursor(
+            account.id,
+            InboxCursor(
+              token: cursor.token,
+              generation: cursor.generation,
+              boundary: cursor.boundary,
+              pending: pending,
+            ),
+          );
+        }
         await _refreshInbox(cache, account.id, session, changes);
       }
 
@@ -633,7 +785,13 @@ class MailWorkspace {
           ? const <String>[]
           : changes.captureIds;
       final checkpointAfter = changes.checkpointAfter;
-      if (changes.reset && checkpointAfter != null && candidates.isNotEmpty) {
+      if (pending != null) {
+        // This checkpoint lists the mail still to capture, so a failed capture
+        // or a wait for the first rule never repeats the round.
+        await store.saveCursor(account.id, changes.checkpoint);
+      } else if (changes.reset &&
+          checkpointAfter != null &&
+          candidates.isNotEmpty) {
         await store.saveCursor(account.id, checkpointAfter('0'));
       }
       var saved = 0;
@@ -662,6 +820,14 @@ class MailWorkspace {
             checkpointAfter(last).token != changes.checkpoint.token) {
           await store.saveCursor(account.id, changes.checkpoint);
         }
+      }
+      if (session is OutlookSession && session.failedIds.isNotEmpty) {
+        AppLog.error(
+          'outlook.messages_deferred',
+          const OutlookException('Some emails could not be downloaded.'),
+          StackTrace.current,
+          {'messages': session.failedIds.length},
+        );
       }
       _logSync(candidates.length, saved, changes.reset, elapsed);
     });
@@ -808,6 +974,9 @@ class MailWorkspace {
                 header.id!: header,
             }
           : await cachedHeaders(cache, accountId!, session, batch);
+      final alreadySaved = session is OutlookSession
+          ? await _savedOutlook(session.mailboxId, batch, headers, bySender)
+          : const <String>{};
       await _scanBatch(
         session,
         batch,
@@ -816,11 +985,35 @@ class MailWorkspace {
         categorySettings,
         logMessages: logMessages,
         offset: index,
+        alreadySaved: alreadySaved,
         onOutcome: onOutcome,
         onTransactionSaved: onTransactionSaved,
       );
       if (onBatch != null) await onBatch(batch.last);
     }
+  }
+
+  /// An Outlook transaction's hash is known before its message is downloaded.
+  Future<Set<String>> _savedOutlook(
+    String mailboxId,
+    List<String> batch,
+    Map<String, MailHeader> headers,
+    Map<String, List<MailRule>> bySender,
+  ) async {
+    final hashes = {
+      for (final id in batch)
+        if (bySender.containsKey(headers[id]?.sender))
+          id: outlookMessageHash(mailboxId, id),
+    };
+    final existing = await store.existingTransactionHashes(hashes.values);
+    AppLog.debug('outlook.capture_existing_checked', {
+      'candidates': hashes.length,
+      'alreadySaved': existing.length,
+    });
+    return {
+      for (final entry in hashes.entries)
+        if (existing.contains(entry.value)) entry.key,
+    };
   }
 
   Future<void> _scanBatch(
@@ -831,17 +1024,24 @@ class MailWorkspace {
     CategoryRuleSettings categorySettings, {
     bool logMessages = false,
     int offset = 0,
+    Set<String> alreadySaved = const {},
     void Function(_CaptureOutcome)? onOutcome,
     Future<void> Function(SavedTransaction transaction)? onTransactionSaved,
   }) async {
     final downloads = StreamIterator(
       session.messages([
         for (final id in batch)
-          if (bySender.containsKey(headers[id]?.sender)) id,
+          if (!alreadySaved.contains(id) &&
+              bySender.containsKey(headers[id]?.sender))
+            id,
       ]),
     );
     try {
       for (final (index, id) in batch.indexed) {
+        if (alreadySaved.contains(id)) {
+          onOutcome?.call(_CaptureOutcome.duplicate);
+          continue;
+        }
         final header = headers[id];
         final email = logMessages
             ? <String, Object>{

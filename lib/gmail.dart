@@ -351,6 +351,7 @@ class GmailSession implements MailboxSession {
   Future<MailboxChanges> changes(
     InboxCursor checkpoint, {
     bool includeInbox = true,
+    Set<String>? knownIds,
   }) async {
     final boundary = DateTime.now().toUtc();
     final touched = <String>{};

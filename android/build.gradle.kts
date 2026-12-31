@@ -2,6 +2,10 @@ allprojects {
     repositories {
         google()
         mavenCentral()
+        // MSAL depends on Microsoft's dual-screen library, which is only published here.
+        maven("https://pkgs.dev.azure.com/MicrosoftDeviceSDK/DuoSDK-Public/_packaging/Duo-SDK-Feed/maven/v1") {
+            content { includeGroup("com.microsoft.device.display") }
+        }
     }
 }
 

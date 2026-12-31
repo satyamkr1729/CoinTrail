@@ -131,6 +131,7 @@ class ImapMailboxSession implements MailboxSession {
   Future<MailboxChanges> changes(
     InboxCursor checkpoint, {
     bool includeInbox = true,
+    Set<String>? knownIds,
   }) async {
     final reset = checkpoint.generation != generation;
     final last = reset ? 0 : int.parse(checkpoint.token);
