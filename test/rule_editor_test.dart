@@ -344,7 +344,11 @@ void main() {
       (label) => label != RuleField.ignore,
     )) {
       final tile = tester.widget<ListTile>(_configuredValueOption(label));
-      expect(tile.enabled, label == RuleField.instrument, reason: label.label);
+      expect(
+        tile.enabled,
+        label == RuleField.instrument || label == RuleField.description,
+        reason: label.label,
+      );
     }
     expect(
       find.descendant(
@@ -488,7 +492,9 @@ void main() {
       final tile = tester.widget<ListTile>(_configuredValueOption(field));
       expect(
         tile.enabled,
-        field == RuleField.merchant || field == RuleField.instrument,
+        field == RuleField.merchant ||
+            field == RuleField.instrument ||
+            field == RuleField.description,
         reason: field.label,
       );
     }
@@ -576,6 +582,160 @@ void main() {
     await tester.pumpAndSettle();
     expect(transaction?.merchant, RuleValues.unavailableMerchant);
     expect(transaction?.merchantDisplayName, 'Not Available');
+  });
+
+  testWidgets('labels a description and restores it when editing', (
+    tester,
+  ) async {
+    MailMessage withNote(String note) => MailMessage(
+      header: _sample.header,
+      body: '${_sample.body}\nNote: $note',
+      hash: note,
+    );
+    final message = withNote('Team lunch');
+    MailRule? saved;
+    Future<void> save(MailRule rule) async => saved = rule;
+
+    await _openRuleEditor(tester, message: message, onSave: save);
+    await _labelWord(
+      tester,
+      'Team lunch',
+      RuleField.description,
+      exactRange: true,
+    );
+    await tester.tap(find.text('Save rule'));
+    await tester.pumpAndSettle();
+    final created = saved!;
+    expect(created.match(message)?.description, 'Team lunch');
+
+    await _openRuleEditor(
+      tester,
+      message: message,
+      previous: MailRule.fromJson(created.toJson()),
+      onSave: save,
+    );
+    expect(find.byTooltip('Remove Description label'), findsOneWidget);
+    final body = _sampleText(RuleTextSource.body);
+    await _revealRuleEditorItem(tester, body);
+    final highlighted = tester
+        .widget<SelectableText>(body)
+        .textSpan!
+        .children!
+        .whereType<TextSpan>()
+        .singleWhere((span) => span.text == 'Team lunch');
+    expect(highlighted.style?.backgroundColor, isNotNull);
+    await tester.tap(find.text('Save changes'));
+    await tester.pumpAndSettle();
+    expect(saved!.id, created.id);
+    expect(
+      saved!.match(withNote('Office snacks'))?.description,
+      'Office snacks',
+    );
+  });
+
+  testWidgets('keeps a typed description when editing', (tester) async {
+    MailRule? saved;
+    Future<void> save(MailRule rule) async => saved = rule;
+    final field = find.byKey(const ValueKey('configured-value-description'));
+
+    await _openRuleEditor(tester, message: _sample, onSave: save);
+    await _openConfiguredValueDrawer(tester);
+    await tester.tap(_configuredValueOption(RuleField.description));
+    await tester.pumpAndSettle();
+    await _revealRuleEditorItem(tester, field);
+    await tester.enterText(field, '  Team lunch  ');
+    await tester.tap(find.text('Save rule'));
+    await tester.pumpAndSettle();
+    final created = saved!;
+    expect(created.configuredValues, {RuleField.description: 'Team lunch'});
+
+    await _openRuleEditor(
+      tester,
+      message: _sample,
+      previous: MailRule.fromJson(created.toJson()),
+      onSave: save,
+    );
+    await _revealRuleEditorItem(tester, field);
+    expect(
+      find.descendant(of: field, matching: find.text('Team lunch')),
+      findsOneWidget,
+    );
+    await tester.tap(find.text('Save changes'));
+    await tester.pumpAndSettle();
+    expect(saved!.id, created.id);
+    expect(saved!.configuredValues, created.configuredValues);
+    expect(saved!.match(_secondMessage)?.description, 'Team lunch');
+  });
+
+  testWidgets('previews a description only when present without logging it', (
+    tester,
+  ) async {
+    final logs = <String>[];
+    final previousDebugPrint = debugPrint;
+    debugPrint = (message, {wrapWidth}) => logs.add(message ?? '');
+    addTearDown(() => debugPrint = previousDebugPrint);
+
+    const description = 'Team lunch';
+    final noted = MailMessage(
+      header: _sample.header,
+      body: '${_sample.body}\nNote: $description',
+      hash: 'noted',
+    );
+    final start = noted.body.indexOf(description);
+    final labeled = MailRule.fromSample(
+      name: 'Labeled description',
+      sample: noted,
+      marks: [
+        ..._categoryRuleMarks,
+        TextMark(start, start + description.length, RuleField.description),
+      ],
+    );
+    final typed = MailRule.fromSample(
+      name: 'Typed description',
+      sample: _sample,
+      marks: _categoryRuleMarks,
+      configuredValues: const {RuleField.description: description},
+    );
+    final absent = MailRule.fromSample(
+      name: 'No description',
+      sample: _sample,
+      marks: _categoryRuleMarks,
+    );
+
+    for (final (message, rule, hasDescription) in [
+      (noted, labeled, true),
+      (_sample, typed, true),
+      (_sample, absent, false),
+    ]) {
+      logs.clear();
+      await tester.pumpWidget(
+        MaterialApp(
+          key: ValueKey(rule.id),
+          home: MessagePage(
+            message: message,
+            rules: [rule],
+            categorySettings: CategoryRuleSettings(),
+            onSaveRule: (_) async {},
+            onSaveTransaction: (_, _, _) async => throw StateError('Failure'),
+          ),
+        ),
+      );
+      await tester.tap(find.text('Test rules'));
+      await tester.pumpAndSettle();
+      final matcher = hasDescription ? findsOneWidget : findsNothing;
+      expect(find.text('Description'), matcher, reason: rule.name);
+      expect(find.text(description), matcher, reason: rule.name);
+
+      await tester.tap(find.text('Save transaction'));
+      await tester.pumpAndSettle();
+      expect(
+        logs.singleWhere(
+          (line) => line.contains('transaction.manual_save_failed '),
+        ),
+        contains('"hasDescription":$hasDescription'),
+      );
+      expect(logs.join('\n'), isNot(contains(description)));
+    }
   });
 
   testWidgets('Identifies rules in traces without logging captured values', (
@@ -699,7 +859,9 @@ void main() {
           sender: 'bank@example.com',
           subject: 'Timed alert',
         ),
-        body: 'Amount: 50\nPaid to: Acme\nCard: Visa\nDate: 2026-12-11\nTime: 17:40',
+        body:
+            'Amount: 50\nPaid to: Acme\nCard: Visa\nDate: 2026-12-11\n'
+            'Time: 17:40\nNote: Lunch',
         hash: 'timed-with-card',
       );
       const selections = {
@@ -708,6 +870,7 @@ void main() {
         RuleField.instrument: 'Visa',
         RuleField.transactionDate: '2026-12-11',
         RuleField.transactionTime: '17:40',
+        RuleField.description: 'Lunch',
       };
       final marks = [
         for (final entry in selections.entries)

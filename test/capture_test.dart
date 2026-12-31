@@ -39,6 +39,7 @@ void main() {
     () async {
       final logs = _recordDebugLogs();
       const instrument = 'Private card';
+      const description = 'Private note';
       const receipt = '${_receiptHeaders}Amount: 30.25';
       final rule = MailRule.fromSample(
         name: 'Amount only',
@@ -47,7 +48,10 @@ void main() {
           Uint8List.fromList(utf8.encode(receipt)),
         ),
         marks: const [TextMark(8, 13, RuleField.amount)],
-        configuredValues: const {RuleField.instrument: instrument},
+        configuredValues: const {
+          RuleField.instrument: instrument,
+          RuleField.description: description,
+        },
         paymentMode: PaymentMode.upiRupay,
       );
       final storedValues = <String, String>{};
@@ -133,6 +137,7 @@ void main() {
       expect(storedTransactions.single['merchant'], 'NA');
       expect(storedTransactions.single['paymentInstrument'], instrument);
       expect(storedTransactions.single['paymentMode'], 'upi_rupay');
+      expect(storedTransactions.single['description'], description);
       final transaction = (await store.transactions()).single;
       expect(transaction.values.merchant, 'NA');
       expect(transaction.values.instrument, instrument);
@@ -140,8 +145,10 @@ void main() {
       expect(transaction.category, TransactionCategory.shopping);
       final evaluation = _captureEntries(logs, 'rule_evaluated').single;
       expect(evaluation['merchantSource'], 'defaulted');
-      expect(evaluation['configuredFields'], ['instrument']);
+      expect(evaluation['configuredFields'], ['instrument', 'description']);
+      expect(evaluation['hasDescription'], isTrue);
       expect(logs.join('\n'), isNot(contains(instrument)));
+      expect(logs.join('\n'), isNot(contains(description)));
 
       await store.updateTransaction(
         transaction.copyWith(description: 'Updated'),
@@ -196,7 +203,9 @@ void main() {
       final sample = MailMessage.parse(
         '1',
         Uint8List.fromList(
-          utf8.encode('${headers('Paid: 12.30')}Merchant: Acme'),
+          utf8.encode(
+            '${headers('Paid: 12.30')}Merchant: Acme\r\nNote: Team lunch',
+          ),
         ),
       );
       final rule = MailRule.fromSample(
@@ -205,6 +214,7 @@ void main() {
         marks: const [
           TextMark(6, 11, RuleField.amount, source: RuleTextSource.subject),
           TextMark(10, 14, RuleField.merchant),
+          TextMark(21, 31, RuleField.description),
         ],
       );
       final matchingHeaders = headers('Paid: 45.60');
@@ -215,7 +225,7 @@ void main() {
         openSession: (_, _, {onProgress}) => _openMailbox(
           [],
           {
-            1: '${matchingHeaders}Merchant: Northstar',
+            1: '${matchingHeaders}Merchant: Northstar\r\nNote: Client dinner',
             2: '${wrongSubject}Merchant: Northstar',
             3: '${matchingHeaders}Store: Northstar',
           },
@@ -238,6 +248,8 @@ void main() {
       final saved = store.saved.values.single.values;
       expect(saved.amountMinor, 4560);
       expect(saved.merchant, 'Northstar');
+      expect(store.saved.values.single.description, 'Client dinner');
+      expect(logs.join('\n'), isNot(contains('Client dinner')));
       final rejections = _captureEntries(
         logs,
         'rule_evaluated',
@@ -263,6 +275,7 @@ void main() {
       name: 'Purchases',
       sample: sample,
       paymentMode: PaymentMode.creditCard,
+      configuredValues: const {RuleField.description: 'Private note'},
       marks: [
         select('1,280.15', RuleField.amount),
         select('First shop', RuleField.merchant),
@@ -327,10 +340,19 @@ void main() {
     expect(first.direction, TransactionDirection.debit);
     expect(first.category, TransactionCategory.shopping);
     expect(first.paymentMode, PaymentMode.creditCard);
+    expect(first.description, 'Private note');
     final failed = _captureEntries(logs, 'message_outcome').last;
     expect(failed, containsPair('outcome', 'failed'));
     expect(failed, containsPair('reason', 'save_failed'));
     expect(failed, containsPair('ruleId', rule.id));
+    expect(
+      logs.singleWhere(
+        (line) =>
+            line.startsWith('Cointrail ERROR capture.transaction_save_failed '),
+      ),
+      contains('"hasDescription":true'),
+    );
+    expect(logs.join('\n'), isNot(contains('Private note')));
 
     store.saved[first.hash] = first.copyWith(
       category: TransactionCategory.groceries,
@@ -355,6 +377,7 @@ void main() {
     expect(store.saved[first.hash]?.category, TransactionCategory.groceries);
     expect(store.saved[first.hash]?.paymentMode, PaymentMode.wallet);
     expect(store.saved.values.last.paymentMode, PaymentMode.upi);
+    expect(store.saved.values.last.description, '');
     expect(
       store.saved.values.last.category,
       TransactionCategory.billsAndUtilities,
@@ -366,6 +389,7 @@ void main() {
     );
     expect(fallback, containsPair('categoryFallback', true));
     expect(fallback, isNot(contains('categoryRulePosition')));
+    expect(fallback, containsPair('hasDescription', false));
     expect(store.cursorAccesses, 0);
 
     final firstBatch = List.generate(100, (index) => index + 2).join(',');
@@ -579,6 +603,7 @@ void main() {
     expect(attempts.first, containsPair('reason', 'template_mismatch'));
     expect(attempts.first, containsPair('block', 1));
     expect(attempts.first, isNot(contains('categoryId')));
+    expect(attempts.first, isNot(contains('hasDescription')));
     expect(attempts[1], containsPair('ruleId', rule.id));
     expect(attempts[1], containsPair('matched', true));
     expect(

@@ -555,13 +555,23 @@ void main() {
         mark(sample.body, '700.00', RuleField.amount),
         mark(sample.body, 'Priya Rao', RuleField.merchant),
       ],
-      configuredValues: {RuleField.instrument: '  Travel card  '},
+      configuredValues: {
+        RuleField.instrument: '  Travel card  ',
+        RuleField.description: '  Monthly top-up  ',
+      },
     );
     final json = jsonDecode(jsonEncode(rule)) as Map<String, dynamic>;
-    expect(json['configuredValues'], {'instrument': 'Travel card'});
+    expect(json['configuredValues'], {
+      'instrument': 'Travel card',
+      'description': 'Monthly top-up',
+    });
     final restored = MailRule.fromJson(json);
-    expect(restored.configuredValues, {RuleField.instrument: 'Travel card'});
+    expect(restored.configuredValues, {
+      RuleField.instrument: 'Travel card',
+      RuleField.description: 'Monthly top-up',
+    });
     expect(restored.match(sample)?.instrument, 'Travel card');
+    expect(restored.match(sample)?.description, 'Monthly top-up');
     expect(
       restored.match(
         MailMessage(
@@ -576,17 +586,22 @@ void main() {
     final legacy = MailRule.fromJson(json..remove('configuredValues'));
     expect(legacy.configuredValues, isEmpty);
     expect(legacy.match(sample)?.instrument, isNull);
+    expect(legacy.match(sample)!.description, isNull);
     final updated = MailRule.fromSample(
       name: restored.name,
       sample: restored.sample.message,
       marks: restored.sample.marks,
-      configuredValues: {RuleField.instrument: '  '},
+      configuredValues: {
+        RuleField.instrument: '  ',
+        RuleField.description: '  ',
+      },
       previous: restored,
     );
     expect(updated.id, restored.id);
     expect(updated.configuredValues, isEmpty);
     expect(updated.toJson(), isNot(contains('configuredValues')));
     expect(updated.match(sample)?.instrument, isNull);
+    expect(updated.match(sample)!.description, isNull);
   });
 
   test('Defaults an omitted or blank merchant to NA for amount-only rules', () {
@@ -668,12 +683,40 @@ void main() {
     );
   });
 
+  test('Keeps a labeled description part of the matching template', () {
+    const subject = 'Wallet receipt';
+    const body = 'Amount: 12.30\nNote: Team lunch';
+    final rule = MailRule.fromSample(
+      name: 'Wallet receipt',
+      sample: emailWithText(subject, body),
+      marks: [
+        mark(body, '12.30', RuleField.amount),
+        mark(body, 'Team lunch', RuleField.description),
+      ],
+    );
+    final restored = MailRule.fromJson(
+      jsonDecode(jsonEncode(rule)) as Map<String, dynamic>,
+    );
+    final match = restored.match(
+      emailWithText(subject, 'Amount: 34.56\nNote: Client dinner'),
+    )!;
+
+    expect(match.description, 'Client dinner');
+    expect(RuleValues.fromJson(match.toJson()).description, 'Client dinner');
+    expect(restored.match(emailWithText(subject, 'Amount: 34.56')), isNull);
+    expect(
+      restored.match(emailWithText(subject, 'Amount: 34.56\nNote:   ')),
+      isNull,
+    );
+  });
+
   test('Rejects unsupported or email-labeled configured values', () {
     final sample = demoMessages.first;
     final marks = [
       mark(sample.body, '280.00', RuleField.amount),
       mark(sample.body, 'Northstar Coffee', RuleField.merchant),
       mark(sample.body, '•• 4821', RuleField.instrument),
+      mark(sample.body, 'HB-10494', RuleField.description),
     ];
     final rule = MailRule.fromSample(
       name: 'Card payments',
@@ -685,6 +728,7 @@ void main() {
       RuleField.transactionDate,
       RuleField.instrument,
       RuleField.merchant,
+      RuleField.description,
     ]) {
       expect(
         () => MailRule.fromSample(
@@ -861,6 +905,7 @@ void main() {
         const values = RuleValues(
           amountMinor: 123456789,
           merchant: '  CAFE ',
+          description: ' Team LUNCH ',
           transactionDate: ' 2026-12-28 ',
           transactionTime: '6:40 PM',
         );
@@ -896,6 +941,17 @@ void main() {
           (RuleField.instrument, CategoryOperator.equals, 'Visa', false),
           (RuleField.instrument, CategoryOperator.contains, 'Visa', false),
           (RuleField.instrument, CategoryOperator.notEquals, 'Visa', false),
+          (RuleField.description, CategoryOperator.equals, 'team lunch', true),
+          (RuleField.description, CategoryOperator.equals, 'lunch', false),
+          (
+            RuleField.description,
+            CategoryOperator.notEquals,
+            'team lunch',
+            false,
+          ),
+          (RuleField.description, CategoryOperator.notEquals, 'dinner', true),
+          (RuleField.description, CategoryOperator.contains, ' Lunch ', true),
+          (RuleField.description, CategoryOperator.contains, 'dinner', false),
         ]) {
           final settings = CategoryRuleSettings(
             rules: [
@@ -923,6 +979,32 @@ void main() {
         }
       },
     );
+
+    test('never matches a missing description', () {
+      for (final operator in CategoryOperator.forField(RuleField.description)) {
+        final settings = CategoryRuleSettings(
+          rules: [
+            CategoryRule(
+              id: 'description',
+              name: 'Description',
+              category: cafeRule.category,
+              conditions: [
+                CategoryCondition(
+                  field: RuleField.description,
+                  operator: operator,
+                  value: 'lunch',
+                ),
+              ],
+            ),
+          ],
+        );
+        expect(
+          resolve(settings, cafeValues).rulePosition,
+          isNull,
+          reason: operator.name,
+        );
+      }
+    });
 
     test('folds mixed connectors left to right', () {
       final settings = CategoryRuleSettings(

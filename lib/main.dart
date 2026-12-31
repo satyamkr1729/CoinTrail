@@ -902,6 +902,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
                 'inserted': inserted,
                 'dateCaptured': values.transactionDate != null,
                 'timeCaptured': values.transactionTime != null,
+                'hasDescription': values.description != null,
                 ...categoryMatch.logFields,
               });
               await _reloadTransactions();

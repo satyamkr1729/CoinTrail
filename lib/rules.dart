@@ -16,6 +16,7 @@ enum RuleField {
   amount('Amount'),
   merchant('Merchant / counterparty', allowsConfiguredValue: true),
   instrument('Payment instrument', allowsConfiguredValue: true),
+  description('Description', allowsConfiguredValue: true),
   transactionDate('Transaction date'),
   transactionTime('Transaction time'),
   ignore('Ignore text');
@@ -134,6 +135,7 @@ class RuleValues {
     required this.amountMinor,
     required this.merchant,
     this.instrument,
+    this.description,
     this.transactionDate,
     this.transactionTime,
   });
@@ -142,6 +144,7 @@ class RuleValues {
     amountMinor: json['amountMinor'] as int,
     merchant: json['merchant'] as String,
     instrument: json['instrument'] as String?,
+    description: json['description'] as String?,
     transactionDate: json['transactionDate'] as String?,
     transactionTime: json['transactionTime'] as String?,
   );
@@ -152,6 +155,7 @@ class RuleValues {
   final int amountMinor;
   final String merchant;
   final String? instrument;
+  final String? description;
   final String? transactionDate;
   final String? transactionTime;
 
@@ -165,6 +169,7 @@ class RuleValues {
     'amountMinor': amountMinor,
     'merchant': merchant,
     'instrument': instrument,
+    if (description != null) 'description': description,
     if (transactionDate != null) 'transactionDate': transactionDate,
     if (transactionTime != null) 'transactionTime': transactionTime,
   };
@@ -245,6 +250,7 @@ class CategoryCondition {
     final captured = switch (field) {
       RuleField.merchant => values.merchant,
       RuleField.instrument => values.instrument,
+      RuleField.description => values.description,
       RuleField.transactionDate => values.transactionDate,
       RuleField.transactionTime => values.transactionTime,
       _ => null,
@@ -1050,6 +1056,7 @@ class MailRule {
       amountMinor: amountMinor,
       merchant: values[RuleField.merchant] ?? RuleValues.unavailableMerchant,
       instrument: values[RuleField.instrument],
+      description: values[RuleField.description],
       transactionDate: values[RuleField.transactionDate],
       transactionTime: values[RuleField.transactionTime],
     );

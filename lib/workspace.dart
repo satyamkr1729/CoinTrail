@@ -659,6 +659,7 @@ class MailWorkspace {
       direction: rule.direction,
       paymentMode: rule.paymentMode,
       category: categoryMatch.category,
+      description: values.description ?? '',
     );
     final inserted = await store.saveTransaction(transaction);
     if (inserted && onTransactionSaved != null) {
@@ -1140,6 +1141,7 @@ class MailWorkspace {
         AppLog.error('capture.transaction_save_failed', error, stack, {
           'ruleId': rule.id,
           'merchantSource': rule.merchantSource,
+          'hasDescription': match.values.description != null,
           ...match.categoryMatch.logFields,
         });
         _logCaptureOutcome(email, 'failed', reason: 'save_failed', rule: rule);
@@ -1193,7 +1195,10 @@ class MailWorkspace {
         'ruleId': rule.id,
         'ruleName': rule.name,
         'matched': match != null,
-        if (match != null) 'merchantSource': rule.merchantSource,
+        if (match != null) ...{
+          'merchantSource': rule.merchantSource,
+          'hasDescription': match.values.description != null,
+        },
         if (match != null && rule.configuredValues.isNotEmpty)
           'configuredFields': [
             for (final field in rule.configuredValues.keys) field.name,

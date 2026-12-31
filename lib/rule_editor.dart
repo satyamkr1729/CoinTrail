@@ -352,6 +352,7 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
         switch (field) {
           RuleField.merchant => 'Optional. Who sent or received the payment',
           RuleField.instrument ||
+          RuleField.description ||
           RuleField.transactionDate ||
           RuleField.transactionTime => 'Optional',
           RuleField.amount => 'Select only the number',
@@ -802,8 +803,9 @@ class _RuleEditorPageState extends State<RuleEditorPage> {
                 Expanded(
                   child: Text(
                     'Select the amount in the subject or body, then choose '
-                    'Label. You can label the merchant or enter a value below. '
-                    'Merchant, payment instrument, date, and time are optional. '
+                    'Label. You can label the merchant, payment instrument, or '
+                    'description, or enter a value below. These and the date '
+                    'and time are optional. '
                     'Choose Ignore text for parts that can vary. '
                     'Unmarked sections must match exactly.',
                     style: theme.textTheme.bodyMedium?.copyWith(
@@ -961,6 +963,7 @@ class _RulePreviewPageState extends State<_RulePreviewPage> {
         'ruleId': rule.id,
         'ruleName': rule.name,
         'merchantSource': rule.merchantSource,
+        'hasDescription': values.description != null,
       });
       if (mounted) {
         setState(() => _notice = 'Couldn’t save the transaction. Try again.');
@@ -1025,6 +1028,11 @@ class _RulePreviewPageState extends State<_RulePreviewPage> {
                           _ExtractedValue(
                             label: RuleField.instrument.label,
                             value: instrument,
+                          ),
+                        if (values.description case final description?)
+                          _ExtractedValue(
+                            label: RuleField.description.label,
+                            value: description,
                           ),
                         if (values.transactionDate case final date?)
                           _ExtractedValue(
@@ -1129,6 +1137,16 @@ TextStyle _fieldStyle(RuleField field, ColorScheme colors) => switch (field) {
             color: Color(0xff00201d),
             backgroundColor: Color(0xffb8ede6),
           ),
+  RuleField.description =>
+    colors.brightness == Brightness.dark
+        ? const TextStyle(
+            color: Color(0xffffd9e5),
+            backgroundColor: Color(0xff7b2950),
+          )
+        : const TextStyle(
+            color: Color(0xff3e0021),
+            backgroundColor: Color(0xffffd0e1),
+          ),
   RuleField.transactionDate =>
     colors.brightness == Brightness.dark
         ? const TextStyle(
@@ -1159,6 +1177,7 @@ IconData _fieldIcon(RuleField field) => switch (field) {
   RuleField.amount => Icons.payments_outlined,
   RuleField.merchant => Icons.swap_horiz_rounded,
   RuleField.instrument => Icons.credit_card_outlined,
+  RuleField.description => Icons.notes_rounded,
   RuleField.transactionDate => Icons.calendar_today_outlined,
   RuleField.transactionTime => Icons.schedule_outlined,
   RuleField.ignore => Icons.strikethrough_s_rounded,
