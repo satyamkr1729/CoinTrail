@@ -39,12 +39,14 @@ class _CategoryRulesPageState extends State<CategoryRulesPage> {
     CategoryRuleSettings settings, {
     required String operation,
     String? ruleId,
+    Map<String, Object> positions = const {},
     bool announceFailure = true,
   }) async {
     if (_saving) return false;
     final fields = {
       'operation': operation,
       'ruleId': ?ruleId,
+      ...positions,
       'rules': settings.rules.length,
       'searchActive': _searchQuery.isNotEmpty,
     };
@@ -116,15 +118,31 @@ class _CategoryRulesPageState extends State<CategoryRulesPage> {
     }
   }
 
-  void _moveRule(int from, int to) {
-    final rules = [..._settings.rules];
+  Future<void> _moveRule(int from, int to) async {
+    // Screen-reader reorder actions stay available while saving.
+    if (_saving || from == to) return;
+    final previous = _settings;
+    final rules = [...previous.rules];
     final rule = rules.removeAt(from);
     rules.insert(to, rule);
-    _persist(
-      _settings.copyWith(rules: rules),
+    final settings = previous.copyWith(rules: rules);
+    final positions = {'from': from + 1, 'to': to + 1};
+    setState(() => _settings = settings);
+    final saved = await _persist(
+      settings,
       operation: 'move',
       ruleId: rule.id,
+      positions: positions,
     );
+    if (saved) {
+      AppLog.info('category_rules.reordered', {
+        'ruleId': rule.id,
+        ...positions,
+        'rules': rules.length,
+      });
+    } else if (mounted) {
+      setState(() => _settings = previous);
+    }
   }
 
   Future<bool> _deleteRule(CategoryRule rule) => _persist(
@@ -207,6 +225,50 @@ class _CategoryRulesPageState extends State<CategoryRulesPage> {
     ),
   );
 
+  Widget _ruleCard(CategoryRule rule, {Widget? handle}) => Padding(
+    key: ValueKey(rule.id),
+    padding: const EdgeInsets.only(top: 8),
+    child: _CategoryDeleteTarget(
+      key: ValueKey(rule.id),
+      label: 'Delete category rule',
+      onDelete: _saving ? null : () => _deleteRule(rule),
+      builder: (onLongPress) => Card(
+        margin: EdgeInsets.zero,
+        child: Row(
+          children: [
+            Expanded(
+              child: ListTile(
+                title: Text(rule.name),
+                subtitle: CategoryLabel(rule.category),
+                onTap: _saving ? null : () => _edit(rule),
+                onLongPress: onLongPress,
+              ),
+            ),
+            ?handle,
+          ],
+        ),
+      ),
+    ),
+  );
+
+  Widget _dragHandle(int index) => ReorderableDragStartListener(
+    index: index,
+    enabled: !_saving,
+    // The transparent box makes the area around the icon draggable.
+    child: ColoredBox(
+      color: Colors.transparent,
+      child: SizedBox.square(
+        dimension: kMinInteractiveDimension,
+        child: Icon(
+          Icons.drag_handle,
+          color: _saving
+              ? Theme.of(context).disabledColor
+              : Theme.of(context).colorScheme.onSurfaceVariant,
+        ),
+      ),
+    ),
+  );
+
   @override
   Widget build(BuildContext context) {
     final query = _searchQuery;
@@ -224,82 +286,74 @@ class _CategoryRulesPageState extends State<CategoryRulesPage> {
           child: Center(
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 760),
-              child: ListView(
-                padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
-                children: [
-                  Row(
-                    children: [
-                      FilledButton(
-                        style: FilledButton.styleFrom(
-                          minimumSize: const Size(64, _toolbarControlHeight),
-                        ),
-                        onPressed: _saving ? null : () => _edit(null),
-                        child: const Text('Create new +'),
-                      ),
-                      const SizedBox(width: 12),
-                      Expanded(child: _searchField(visibleRules.length)),
-                    ],
-                  ),
-                  const SizedBox(height: 16),
-                  for (final direction in TransactionDirection.values) ...[
-                    _defaultCategory(direction),
-                    const SizedBox(height: 12),
-                  ],
-                  if (query.isNotEmpty && visibleRules.isEmpty)
-                    Semantics(
-                      liveRegion: true,
-                      child: const Text('No category rules match your search.'),
-                    ),
-                  if (query.isEmpty && visibleRules.isNotEmpty) ...[
-                    const Text('The first matching rule assigns the category.'),
-                    const SizedBox(height: 4),
-                  ],
-                  for (final (index, rule) in visibleRules.indexed)
-                    Padding(
-                      key: ValueKey(rule.id),
-                      padding: const EdgeInsets.only(top: 8),
-                      child: _CategoryDeleteTarget(
-                        key: ValueKey(rule.id),
-                        label: 'Delete category rule',
-                        onDelete: _saving ? null : () => _deleteRule(rule),
-                        builder: (onLongPress) => Card(
-                          margin: EdgeInsets.zero,
-                          child: ListTile(
-                            title: Text(rule.name),
-                            subtitle: CategoryLabel(rule.category),
-                            onTap: _saving ? null : () => _edit(rule),
-                            onLongPress: onLongPress,
-                            trailing: query.isNotEmpty
-                                ? null
-                                : Row(
-                                    mainAxisSize: MainAxisSize.min,
-                                    children: [
-                                      IconButton(
-                                        tooltip: 'Move category rule up',
-                                        onPressed: _saving || index == 0
-                                            ? null
-                                            : () => _moveRule(index, index - 1),
-                                        icon: const Icon(
-                                          Icons.keyboard_arrow_up,
-                                        ),
-                                      ),
-                                      IconButton(
-                                        tooltip: 'Move category rule down',
-                                        onPressed:
-                                            _saving ||
-                                                index + 1 == visibleRules.length
-                                            ? null
-                                            : () => _moveRule(index, index + 1),
-                                        icon: const Icon(
-                                          Icons.keyboard_arrow_down,
-                                        ),
-                                      ),
-                                    ],
+              child: CustomScrollView(
+                slivers: [
+                  SliverPadding(
+                    padding: const EdgeInsets.fromLTRB(20, 12, 20, 0),
+                    sliver: SliverToBoxAdapter(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.stretch,
+                        children: [
+                          Row(
+                            children: [
+                              FilledButton(
+                                style: FilledButton.styleFrom(
+                                  minimumSize: const Size(
+                                    64,
+                                    _toolbarControlHeight,
                                   ),
+                                ),
+                                onPressed: _saving ? null : () => _edit(null),
+                                child: const Text('Create new +'),
+                              ),
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: _searchField(visibleRules.length),
+                              ),
+                            ],
                           ),
-                        ),
+                          const SizedBox(height: 16),
+                          for (final direction
+                              in TransactionDirection.values) ...[
+                            _defaultCategory(direction),
+                            const SizedBox(height: 12),
+                          ],
+                          if (query.isNotEmpty && visibleRules.isEmpty)
+                            Semantics(
+                              liveRegion: true,
+                              child: const Text(
+                                'No category rules match your search.',
+                              ),
+                            ),
+                          if (query.isEmpty && visibleRules.isNotEmpty) ...[
+                            const Text(
+                              'The first matching rule assigns the category.',
+                            ),
+                            const SizedBox(height: 4),
+                          ],
+                        ],
                       ),
                     ),
+                  ),
+                  SliverPadding(
+                    padding: const EdgeInsets.fromLTRB(20, 0, 20, 24),
+                    sliver: query.isEmpty
+                        ? SliverReorderableList(
+                            itemCount: visibleRules.length,
+                            itemBuilder: (context, index) => _ruleCard(
+                              visibleRules[index],
+                              handle: _dragHandle(index),
+                            ),
+                            onReorderItem: _moveRule,
+                            proxyDecorator: (child, index, animation) =>
+                                CardTheme(elevation: 6, child: child),
+                          )
+                        : SliverList.list(
+                            children: [
+                              for (final rule in visibleRules) _ruleCard(rule),
+                            ],
+                          ),
+                  ),
                 ],
               ),
             ),

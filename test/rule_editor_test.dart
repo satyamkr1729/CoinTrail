@@ -1,3 +1,6 @@
+import 'dart:async';
+import 'dart:convert';
+
 import 'package:cointrail/category_rule_pages.dart';
 import 'package:cointrail/mail_content.dart';
 import 'package:cointrail/payment_mode.dart';
@@ -175,6 +178,67 @@ Finder _configuredValueOption(RuleField field) => find.descendant(
   of: find.byType(BottomSheet),
   matching: find.widgetWithText(ListTile, field.label),
 );
+
+const _ruleNames = ['Rule A', 'Rule B', 'Rule C', 'Rule D', 'Rule E'];
+
+Future<void> _openCategoryRules(
+  WidgetTester tester, {
+  required Future<void> Function(CategoryRuleSettings) onSave,
+}) async {
+  tester.view.devicePixelRatio = 1;
+  tester.view.physicalSize = const Size(600, 1200);
+  addTearDown(tester.view.resetDevicePixelRatio);
+  addTearDown(tester.view.resetPhysicalSize);
+  await tester.pumpWidget(
+    MaterialApp(
+      home: CategoryRulesPage(
+        settings: CategoryRuleSettings(
+          rules: [
+            for (final name in _ruleNames)
+              CategoryRule(
+                id: name,
+                name: name,
+                category: TransactionCategory.groceries,
+                conditions: const [
+                  CategoryCondition(operator: CategoryOperator.always),
+                ],
+              ),
+          ],
+        ),
+        onSave: onSave,
+      ),
+    ),
+  );
+}
+
+List<String> _ruleOrder(WidgetTester tester) {
+  double top(String name) => tester.getTopLeft(find.text(name)).dy;
+  return [..._ruleNames]..sort((a, b) => top(a).compareTo(top(b)));
+}
+
+Finder _ruleCard(String name) => find.widgetWithText(Card, name);
+
+Finder _ruleHandle(String name) => find.descendant(
+  of: _ruleCard(name),
+  matching: find.byIcon(Icons.drag_handle),
+);
+
+Future<void> _dragRule(
+  WidgetTester tester,
+  String name, {
+  required String to,
+}) async {
+  const steps = 8;
+  final distance =
+      tester.getCenter(_ruleCard(to)) - tester.getCenter(_ruleCard(name));
+  final drag = await tester.startGesture(tester.getCenter(_ruleHandle(name)));
+  for (var step = 0; step < steps; step++) {
+    await drag.moveBy(distance / steps.toDouble());
+    await tester.pump(const Duration(milliseconds: 50));
+  }
+  await drag.up();
+  await tester.pumpAndSettle();
+}
 
 void main() {
   testWidgets('Saves and restores a payment mode with labeled icons', (
@@ -1512,7 +1576,7 @@ void main() {
         CategoryOperator.always,
       );
 
-      await tap(find.byTooltip('Move category rule down').first);
+      await _dragRule(tester, 'Groceries over 30', to: 'Everything else');
       expect(saved?.rules.map((rule) => rule.id), ['other', 'groceries']);
       expect(find.text('Delete category rule'), findsNothing);
 
@@ -1541,6 +1605,174 @@ void main() {
       expect(original.rules.first.conditions, hasLength(2));
     },
   );
+
+  testWidgets('drags a category rule several positions down and back up', (
+    tester,
+  ) async {
+    final saves = <CategoryRuleSettings>[];
+    await _openCategoryRules(tester, onSave: (next) async => saves.add(next));
+
+    await _dragRule(tester, 'Rule A', to: 'Rule D');
+    const moved = ['Rule B', 'Rule C', 'Rule D', 'Rule A', 'Rule E'];
+    expect(saves.single.rules.map((rule) => rule.id), moved);
+    expect(_ruleOrder(tester), moved);
+
+    await _dragRule(tester, 'Rule A', to: 'Rule B');
+    expect(saves, hasLength(2));
+    expect(saves.last.rules.map((rule) => rule.id), _ruleNames);
+    expect(_ruleOrder(tester), _ruleNames);
+  });
+
+  testWidgets('shows the new rule order and ignores drags during a save', (
+    tester,
+  ) async {
+    final pending = Completer<void>();
+    final saves = <CategoryRuleSettings>[];
+    await _openCategoryRules(
+      tester,
+      onSave: (next) {
+        saves.add(next);
+        return pending.future;
+      },
+    );
+
+    await _dragRule(tester, 'Rule A', to: 'Rule C');
+    const moved = ['Rule B', 'Rule C', 'Rule A', 'Rule D', 'Rule E'];
+    expect(_ruleOrder(tester), moved);
+
+    await _dragRule(tester, 'Rule E', to: 'Rule B');
+    expect(saves, hasLength(1));
+    expect(_ruleOrder(tester), moved);
+
+    pending.complete();
+    await tester.pumpAndSettle();
+    expect(_ruleOrder(tester), moved);
+
+    await _dragRule(tester, 'Rule E', to: 'Rule B');
+    expect(saves, hasLength(2));
+    expect(_ruleOrder(tester).first, 'Rule E');
+  });
+
+  testWidgets('restores the rule order when saving a move fails', (
+    tester,
+  ) async {
+    final pending = Completer<void>();
+    await _openCategoryRules(tester, onSave: (_) => pending.future);
+
+    await _dragRule(tester, 'Rule D', to: 'Rule B');
+    expect(_ruleOrder(tester), [
+      'Rule A',
+      'Rule D',
+      'Rule B',
+      'Rule C',
+      'Rule E',
+    ]);
+
+    pending.completeError(StateError('save failed'));
+    await tester.pumpAndSettle();
+    expect(_ruleOrder(tester), _ruleNames);
+    expect(
+      find.widgetWithText(SnackBar, 'Couldn’t save category rules. Try again.'),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('hides the rule drag handles while searching', (tester) async {
+    await _openCategoryRules(tester, onSave: (_) async {});
+    void expectHandles(Matcher matcher) {
+      for (final name in _ruleNames) {
+        expect(_ruleHandle(name), matcher);
+      }
+    }
+
+    expectHandles(findsOneWidget);
+    expect(find.byTooltip('Move category rule up'), findsNothing);
+    expect(find.byTooltip('Move category rule down'), findsNothing);
+
+    await tester.enterText(find.byType(TextField), 'rule');
+    await tester.pumpAndSettle();
+    expect(_ruleOrder(tester), _ruleNames);
+    expect(find.byIcon(Icons.drag_handle), findsNothing);
+
+    await tester.tap(find.byTooltip('Clear category rule search'));
+    await tester.pumpAndSettle();
+    expectHandles(findsOneWidget);
+  });
+
+  testWidgets('opens rule actions from the card but not its drag handle', (
+    tester,
+  ) async {
+    await _openCategoryRules(tester, onSave: (_) async {});
+
+    await tester.longPress(_ruleHandle('Rule B'));
+    await tester.pumpAndSettle();
+    expect(find.text('Delete category rule'), findsNothing);
+
+    await tester.tap(_ruleHandle('Rule B'));
+    await tester.pumpAndSettle();
+    expect(find.text('Save changes'), findsNothing);
+    expect(_ruleOrder(tester), _ruleNames);
+
+    await tester.longPress(find.text('Rule B'));
+    await tester.pumpAndSettle();
+    expect(find.text('Delete category rule'), findsOneWidget);
+  });
+
+  testWidgets('logs category rule moves and their failures', (tester) async {
+    final logs = <String>[];
+    final previousDebugPrint = debugPrint;
+    debugPrint = (message, {wrapWidth}) => logs.add(message ?? '');
+    addTearDown(() => debugPrint = previousDebugPrint);
+    Map<String, dynamic> fields(String event) {
+      final line = logs.singleWhere((line) => line.contains(' $event '));
+      return jsonDecode(line.substring(line.indexOf('{')))
+          as Map<String, dynamic>;
+    }
+
+    Matcher containsFields(Map<String, Object> expected) => allOf([
+      for (final MapEntry(:key, :value) in expected.entries)
+        containsPair(key, value),
+    ]);
+
+    var fail = false;
+    await _openCategoryRules(
+      tester,
+      onSave: (_) async {
+        if (fail) throw StateError('save failed');
+      },
+    );
+
+    await _dragRule(tester, 'Rule A', to: 'Rule C');
+    const move = {'ruleId': 'Rule A', 'from': 1, 'to': 3};
+    expect(
+      fields('DEBUG category_rules.save_started'),
+      containsFields({'operation': 'move', ...move}),
+    );
+    expect(
+      fields('INFO category_rules.reordered'),
+      containsFields({...move, 'rules': 5}),
+    );
+    expect(logs.join(), isNot(contains('category_rules.save_failed')));
+
+    logs.clear();
+    fail = true;
+    await _dragRule(tester, 'Rule E', to: 'Rule B');
+    const failedMove = {
+      'operation': 'move',
+      'ruleId': 'Rule E',
+      'from': 5,
+      'to': 1,
+    };
+    expect(
+      fields('DEBUG category_rules.save_started'),
+      containsFields(failedMove),
+    );
+    expect(
+      fields('ERROR category_rules.save_failed'),
+      containsFields(failedMove),
+    );
+    expect(logs.join(), isNot(contains('category_rules.reordered')));
+  });
 
   testWidgets(
     'previews an existing match and writes only after explicit save',
