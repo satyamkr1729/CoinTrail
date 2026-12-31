@@ -22,6 +22,7 @@ enum TransactionCategory {
     'Transportation',
     TransactionDirection.debit,
   ),
+  fuel('fuel', 'Fuel', TransactionDirection.debit),
   billsAndUtilities(
     'bills_and_utilities',
     'Bills & Utilities',

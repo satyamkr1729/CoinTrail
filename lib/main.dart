@@ -1358,14 +1358,12 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   ) async {
     final hashes = transactions.map((transaction) => transaction.hash).toSet();
     if (hashes.isEmpty) return false;
+    final fields = {'count': hashes.length, 'categoryId': category.id};
     return _writeTransactions(
       operation: 'change_category',
       successEvent: 'transaction.category_changed',
       write: () {
-        AppLog.debug('transaction.change_category_started', {
-          'count': hashes.length,
-          'categoryId': category.id,
-        });
+        AppLog.debug('transaction.change_category_started', fields);
         return widget.store.updateTransactionCategories(hashes, category);
       },
       apply: () => _transactions = [
@@ -1375,6 +1373,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
       errorMessage: hashes.length == 1
           ? 'The transaction’s category could not be changed. Try again.'
           : 'The selected transactions’ category could not be changed. Try again.',
+      fields: fields,
     );
   }
 
@@ -1433,6 +1432,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     required Future<void> Function() write,
     required VoidCallback apply,
     String? errorMessage,
+    Map<String, Object> fields = const {},
   }) async {
     if (_writingTransactions || _captureProgress != null) {
       AppLog.error(
@@ -1440,6 +1440,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
         StateError('Another write is running.'),
         StackTrace.current,
         {
+          ...fields,
           'writing': _writingTransactions,
           'capturing': _captureProgress != null,
         },
@@ -1450,11 +1451,11 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     try {
       await (_mailboxReload?.completion ?? _sync);
       await write();
-      AppLog.info(successEvent);
+      AppLog.info(successEvent, fields);
       if (mounted) setState(apply);
       return true;
     } catch (error, stack) {
-      AppLog.error('transaction.${operation}_failed', error, stack);
+      AppLog.error('transaction.${operation}_failed', error, stack, fields);
       if (mounted && errorMessage != null) _notice(errorMessage, error: true);
       return false;
     } finally {

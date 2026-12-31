@@ -1659,7 +1659,7 @@ void main() {
         ),
       );
       final icons = tester.widgetList<Icon>(find.byType(Icon));
-      expect(icons.map((icon) => icon.icon).toSet(), hasLength(17));
+      expect(icons.map((icon) => icon.icon).toSet(), hasLength(18));
       expect(icons.map((icon) => icon.color), everyElement(isNotNull));
     });
 

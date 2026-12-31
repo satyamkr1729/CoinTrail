@@ -49,6 +49,10 @@ class CategoryLabel extends StatelessWidget {
     Icons.directions_bus_outlined,
     Colors.blue,
   ),
+  TransactionCategory.fuel => (
+    Icons.local_gas_station_outlined,
+    Colors.deepOrange,
+  ),
   TransactionCategory.billsAndUtilities => (
     Icons.receipt_long_outlined,
     Colors.amber,

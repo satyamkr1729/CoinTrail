@@ -240,6 +240,10 @@ void main() {
         offered.contains(TransactionCategory.groceries),
         direction == TransactionDirection.debit,
       );
+      expect(
+        offered.contains(TransactionCategory.fuel),
+        direction == TransactionDirection.debit,
+      );
     });
   }
 

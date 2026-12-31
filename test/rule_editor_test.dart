@@ -1375,7 +1375,13 @@ void main() {
       await tester.tap(debit);
       await tester.pumpAndSettle();
       expect(find.text('Salary'), findsNothing);
-      await tester.tap(find.text('Groceries').last);
+      final groceries = find.text('Groceries').hitTestable();
+      await tester.scrollUntilVisible(
+        groceries,
+        -160,
+        scrollable: find.byType(Scrollable).last,
+      );
+      await tester.tap(groceries);
       await tester.pumpAndSettle();
       expect(saved?.debitDefault, TransactionCategory.groceries);
       expect(saved?.creditDefault, TransactionCategory.others);

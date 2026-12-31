@@ -539,6 +539,10 @@ void main() {
       ..devicePixelRatio = 1
       ..physicalSize = const Size(420, 800);
     addTearDown(tester.view.reset);
+    final logs = <String>[];
+    final previousDebugPrint = debugPrint;
+    debugPrint = (message, {wrapWidth}) => logs.add(message ?? '');
+    addTearDown(() => debugPrint = previousDebugPrint);
 
     final now = DateTime.now();
     final date = DateTime(now.year, now.month, now.day, 12);
@@ -623,6 +627,16 @@ void main() {
     await tester.pumpAndSettle();
     await chooseGroceries();
 
+    const logFields = '{"count":2,"categoryId":"groceries"';
+    expect(
+      logs,
+      containsAllInOrder([
+        'Cointrail DEBUG transaction.change_category_started $logFields}',
+        startsWith(
+          'Cointrail ERROR transaction.change_category_failed $logFields,',
+        ),
+      ]),
+    );
     expect(writes, hasLength(1));
     expect(stored, original);
     expect(inRow(selected.first, find.text('Shopping')), findsOneWidget);
@@ -648,6 +662,11 @@ void main() {
     failWrite = false;
     await chooseGroceries();
 
+    expect(
+      logs,
+      contains('Cointrail INFO transaction.category_changed $logFields}'),
+    );
+    expect(logs.join('\n'), isNot(contains('Bookshop')));
     expect(writes, hasLength(2));
     for (final write in writes) {
       expect(write.keys, unorderedEquals(['hashes', 'category']));
