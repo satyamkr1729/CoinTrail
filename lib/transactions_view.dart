@@ -771,48 +771,36 @@ class _TransactionsViewState extends State<TransactionsView> {
 
   Widget _selectionActions() {
     final colors = Theme.of(context).colorScheme;
-    return Material(
-      color: colors.surfaceContainerHigh,
-      elevation: 6,
-      shape: const StadiumBorder(),
-      child: Padding(
-        padding: const EdgeInsets.all(6),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            IconButton(
-              tooltip: 'Cancel',
-              onPressed: _busy ? null : () => setState(_selected.clear),
-              icon: const Icon(Icons.close),
-            ),
-            const SizedBox(width: 6),
-            IconButton(
-              tooltip: 'Change category',
-              onPressed: _busy
-                  ? null
-                  : () => _runSelectionAction(
-                      () => _changeSelectedCategory(_selectedTransactions()),
-                    ),
-              icon: const Icon(Icons.category_outlined),
-            ),
-            const SizedBox(width: 6),
-            IconButton.filled(
-              tooltip: 'Delete',
-              style: IconButton.styleFrom(
-                backgroundColor: colors.error,
-                foregroundColor: colors.onError,
-              ),
-              onPressed: _busy
-                  ? null
-                  : () => _runSelectionAction(
-                      () =>
-                          widget.onDeleteTransactions(_selectedTransactions()),
-                    ),
-              icon: const Icon(Icons.delete_outline),
-            ),
-          ],
+    return FloatingActionPill(
+      children: [
+        IconButton(
+          tooltip: 'Cancel',
+          onPressed: _busy ? null : () => setState(_selected.clear),
+          icon: const Icon(Icons.close),
         ),
-      ),
+        IconButton(
+          tooltip: 'Change category',
+          onPressed: _busy
+              ? null
+              : () => _runSelectionAction(
+                  () => _changeSelectedCategory(_selectedTransactions()),
+                ),
+          icon: const Icon(Icons.category_outlined),
+        ),
+        IconButton.filled(
+          tooltip: 'Delete',
+          style: IconButton.styleFrom(
+            backgroundColor: colors.error,
+            foregroundColor: colors.onError,
+          ),
+          onPressed: _busy
+              ? null
+              : () => _runSelectionAction(
+                  () => widget.onDeleteTransactions(_selectedTransactions()),
+                ),
+          icon: const Icon(Icons.delete_outline),
+        ),
+      ],
     );
   }
 }

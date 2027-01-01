@@ -30,3 +30,24 @@ class FloatingActions extends StatelessWidget {
     ],
   );
 }
+
+class FloatingActionPill extends StatelessWidget {
+  const FloatingActionPill({super.key, required this.children});
+
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) => Material(
+    color: Theme.of(context).colorScheme.surfaceContainerHigh,
+    elevation: 6,
+    shape: const StadiumBorder(),
+    child: Padding(
+      padding: const EdgeInsets.all(6),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        spacing: 6,
+        children: children,
+      ),
+    ),
+  );
+}

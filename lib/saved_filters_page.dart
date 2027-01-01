@@ -327,41 +327,30 @@ class _SavedFiltersPageState extends State<SavedFiltersPage> {
     final ids = {..._selected};
     final single = ids.length == 1 ? ids.single : null;
     final isDefault = single != null && single == _settings.defaultId;
-    return Material(
-      color: colors.surfaceContainerHigh,
-      elevation: 6,
-      shape: const StadiumBorder(),
-      child: Padding(
-        padding: const EdgeInsets.all(6),
-        child: Row(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            IconButton(
-              tooltip: 'Cancel',
-              onPressed: _saving ? null : () => setState(_selected.clear),
-              icon: const Icon(Icons.close),
-            ),
-            const SizedBox(width: 6),
-            IconButton(
-              tooltip: isDefault ? 'Remove default' : 'Set as default',
-              onPressed: _saving || single == null
-                  ? null
-                  : () => _toggleDefault(single),
-              icon: Icon(isDefault ? Icons.star : Icons.star_outline),
-            ),
-            const SizedBox(width: 6),
-            IconButton.filled(
-              tooltip: 'Delete',
-              style: IconButton.styleFrom(
-                backgroundColor: colors.error,
-                foregroundColor: colors.onError,
-              ),
-              onPressed: _saving ? null : () => _delete(ids),
-              icon: const Icon(Icons.delete_outline),
-            ),
-          ],
+    return FloatingActionPill(
+      children: [
+        IconButton(
+          tooltip: 'Cancel',
+          onPressed: _saving ? null : () => setState(_selected.clear),
+          icon: const Icon(Icons.close),
         ),
-      ),
+        IconButton(
+          tooltip: isDefault ? 'Remove default' : 'Set as default',
+          onPressed: _saving || single == null
+              ? null
+              : () => _toggleDefault(single),
+          icon: Icon(isDefault ? Icons.star : Icons.star_outline),
+        ),
+        IconButton.filled(
+          tooltip: 'Delete',
+          style: IconButton.styleFrom(
+            backgroundColor: colors.error,
+            foregroundColor: colors.onError,
+          ),
+          onPressed: _saving ? null : () => _delete(ids),
+          icon: const Icon(Icons.delete_outline),
+        ),
+      ],
     );
   }
 

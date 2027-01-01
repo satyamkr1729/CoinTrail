@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/semantics.dart' show CustomSemanticsAction;
 import 'package:material_ui/material_ui.dart';
 import 'package:uuid/uuid.dart';
@@ -26,6 +27,9 @@ class CategoryRulesPage extends StatefulWidget {
 class _CategoryRulesPageState extends State<CategoryRulesPage> {
   late var _settings = widget.settings;
   final _search = TextEditingController();
+  final _selected = <String>{};
+  // The unsaved rule order while reordering.
+  List<CategoryRule>? _draftOrder;
   bool _saving = false;
 
   String get _searchQuery => _search.text.trim().toLowerCase();
@@ -33,7 +37,7 @@ class _CategoryRulesPageState extends State<CategoryRulesPage> {
   List<CategoryRule> get _visibleRules {
     final query = _searchQuery;
     return query.isEmpty
-        ? _settings.rules
+        ? _draftOrder ?? _settings.rules
         : [
             for (final rule in _settings.rules)
               if (rule.name.toLowerCase().contains(query)) rule,
@@ -50,14 +54,14 @@ class _CategoryRulesPageState extends State<CategoryRulesPage> {
     CategoryRuleSettings settings, {
     required String operation,
     String? ruleId,
-    Map<String, Object> positions = const {},
+    Map<String, Object> details = const {},
     bool announceFailure = true,
   }) async {
     if (_saving) return false;
     final fields = {
       'operation': operation,
       'ruleId': ?ruleId,
-      ...positions,
+      ...details,
       'rules': settings.rules.length,
       'searchActive': _searchQuery.isNotEmpty,
     };
@@ -133,43 +137,143 @@ class _CategoryRulesPageState extends State<CategoryRulesPage> {
     }
   }
 
-  Future<void> _moveRule(int from, int to) async {
+  void _toggleSelection(String id) {
+    setState(() {
+      if (!_selected.remove(id)) _selected.add(id);
+    });
+  }
+
+  void _startReorder() {
+    AppLog.debug('category_rules.reorder_started', {
+      'rules': _settings.rules.length,
+    });
+    setState(() {
+      _selected.clear();
+      _draftOrder = [..._settings.rules];
+    });
+  }
+
+  void _moveRule(int from, int to) {
+    final draft = _draftOrder;
     // Screen-reader reorder actions stay available while saving.
-    if (_saving || from == to) return;
-    final previous = _settings;
-    final rules = [...previous.rules];
-    final rule = rules.removeAt(from);
-    rules.insert(to, rule);
-    final settings = previous.copyWith(rules: rules);
-    final positions = {'from': from + 1, 'to': to + 1};
-    setState(() => _settings = settings);
+    if (draft == null || _saving || from == to) return;
+    final rule = draft[from];
+    AppLog.debug('category_rules.rule_moved', {
+      'ruleId': rule.id,
+      'from': from + 1,
+      'to': to + 1,
+    });
+    setState(() {
+      draft
+        ..removeAt(from)
+        ..insert(to, rule);
+    });
+  }
+
+  void _leaveReorder({required bool changed}) {
+    AppLog.debug('category_rules.reorder_finished', {'changed': changed});
+    setState(() => _draftOrder = null);
+  }
+
+  Future<void> _saveOrder() async {
+    final draft = _draftOrder;
+    if (draft == null || _saving) return;
+    if (listEquals(draft, _settings.rules)) {
+      _leaveReorder(changed: false);
+      return;
+    }
     final saved = await _persist(
-      settings,
-      operation: 'move',
-      ruleId: rule.id,
-      positions: positions,
+      _settings.copyWith(rules: draft),
+      operation: 'reorder',
     );
-    if (saved) {
-      AppLog.info('category_rules.reordered', {
-        'ruleId': rule.id,
-        ...positions,
-        'rules': rules.length,
+    if (!saved) return;
+    AppLog.info('category_rules.reordered', {'rules': draft.length});
+    if (mounted) setState(() => _draftOrder = null);
+  }
+
+  Future<void> _handleBack(bool didPop, Object? _) async {
+    if (didPop || _saving) return;
+    final draft = _draftOrder;
+    if (draft == null) {
+      AppLog.debug('category_rules.selection_cleared_by_back', {
+        'selected': _selected.length,
       });
-    } else if (mounted) {
-      setState(() => _settings = previous);
+      setState(_selected.clear);
+      return;
+    }
+    if (listEquals(draft, _settings.rules)) {
+      _leaveReorder(changed: false);
+      return;
+    }
+    final save = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Save changes?'),
+        content: const Text('The order of your category rules has changed.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Discard'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Save'),
+          ),
+        ],
+      ),
+    );
+    if (save == null || !mounted) return;
+    if (save) {
+      await _saveOrder();
+    } else {
+      _leaveReorder(changed: true);
     }
   }
 
-  Future<bool> _deleteRule(CategoryRule rule) => _persist(
-    _settings.copyWith(
-      rules: [
-        for (final existing in _settings.rules)
-          if (existing.id != rule.id) existing,
-      ],
-    ),
-    operation: 'delete',
-    ruleId: rule.id,
-  );
+  Future<void> _delete(Set<String> ids) async {
+    final count = ids.length;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(
+          count == 1
+              ? 'Delete category rule?'
+              : 'Delete $count category rules?',
+        ),
+        content: Text(
+          count == 1
+              ? 'It will stop assigning a category to new transactions.'
+              : 'They will stop assigning categories to new transactions.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Delete'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    final rules = [
+      for (final rule in _settings.rules)
+        if (!ids.contains(rule.id)) rule,
+    ];
+    final saved = await _persist(
+      _settings.copyWith(rules: rules),
+      operation: 'delete',
+      details: {'deleted': count},
+    );
+    if (!saved) return;
+    AppLog.info('category_rules.deleted', {
+      'deleted': count,
+      'rules': rules.length,
+    });
+    if (mounted) setState(_selected.clear);
+  }
 
   Widget _defaultCategory(TransactionDirection direction) => InputDecorator(
     decoration: InputDecoration(
@@ -185,7 +289,7 @@ class _CategoryRulesPageState extends State<CategoryRulesPage> {
           for (final category in TransactionCategory.forDirection(direction))
             DropdownMenuItem(value: category, child: CategoryLabel(category)),
         ],
-        onChanged: _saving
+        onChanged: _saving || _draftOrder != null
             ? null
             : (category) => _changeDefault(direction, category),
       ),
@@ -193,38 +297,72 @@ class _CategoryRulesPageState extends State<CategoryRulesPage> {
   );
 
   void _searchChanged(String _) {
-    setState(() {});
+    setState(_selected.clear);
     AppLog.debug('category_rules.search_changed', {
       'searchActive': _searchQuery.isNotEmpty,
       'results': _visibleRules.length,
     });
   }
 
-  Widget _ruleCard(CategoryRule rule, {Widget? handle}) => Padding(
-    key: ValueKey(rule.id),
-    padding: const EdgeInsets.only(top: 8),
-    child: _CategoryDeleteTarget(
+  Widget _ruleCard(CategoryRule rule, {Widget? handle}) {
+    final selecting = _selected.isNotEmpty;
+    final selected = _selected.contains(rule.id);
+    final enabled = !_saving && _draftOrder == null;
+    final canSwipe = enabled && !selecting;
+    return Padding(
       key: ValueKey(rule.id),
-      label: 'Delete category rule',
-      onDelete: _saving ? null : () => _deleteRule(rule),
-      builder: (onLongPress) => Card(
-        margin: EdgeInsets.zero,
-        child: Row(
-          children: [
-            Expanded(
-              child: ListTile(
-                title: Text(rule.name),
-                subtitle: CategoryLabel(rule.category),
-                onTap: _saving ? null : () => _edit(rule),
-                onLongPress: onLongPress,
-              ),
+      padding: const EdgeInsets.only(top: 8),
+      child: Semantics(
+        container: true,
+        customSemanticsActions: {
+          if (canSwipe)
+            const CustomSemanticsAction(label: 'Delete category rule'): () =>
+                _delete({rule.id}),
+        },
+        child: Dismissible(
+          key: ValueKey(rule.id),
+          direction: canSwipe
+              ? DismissDirection.endToStart
+              : DismissDirection.none,
+          confirmDismiss: (_) async {
+            await _delete({rule.id});
+            return false;
+          },
+          child: Card(
+            margin: EdgeInsets.zero,
+            child: Row(
+              children: [
+                Expanded(
+                  child: ListTile(
+                    selected: selected,
+                    leading: selecting
+                        ? Checkbox(
+                            value: selected,
+                            onChanged: enabled
+                                ? (_) => _toggleSelection(rule.id)
+                                : null,
+                          )
+                        : null,
+                    title: Text(rule.name),
+                    subtitle: CategoryLabel(rule.category),
+                    onTap: !enabled
+                        ? null
+                        : selecting
+                        ? () => _toggleSelection(rule.id)
+                        : () => _edit(rule),
+                    onLongPress: canSwipe
+                        ? () => _toggleSelection(rule.id)
+                        : null,
+                  ),
+                ),
+                ?handle,
+              ],
             ),
-            ?handle,
-          ],
+          ),
         ),
       ),
-    ),
-  );
+    );
+  }
 
   Widget _dragHandle(int index) => ReorderableDragStartListener(
     index: index,
@@ -244,12 +382,54 @@ class _CategoryRulesPageState extends State<CategoryRulesPage> {
     ),
   );
 
+  Widget _selectionActions() {
+    final colors = Theme.of(context).colorScheme;
+    final ids = {..._selected};
+    final canReorder = _searchQuery.isEmpty && _settings.rules.length > 1;
+    return FloatingActionPill(
+      children: [
+        IconButton(
+          tooltip: 'Cancel',
+          onPressed: _saving ? null : () => setState(_selected.clear),
+          icon: const Icon(Icons.close),
+        ),
+        IconButton(
+          tooltip: 'Reorder',
+          onPressed: _saving || !canReorder ? null : _startReorder,
+          icon: const Icon(Icons.drag_handle),
+        ),
+        IconButton.filled(
+          tooltip: 'Delete',
+          style: IconButton.styleFrom(
+            backgroundColor: colors.error,
+            foregroundColor: colors.onError,
+          ),
+          onPressed: _saving ? null : () => _delete(ids),
+          icon: const Icon(Icons.delete_outline),
+        ),
+      ],
+    );
+  }
+
+  Widget _reorderActions() => FloatingActionPill(
+    children: [
+      IconButton.filled(
+        tooltip: 'Save order',
+        onPressed: _saving ? null : _saveOrder,
+        icon: const Icon(Icons.check),
+      ),
+    ],
+  );
+
   @override
   Widget build(BuildContext context) {
     final query = _searchQuery;
     final visibleRules = _visibleRules;
+    final reordering = _draftOrder != null;
+    final showPill = reordering || _selected.isNotEmpty;
     return PopScope(
-      canPop: !_saving,
+      canPop: !showPill && !_saving,
+      onPopInvokedWithResult: _handleBack,
       child: Scaffold(
         appBar: AppBar(title: const Text('Category rules')),
         body: SafeArea(
@@ -257,12 +437,17 @@ class _CategoryRulesPageState extends State<CategoryRulesPage> {
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 760),
               child: FloatingActions(
-                action: FloatingActionButton(
-                  heroTag: null,
-                  tooltip: 'Create category rule',
-                  onPressed: _saving ? null : () => _edit(null),
-                  child: const Icon(Icons.add),
-                ),
+                centered: showPill,
+                action: reordering
+                    ? _reorderActions()
+                    : showPill
+                    ? _selectionActions()
+                    : FloatingActionButton(
+                        heroTag: null,
+                        tooltip: 'Create category rule',
+                        onPressed: _saving ? null : () => _edit(null),
+                        child: const Icon(Icons.add),
+                      ),
                 child: CustomScrollView(
                   slivers: [
                     SliverPadding(
@@ -273,6 +458,7 @@ class _CategoryRulesPageState extends State<CategoryRulesPage> {
                           children: [
                             SearchField(
                               controller: _search,
+                              enabled: !reordering,
                               hintText: 'Search by name',
                               clearTooltip: 'Clear category rule search',
                               onChanged: _searchChanged,
@@ -301,8 +487,13 @@ class _CategoryRulesPageState extends State<CategoryRulesPage> {
                       ),
                     ),
                     SliverPadding(
-                      padding: const EdgeInsets.fromLTRB(20, 0, 20, 80),
-                      sliver: query.isEmpty
+                      padding: EdgeInsets.fromLTRB(
+                        20,
+                        0,
+                        20,
+                        showPill ? 96 : 80,
+                      ),
+                      sliver: reordering
                           ? SliverReorderableList(
                               itemCount: visibleRules.length,
                               itemBuilder: (context, index) => _ruleCard(
