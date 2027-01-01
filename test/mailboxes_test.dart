@@ -42,14 +42,22 @@ void main() {
   testWidgets('Adds a mailbox using the shared provider and connection flow', (
     tester,
   ) async {
+    final logs = <String>[];
+    final previousDebugPrint = debugPrint;
+    debugPrint = (message, {wrapWidth}) => logs.add(message ?? '');
+    addTearDown(() => debugPrint = previousDebugPrint);
     final workspace = _TestWorkspace(const []);
     await workspace.start(tester);
     await _openMenuItem(tester, 'Mailboxes');
     expect(find.text('No mailboxes connected'), findsOneWidget);
     expect(find.byType(Card), findsNothing);
 
-    await tester.tap(find.text('Add mailbox'));
+    await tester.tap(_addMailbox);
     await tester.pumpAndSettle();
+    expect(
+      logs,
+      contains('Cointrail DEBUG mailbox.add_opened {"mailboxes":0}'),
+    );
     expect(find.text('Gmail'), findsOneWidget);
     await tester.tap(find.text('Other'));
     await tester.pumpAndSettle();
@@ -73,6 +81,44 @@ void main() {
     expect(_cardFor(_primary), findsOneWidget);
     expect(workspace.commands.values.single, contains('EXAMINE INBOX'));
   });
+
+  for (final size in const [Size(360, 640), Size(1200, 800)]) {
+    testWidgets('Keeps Add clear of the mailboxes at '
+        '${size.width}x${size.height}', (tester) async {
+      tester.view
+        ..devicePixelRatio = 1
+        ..physicalSize = size;
+      addTearDown(tester.view.reset);
+      final accounts = [
+        for (var index = 1; index <= 20; index++)
+          MailboxAccount.imap(
+            id: 'mailbox-$index',
+            host: 'imap.example.test',
+            port: 993,
+            username: 'person$index@example.test',
+          ),
+      ];
+      final workspace = _TestWorkspace(accounts);
+      await workspace.start(tester);
+      await _openMenuItem(tester, 'Mailboxes');
+
+      final column = tester.getRect(find.byType(ListView));
+      expect(column.width, size.width > 760 ? 760 : size.width);
+      expect(column.center.dx, size.width / 2);
+      expect(
+        tester.getBottomRight(_addMailbox),
+        Offset(column.right - 16, size.height - 16),
+      );
+      expect(tester.getRect(_cardFor(accounts.first)).top, column.top + 10);
+
+      await tester.drag(find.byType(ListView), const Offset(0, -5000));
+      await tester.pumpAndSettle();
+      expect(
+        tester.getRect(_cardFor(accounts.last)).bottom,
+        lessThan(tester.getRect(_addMailbox).top),
+      );
+    });
+  }
 
   testWidgets('Outlook sign-in handles cancellation and missing setup', (
     tester,
@@ -183,12 +229,15 @@ void main() {
           },
     );
     await _openMenuItem(tester, 'Mailboxes');
-    await tester.tap(find.text('Add mailbox'));
+    final add = find.byType(FloatingActionButton);
+    expect(tester.widget<FloatingActionButton>(add).onPressed, isNotNull);
+    await tester.tap(_addMailbox);
     await tester.pumpAndSettle();
     await tester.tap(find.text('Outlook'));
     await _finishNavigation(tester);
     expect(find.text('Reading your inbox…'), findsOneWidget);
     expect(find.byType(LinearProgressIndicator), findsOneWidget);
+    expect(tester.widget<FloatingActionButton>(add).onPressed, isNull);
 
     read.complete();
     await tester.pumpAndSettle();
@@ -197,6 +246,7 @@ void main() {
       findsOneWidget,
     );
     expect(find.byType(LinearProgressIndicator), findsNothing);
+    expect(tester.widget<FloatingActionButton>(add).onPressed, isNotNull);
     expect(find.text('No mailboxes connected'), findsOneWidget);
     expect(server.removedAuthorizations, ['outlook-auth']);
   });
@@ -284,7 +334,7 @@ void main() {
     final workspace = _TestWorkspace(const []);
     await workspace.start(tester);
     await _openMenuItem(tester, 'Mailboxes');
-    await tester.tap(find.text('Add mailbox'));
+    await tester.tap(_addMailbox);
     await tester.pumpAndSettle();
     await tester.tap(find.text('Other'));
     await tester.pumpAndSettle();
@@ -358,7 +408,7 @@ void main() {
     await _openMenuItem(tester, 'Mailboxes');
     await _disconnect(tester, _secondary);
     expect(find.byType(Card), findsNothing);
-    expect(find.text('Add mailbox'), findsOneWidget);
+    expect(_addMailbox, findsOneWidget);
     expect(workspace.removedPasswords, [_primary.id, _secondary.id]);
   });
 
@@ -770,6 +820,8 @@ void main() {
 Finder _cardFor(MailboxAccount account) =>
     find.widgetWithText(Card, account.username);
 
+final _addMailbox = find.byTooltip('Add mailbox');
+
 final _inboxScroll = find
     .byWidgetPredicate(
       (widget) =>
@@ -808,7 +860,7 @@ Future<void> _openMenuItem(WidgetTester tester, String item) async {
 }
 
 Future<void> _chooseOutlook(WidgetTester tester) async {
-  await tester.tap(find.text('Add mailbox'));
+  await tester.tap(_addMailbox);
   await tester.pumpAndSettle();
   await tester.tap(find.text('Outlook'));
   await tester.pumpAndSettle();

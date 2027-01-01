@@ -184,6 +184,7 @@ const _ruleNames = ['Rule A', 'Rule B', 'Rule C', 'Rule D', 'Rule E'];
 Future<void> _openCategoryRules(
   WidgetTester tester, {
   required Future<void> Function(CategoryRuleSettings) onSave,
+  List<String> names = _ruleNames,
 }) async {
   tester.view.devicePixelRatio = 1;
   tester.view.physicalSize = const Size(600, 1200);
@@ -194,7 +195,7 @@ Future<void> _openCategoryRules(
       home: CategoryRulesPage(
         settings: CategoryRuleSettings(
           rules: [
-            for (final name in _ruleNames)
+            for (final name in names)
               CategoryRule(
                 id: name,
                 name: name,
@@ -1459,7 +1460,7 @@ void main() {
       ),
     );
 
-    await tester.tap(find.text('Create new +'));
+    await tester.tap(find.byTooltip('Create category rule'));
     await tester.pumpAndSettle();
     expect(find.text('Email sample'), findsNothing);
     await tester.enterText(
@@ -1597,21 +1598,15 @@ void main() {
       ),
     );
 
-    final search = find.byWidgetPredicate(
-      (widget) =>
-          widget is TextField &&
-          (widget.decoration?.labelText == 'Search by name' ||
-              widget.decoration?.hintText == 'Search by name'),
-    );
-    final create = find.widgetWithText(FilledButton, 'Create new +');
+    final search = find.widgetWithText(TextField, 'Search by name');
+    final create = find.byTooltip('Create category rule');
+    final clear = find.byTooltip('Clear category rule search');
     final first = find.text('Local Market');
     final middle = find.text('Weekly shop');
     final last = find.text('MARKET delivery');
     final noResults = find.text('No category rules match your search.');
-    final createBounds = tester.getRect(create);
     final searchBounds = tester.getRect(search);
-    expect(createBounds.right, lessThan(searchBounds.left));
-    expect(searchBounds.height, closeTo(createBounds.height, 8));
+    expect(searchBounds.width, 320);
     final decoration = tester.widget<TextField>(search).decoration!;
     expect(
       decoration.enabledBorder ?? decoration.border,
@@ -1622,6 +1617,7 @@ void main() {
       ),
     );
     expect(noResults, findsNothing);
+    expect(clear, findsNothing);
 
     await tester.enterText(search, '  mArKeT  ');
     await tester.pumpAndSettle();
@@ -1639,8 +1635,10 @@ void main() {
     expect(noResults, findsOneWidget);
     expect(find.byType(ListTile), findsNothing);
 
-    await tester.enterText(search, '');
+    await tester.tap(clear);
     await tester.pumpAndSettle();
+    expect(tester.widget<TextField>(search).controller!.text, isEmpty);
+    expect(clear, findsNothing);
     expect(noResults, findsNothing);
     expect(tester.getTopLeft(first).dy, lessThan(tester.getTopLeft(middle).dy));
     expect(tester.getTopLeft(middle).dy, lessThan(tester.getTopLeft(last).dy));
@@ -1648,7 +1646,47 @@ void main() {
 
     tester.view.physicalSize = const Size(900, 800);
     await tester.pumpAndSettle();
-    expect(tester.getSize(search).width, lessThanOrEqualTo(224));
+    expect(tester.getSize(search).width, 720);
+  });
+
+  testWidgets('keeps the create button clear of the last category rule', (
+    tester,
+  ) async {
+    await _openCategoryRules(
+      tester,
+      names: [for (var index = 1; index <= 20; index++) 'Rule $index'],
+      onSave: (_) async {},
+    );
+    final create = find.byType(FloatingActionButton);
+
+    for (final (size, columnRight) in [
+      (const Size(360, 800), 360.0),
+      (const Size(900, 800), 830.0),
+    ]) {
+      tester.view.physicalSize = size;
+      await tester.pumpAndSettle();
+      final button = tester.getRect(create);
+      expect(button.bottomRight, Offset(columnRight - 16, size.height - 16));
+
+      final scroll = tester
+          .state<ScrollableState>(find.byType(Scrollable).first)
+          .position;
+      scroll.jumpTo(0);
+      await tester.pumpAndSettle();
+      await tester.scrollUntilVisible(
+        find.text('Rule 20'),
+        300,
+        scrollable: find.byType(Scrollable).first,
+      );
+      scroll.jumpTo(scroll.maxScrollExtent);
+      await tester.pumpAndSettle();
+      expect(tester.getRect(create), button);
+      expect(
+        tester.getRect(_ruleCard('Rule 20')).bottom,
+        lessThanOrEqualTo(button.top),
+      );
+      expect(_ruleHandle('Rule 20').hitTestable(), findsOneWidget);
+    }
   });
 
   testWidgets(
@@ -1790,6 +1828,24 @@ void main() {
     expect(saves, hasLength(2));
     expect(saves.last.rules.map((rule) => rule.id), _ruleNames);
     expect(_ruleOrder(tester), _ruleNames);
+  });
+
+  testWidgets('disables creating a category rule during a save', (
+    tester,
+  ) async {
+    final pending = Completer<void>();
+    await _openCategoryRules(tester, onSave: (_) => pending.future);
+    VoidCallback? onCreate() => tester
+        .widget<FloatingActionButton>(find.byType(FloatingActionButton))
+        .onPressed;
+    expect(onCreate(), isNotNull);
+
+    await _dragRule(tester, 'Rule A', to: 'Rule C');
+    expect(onCreate(), isNull);
+
+    pending.complete();
+    await tester.pumpAndSettle();
+    expect(onCreate(), isNotNull);
   });
 
   testWidgets('shows the new rule order and ignores drags during a save', (
@@ -1941,6 +1997,37 @@ void main() {
       containsFields(failedMove),
     );
     expect(logs.join(), isNot(contains('category_rules.reordered')));
+  });
+
+  testWidgets('logs category rule searches and the create editor opening', (
+    tester,
+  ) async {
+    final logs = <String>[];
+    final previousDebugPrint = debugPrint;
+    debugPrint = (message, {wrapWidth}) => logs.add(message ?? '');
+    addTearDown(() => debugPrint = previousDebugPrint);
+    await _openCategoryRules(tester, onSave: (_) async {});
+
+    await tester.enterText(find.byType(TextField), 'rule c');
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Clear category rule search'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Create category rule'));
+    await tester.pumpAndSettle();
+    expect(find.text('Save rule'), findsOneWidget);
+
+    expect(logs.where((line) => line.contains(' category_rules.')), [
+      endsWith(
+        'DEBUG category_rules.search_changed '
+        '{"searchActive":true,"results":1}',
+      ),
+      endsWith(
+        'DEBUG category_rules.search_changed '
+        '{"searchActive":false,"results":5}',
+      ),
+      endsWith('DEBUG category_rules.create_opened {"rules":5}'),
+    ]);
+    expect(logs.join('\n').toLowerCase(), isNot(contains('rule c')));
   });
 
   testWidgets(

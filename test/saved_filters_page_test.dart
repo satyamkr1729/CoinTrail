@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:math';
 
 import 'package:cointrail/payment_mode.dart';
 import 'package:cointrail/saved_filters.dart';
@@ -98,6 +99,13 @@ Future<void> _goBack(WidgetTester tester) async {
   await tester.pumpAndSettle();
 }
 
+Future<void> _dismissSaveError(WidgetTester tester) async {
+  expect(find.text(_saveError), findsOneWidget);
+  await tester.pump(const Duration(seconds: 4));
+  await tester.pumpAndSettle();
+  expect(find.text(_saveError), findsNothing);
+}
+
 Future<void> _startCreating(WidgetTester tester) async {
   await _tap(tester, _create);
   await _tap(tester, find.widgetWithText(ChoiceChip, 'Debit'));
@@ -157,6 +165,31 @@ void main() {
     expect(find.bySemanticsLabel(RegExp('Income[^]*Default')), findsOneWidget);
     semantics.dispose();
   });
+
+  for (final size in const [Size(400, 800), Size(1200, 800)]) {
+    testWidgets('Keeps the actions inside the column at ${size.width}', (
+      tester,
+    ) async {
+      await _openPage(tester, size: size);
+      final columnRight = size.width / 2 + min(size.width, 760) / 2;
+      expect(
+        tester.getBottomRight(find.byType(FloatingActionButton)),
+        offsetMoreOrLessEquals(Offset(columnRight - 16, size.height - 16)),
+      );
+
+      await _longPress(tester, 'Income');
+      final bar = tester.getRect(
+        find.ancestor(
+          of: find.byTooltip('Set as default'),
+          matching: find.byWidgetPredicate(
+            (widget) => widget is Material && widget.elevation > 0,
+          ),
+        ),
+      );
+      expect(bar.center.dx, moreOrLessEquals(size.width / 2));
+      expect(bar.bottom, moreOrLessEquals(size.height - 16));
+    });
+  }
 
   testWidgets('Creates a filter only once it is named', (tester) async {
     final saves = await _openPage(tester, filters: []);
@@ -454,7 +487,7 @@ void main() {
     );
     await _startCreating(tester);
     await _saveName(tester, 'Spends');
-    expect(find.text(_saveError), findsOneWidget);
+    await _dismissSaveError(tester);
     expect(tester.widget<TextField>(_nameField).controller!.text, 'Spends');
     fail = false;
     await _tap(tester, find.byTooltip('Save filter'));
@@ -466,7 +499,9 @@ void main() {
     await _tap(tester, _dialogDelete);
     expect(find.text('Income'), findsOneWidget);
     expect(tester.widget<Checkbox>(find.byType(Checkbox).at(1)).value, isTrue);
+    await _dismissSaveError(tester);
     await _tap(tester, find.byTooltip('Set as default'));
+    expect(find.text(_saveError), findsOneWidget);
     expect(_defaultStar, findsNothing);
     expect(saves, hasLength(1));
   });
@@ -494,6 +529,9 @@ void main() {
     fail = true;
     await _swipe(tester, 'Income', 400);
 
+    expect(logs.where((log) => log.contains('create_opened')), [
+      'Cointrail DEBUG saved_filters.create_opened {"filters":2}',
+    ]);
     for (final event in [
       'DEBUG saved_filters.naming_started',
       'DEBUG saved_filters.name_rejected',

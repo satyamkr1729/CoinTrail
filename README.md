@@ -22,7 +22,7 @@ To delete transactions, long-press one, tap any others you want to include, and 
 
 ## Connect a mailbox
 
-Open **Mailboxes** from the **App menu** and choose **Add mailbox** to connect an account. You can also add one from the Inbox or choose **Connect mailbox** on **Transactions** when no mailbox is connected. Cointrail only reads the inbox.
+Open **Mailboxes** from the **App menu** and tap the plus button (**Add mailbox**) to connect an account. You can also add one from the Inbox or choose **Connect mailbox** on **Transactions** when no mailbox is connected. Cointrail only reads the inbox.
 
 - **Gmail** opens Google sign-in and uses the Gmail API with read-only access. Android needs up-to-date Google Play services. Development builds need the [Gmail sign-in setup](#gmail-sign-in-setup).
 - **Outlook** opens Microsoft sign-in in the browser and uses Microsoft Graph with read-only mail access. It supports personal Microsoft accounts with an Outlook.com Inbox, not work or school accounts. Development builds need the [Outlook sign-in setup](#outlook-sign-in-setup).

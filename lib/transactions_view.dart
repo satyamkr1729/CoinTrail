@@ -2,6 +2,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'app_log.dart';
 import 'category_icon.dart';
+import 'floating_actions.dart';
 import 'inbox_search.dart';
 import 'rules.dart';
 import 'saved_filters.dart';
@@ -575,29 +576,19 @@ class _TransactionsViewState extends State<TransactionsView> {
               ),
             ),
             Expanded(
-              child: Stack(
-                children: [
-                  _list(results, selecting: selecting),
-                  Align(
-                    alignment: selecting
-                        ? Alignment.bottomCenter
-                        : AlignmentDirectional.bottomEnd,
-                    child: SafeArea(
-                      top: false,
-                      minimum: const EdgeInsets.all(16),
-                      child: selecting
-                          ? _selectionActions()
-                          : FloatingActionButton(
-                              heroTag: null,
-                              tooltip: 'Add transaction',
-                              onPressed: _busy || widget.storageError != null
-                                  ? null
-                                  : widget.onAddTransaction,
-                              child: const Icon(Icons.add),
-                            ),
-                    ),
-                  ),
-                ],
+              child: FloatingActions(
+                centered: selecting,
+                action: selecting
+                    ? _selectionActions()
+                    : FloatingActionButton(
+                        heroTag: null,
+                        tooltip: 'Add transaction',
+                        onPressed: _busy || widget.storageError != null
+                            ? null
+                            : widget.onAddTransaction,
+                        child: const Icon(Icons.add),
+                      ),
+                child: _list(results, selecting: selecting),
               ),
             ),
           ],

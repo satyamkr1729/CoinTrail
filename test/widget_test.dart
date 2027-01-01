@@ -1700,7 +1700,7 @@ void main() {
     await tester.tap(categoryRules);
     await tester.pumpAndSettle();
     expect(drawer, findsNothing);
-    expect(find.text('Create new +'), findsOneWidget);
+    expect(find.byTooltip('Create category rule'), findsOneWidget);
     expect(find.text('Default debit category'), findsOneWidget);
     expect(find.text('Default credit category'), findsOneWidget);
     await tester.tap(find.byType(DropdownButton<TransactionCategory>).last);

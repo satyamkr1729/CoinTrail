@@ -4,7 +4,9 @@ import 'package:uuid/uuid.dart';
 
 import 'app_log.dart';
 import 'category_icon.dart';
+import 'floating_actions.dart';
 import 'rules.dart';
+import 'search_field.dart';
 import 'transaction_category.dart';
 
 class CategoryRulesPage extends StatefulWidget {
@@ -22,12 +24,21 @@ class CategoryRulesPage extends StatefulWidget {
 }
 
 class _CategoryRulesPageState extends State<CategoryRulesPage> {
-  static const _toolbarControlHeight = 44.0;
   late var _settings = widget.settings;
   final _search = TextEditingController();
   bool _saving = false;
 
   String get _searchQuery => _search.text.trim().toLowerCase();
+
+  List<CategoryRule> get _visibleRules {
+    final query = _searchQuery;
+    return query.isEmpty
+        ? _settings.rules
+        : [
+            for (final rule in _settings.rules)
+              if (rule.name.toLowerCase().contains(query)) rule,
+          ];
+  }
 
   @override
   void dispose() {
@@ -111,7 +122,11 @@ class _CategoryRulesPageState extends State<CategoryRulesPage> {
         ),
       ),
     );
-    if (previous != null && _searchQuery.isNotEmpty) {
+    if (previous == null) {
+      AppLog.debug('category_rules.create_opened', {
+        'rules': _settings.rules.length,
+      });
+    } else if (_searchQuery.isNotEmpty) {
       AppLog.info('category_rules.search_result_opened', {
         'ruleId': previous.id,
       });
@@ -177,53 +192,13 @@ class _CategoryRulesPageState extends State<CategoryRulesPage> {
     ),
   );
 
-  Widget _searchField(int resultCount) => Align(
-    alignment: AlignmentDirectional.centerStart,
-    child: ConstrainedBox(
-      constraints: const BoxConstraints(maxWidth: 224),
-      child: TextField(
-        controller: _search,
-        style: Theme.of(context).textTheme.bodyMedium,
-        textInputAction: TextInputAction.search,
-        onChanged: (_) => setState(() {}),
-        onSubmitted: (_) => AppLog.debug('category_rules.search_submitted', {
-          'results': resultCount,
-        }),
-        decoration: InputDecoration(
-          border: const OutlineInputBorder(
-            borderRadius: BorderRadius.all(Radius.circular(24)),
-          ),
-          labelText: 'Search by name',
-          floatingLabelBehavior: FloatingLabelBehavior.never,
-          filled: true,
-          fillColor: Theme.of(context).colorScheme.surfaceContainerLow,
-          isDense: true,
-          contentPadding: const EdgeInsetsDirectional.fromSTEB(0, 8, 12, 8),
-          prefixIconConstraints: const BoxConstraints(
-            minWidth: 36,
-            minHeight: _toolbarControlHeight,
-          ),
-          prefixIcon: const Icon(Icons.search, size: 18),
-          suffixIcon: _search.text.isEmpty
-              ? null
-              : IconButton(
-                  style: IconButton.styleFrom(
-                    minimumSize: const Size(40, _toolbarControlHeight),
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                    padding: EdgeInsets.zero,
-                  ),
-                  tooltip: 'Clear category rule search',
-                  icon: const Icon(Icons.close, size: 18),
-                  onPressed: () => setState(_search.clear),
-                ),
-          suffixIconConstraints: const BoxConstraints(
-            minWidth: 40,
-            minHeight: _toolbarControlHeight,
-          ),
-        ),
-      ),
-    ),
-  );
+  void _searchChanged(String _) {
+    setState(() {});
+    AppLog.debug('category_rules.search_changed', {
+      'searchActive': _searchQuery.isNotEmpty,
+      'results': _visibleRules.length,
+    });
+  }
 
   Widget _ruleCard(CategoryRule rule, {Widget? handle}) => Padding(
     key: ValueKey(rule.id),
@@ -272,12 +247,7 @@ class _CategoryRulesPageState extends State<CategoryRulesPage> {
   @override
   Widget build(BuildContext context) {
     final query = _searchQuery;
-    final visibleRules = query.isEmpty
-        ? _settings.rules
-        : [
-            for (final rule in _settings.rules)
-              if (rule.name.toLowerCase().contains(query)) rule,
-          ];
+    final visibleRules = _visibleRules;
     return PopScope(
       canPop: !_saving,
       child: Scaffold(
@@ -286,75 +256,72 @@ class _CategoryRulesPageState extends State<CategoryRulesPage> {
           child: Center(
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 760),
-              child: CustomScrollView(
-                slivers: [
-                  SliverPadding(
-                    padding: const EdgeInsets.fromLTRB(20, 12, 20, 0),
-                    sliver: SliverToBoxAdapter(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          Row(
-                            children: [
-                              FilledButton(
-                                style: FilledButton.styleFrom(
-                                  minimumSize: const Size(
-                                    64,
-                                    _toolbarControlHeight,
-                                  ),
-                                ),
-                                onPressed: _saving ? null : () => _edit(null),
-                                child: const Text('Create new +'),
-                              ),
-                              const SizedBox(width: 12),
-                              Expanded(
-                                child: _searchField(visibleRules.length),
-                              ),
+              child: FloatingActions(
+                action: FloatingActionButton(
+                  heroTag: null,
+                  tooltip: 'Create category rule',
+                  onPressed: _saving ? null : () => _edit(null),
+                  child: const Icon(Icons.add),
+                ),
+                child: CustomScrollView(
+                  slivers: [
+                    SliverPadding(
+                      padding: const EdgeInsets.fromLTRB(20, 10, 20, 0),
+                      sliver: SliverToBoxAdapter(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                            SearchField(
+                              controller: _search,
+                              hintText: 'Search by name',
+                              clearTooltip: 'Clear category rule search',
+                              onChanged: _searchChanged,
+                            ),
+                            const SizedBox(height: 16),
+                            for (final direction
+                                in TransactionDirection.values) ...[
+                              _defaultCategory(direction),
+                              const SizedBox(height: 12),
                             ],
-                          ),
-                          const SizedBox(height: 16),
-                          for (final direction
-                              in TransactionDirection.values) ...[
-                            _defaultCategory(direction),
-                            const SizedBox(height: 12),
-                          ],
-                          if (query.isNotEmpty && visibleRules.isEmpty)
-                            Semantics(
-                              liveRegion: true,
-                              child: const Text(
-                                'No category rules match your search.',
+                            if (query.isNotEmpty && visibleRules.isEmpty)
+                              Semantics(
+                                liveRegion: true,
+                                child: const Text(
+                                  'No category rules match your search.',
+                                ),
                               ),
-                            ),
-                          if (query.isEmpty && visibleRules.isNotEmpty) ...[
-                            const Text(
-                              'The first matching rule assigns the category.',
-                            ),
-                            const SizedBox(height: 4),
+                            if (query.isEmpty && visibleRules.isNotEmpty) ...[
+                              const Text(
+                                'The first matching rule assigns the category.',
+                              ),
+                              const SizedBox(height: 4),
+                            ],
                           ],
-                        ],
+                        ),
                       ),
                     ),
-                  ),
-                  SliverPadding(
-                    padding: const EdgeInsets.fromLTRB(20, 0, 20, 24),
-                    sliver: query.isEmpty
-                        ? SliverReorderableList(
-                            itemCount: visibleRules.length,
-                            itemBuilder: (context, index) => _ruleCard(
-                              visibleRules[index],
-                              handle: _dragHandle(index),
+                    SliverPadding(
+                      padding: const EdgeInsets.fromLTRB(20, 0, 20, 80),
+                      sliver: query.isEmpty
+                          ? SliverReorderableList(
+                              itemCount: visibleRules.length,
+                              itemBuilder: (context, index) => _ruleCard(
+                                visibleRules[index],
+                                handle: _dragHandle(index),
+                              ),
+                              onReorderItem: _moveRule,
+                              proxyDecorator: (child, index, animation) =>
+                                  CardTheme(elevation: 6, child: child),
+                            )
+                          : SliverList.list(
+                              children: [
+                                for (final rule in visibleRules)
+                                  _ruleCard(rule),
+                              ],
                             ),
-                            onReorderItem: _moveRule,
-                            proxyDecorator: (child, index, animation) =>
-                                CardTheme(elevation: 6, child: child),
-                          )
-                        : SliverList.list(
-                            children: [
-                              for (final rule in visibleRules) _ruleCard(rule),
-                            ],
-                          ),
-                  ),
-                ],
+                    ),
+                  ],
+                ),
               ),
             ),
           ),

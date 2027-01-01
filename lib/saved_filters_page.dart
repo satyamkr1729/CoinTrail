@@ -3,6 +3,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:uuid/uuid.dart';
 
 import 'app_log.dart';
+import 'floating_actions.dart';
 import 'saved_filters.dart';
 import 'transaction_filter_options.dart';
 import 'transaction_filter_sheet.dart';
@@ -70,6 +71,11 @@ class _SavedFiltersPageState extends State<SavedFiltersPage> {
   }
 
   Future<void> _openFilters([SavedFilter? filter]) async {
+    if (filter == null) {
+      AppLog.debug('saved_filters.create_opened', {
+        'filters': _settings.filters.length,
+      });
+    }
     TransactionFilterOptions? applied;
     await showTransactionFilterSheet(
       context,
@@ -369,43 +375,45 @@ class _SavedFiltersPageState extends State<SavedFiltersPage> {
       onPopInvokedWithResult: _handleBack,
       child: Scaffold(
         appBar: AppBar(title: const Text('Saved Filters')),
-        floatingActionButtonLocation: selecting
-            ? FloatingActionButtonLocation.centerFloat
-            : FloatingActionButtonLocation.endFloat,
-        floatingActionButton: selecting
-            ? _selectionActions()
-            : draft != null
-            ? null
-            : FloatingActionButton(
-                heroTag: null,
-                tooltip: 'Create saved filter',
-                onPressed: _saving ? null : _openFilters,
-                child: const Icon(Icons.add),
-              ),
         body: SafeArea(
           child: Align(
             alignment: Alignment.topCenter,
             child: ConstrainedBox(
               constraints: const BoxConstraints(maxWidth: 760),
-              // Not lazy, so focusing a new name field can scroll to it.
-              child: SingleChildScrollView(
-                padding: const EdgeInsets.fromLTRB(20, 12, 20, 96),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    if (filters.isEmpty && draft == null)
-                      const Padding(
-                        padding: EdgeInsets.symmetric(vertical: 36),
-                        child: Text(
-                          'No saved filters yet.',
-                          textAlign: TextAlign.center,
-                        ),
+              child: FloatingActions(
+                centered: selecting,
+                action: selecting
+                    ? _selectionActions()
+                    : draft != null
+                    ? null
+                    : FloatingActionButton(
+                        heroTag: null,
+                        tooltip: 'Create saved filter',
+                        onPressed: _saving ? null : _openFilters,
+                        child: const Icon(Icons.add),
                       ),
-                    for (final filter in filters)
-                      filter.id == draft?.id ? _nameRow() : _filterRow(filter),
-                    if (draft != null && _settings.byId(draft.id) == null)
-                      _nameRow(),
-                  ],
+                // Not lazy, so focusing a new name field can scroll to it.
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.fromLTRB(20, 12, 20, 96),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      if (filters.isEmpty && draft == null)
+                        const Padding(
+                          padding: EdgeInsets.symmetric(vertical: 36),
+                          child: Text(
+                            'No saved filters yet.',
+                            textAlign: TextAlign.center,
+                          ),
+                        ),
+                      for (final filter in filters)
+                        filter.id == draft?.id
+                            ? _nameRow()
+                            : _filterRow(filter),
+                      if (draft != null && _settings.byId(draft.id) == null)
+                        _nameRow(),
+                    ],
+                  ),
                 ),
               ),
             ),

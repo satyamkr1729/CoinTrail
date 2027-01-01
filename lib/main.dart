@@ -7,6 +7,7 @@ import 'package:material_ui/material_ui.dart';
 
 import 'app_log.dart';
 import 'category_rule_pages.dart';
+import 'floating_actions.dart';
 import 'gmail.dart';
 import 'gmail_auth.dart';
 import 'imap.dart';
@@ -1048,37 +1049,37 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
               constraints: const BoxConstraints(maxWidth: 760),
               child: ListenableBuilder(
                 listenable: _inboxChanges,
-                builder: (_, _) => Column(
-                  children: [
-                    Padding(
-                      padding: const EdgeInsets.fromLTRB(20, 10, 20, 8),
-                      child: Align(
-                        alignment: AlignmentDirectional.centerEnd,
-                        child: _addMailboxButton(),
+                builder: (_, _) => FloatingActions(
+                  action: FloatingActionButton(
+                    heroTag: null,
+                    tooltip: 'Add mailbox',
+                    onPressed: _opening || _editingMailbox ? null : _addMailbox,
+                    child: const Icon(Icons.add),
+                  ),
+                  child: Column(
+                    children: [
+                      if (_connectProgress case final status?)
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(20, 10, 20, 0),
+                          child: _ConnectionProgress(status),
+                        ),
+                      Expanded(
+                        child: ListView(
+                          padding: const EdgeInsets.fromLTRB(20, 10, 20, 80),
+                          children: [
+                            if (_accounts.isEmpty)
+                              const _Empty(
+                                icon: Icons.mail_outline,
+                                title: 'No mailboxes connected',
+                                description: 'Connect Gmail, Outlook, or an IMAP mailbox.',
+                              ),
+                            for (final account in _accounts)
+                              _mailboxCard(account),
+                          ],
+                        ),
                       ),
-                    ),
-                    if (_connectProgress case final status?)
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
-                        child: _ConnectionProgress(status),
-                      ),
-                    Expanded(
-                      child: ListView(
-                        padding: const EdgeInsets.fromLTRB(20, 0, 20, 20),
-                        children: [
-                          if (_accounts.isEmpty)
-                            const _Empty(
-                              icon: Icons.mail_outline,
-                              title: 'No mailboxes connected',
-                              description:
-                                  'Connect Gmail, Outlook, or an IMAP mailbox.',
-                            ),
-                          for (final account in _accounts)
-                            _mailboxCard(account),
-                        ],
-                      ),
-                    ),
-                  ],
+                    ],
+                  ),
                 ),
               ),
             ),
@@ -1580,6 +1581,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
 
   Future<void> _addMailbox() async {
     if (_editingMailbox) return;
+    AppLog.debug('mailbox.add_opened', {'mailboxes': _accounts.length});
     _setInboxState(() => _editingMailbox = true);
     try {
       final provider = await showDialog<MailboxProvider>(
