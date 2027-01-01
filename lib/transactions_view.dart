@@ -168,6 +168,9 @@ class _TransactionResults {
     finishDay();
     moneyIn = formatAmountMinor(credit);
     spends = formatAmountMinor(debit);
+    final net = credit - debit;
+    netFlow = formatAmountMinor(net.abs());
+    netFlowIsNegative = net.isNegative;
   }
 
   final TransactionFilter filter;
@@ -180,6 +183,8 @@ class _TransactionResults {
   late final bool searchActive;
   late final String moneyIn;
   late final String spends;
+  late final String netFlow;
+  late final bool netFlowIsNegative;
 
   int _firstDayAtOrBefore(DateTime end) {
     var first = 0;
@@ -366,7 +371,19 @@ class _TransactionsViewState extends State<TransactionsView> {
         cached.today == today) {
       return cached;
     }
-    return _preparedResults = _TransactionResults(filter, today, _ordered);
+    final fields = {'period': filter.period.name};
+    try {
+      final results = _TransactionResults(filter, today, _ordered);
+      AppLog.debug('transactions.summary_recomputed', {
+        ...fields,
+        'results': results.count,
+      });
+      if (cached == null) AppLog.info('transactions.summary_ready', fields);
+      return _preparedResults = results;
+    } catch (error, stack) {
+      AppLog.error('transactions.summary_failed', error, stack, fields);
+      rethrow;
+    }
   }
 
   int _changeFilter(TransactionFilter filter) {
@@ -572,6 +589,56 @@ class _TransactionsViewState extends State<TransactionsView> {
     );
   }
 
+  Widget _summaryCards(_TransactionResults results) {
+    const gap = 10.0;
+    const minCardWidth = 112.0;
+    const minRowWidth = 3 * minCardWidth + 2 * gap;
+    final creditColor = directionColor(context, TransactionDirection.credit);
+    final debitColor = directionColor(context, TransactionDirection.debit);
+
+    return ScrollConfiguration(
+      behavior: ScrollConfiguration.of(context).copyWith(scrollbars: false),
+      child: LayoutBuilder(
+        builder: (context, constraints) => SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          primary: false,
+          child: SizedBox(
+            width: constraints.maxWidth < minRowWidth
+                ? minRowWidth
+                : constraints.maxWidth,
+            child: Row(
+              children: [
+                Expanded(
+                  child: _SummaryCard(
+                    label: 'Money in',
+                    amount: results.moneyIn,
+                    color: creditColor,
+                  ),
+                ),
+                const SizedBox(width: gap),
+                Expanded(
+                  child: _SummaryCard(
+                    label: 'Total Spends',
+                    amount: results.spends,
+                    color: debitColor,
+                  ),
+                ),
+                const SizedBox(width: gap),
+                Expanded(
+                  child: _SummaryCard(
+                    label: 'Net Flow',
+                    amount: results.netFlow,
+                    color: results.netFlowIsNegative ? debitColor : creditColor,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _list(_TransactionResults results, {required bool selecting}) {
     return CustomScrollView(
       // Start at the top whenever the filter changes.
@@ -600,31 +667,7 @@ class _TransactionsViewState extends State<TransactionsView> {
                   style: TextStyle(color: Theme.of(context).colorScheme.error),
                 )
               else ...[
-                Row(
-                  children: [
-                    Expanded(
-                      child: _SummaryCard(
-                        label: 'Money in',
-                        amount: results.moneyIn,
-                        color: directionColor(
-                          context,
-                          TransactionDirection.credit,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 10),
-                    Expanded(
-                      child: _SummaryCard(
-                        label: 'Total Spends',
-                        amount: results.spends,
-                        color: directionColor(
-                          context,
-                          TransactionDirection.debit,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
+                _summaryCards(results),
                 const SizedBox(height: 18),
                 if (results.rows.isEmpty)
                   Padding(

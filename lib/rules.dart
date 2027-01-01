@@ -45,12 +45,13 @@ int? parseAmountMinor(String input) {
 }
 
 String formatAmountMinor(BigInt amount) {
-  final digits = amount.toString().padLeft(3, '0');
+  final sign = amount.isNegative ? '-' : '';
+  final digits = amount.abs().toString().padLeft(3, '0');
   final separator = digits.length - 2;
   final whole = digits
       .substring(0, separator)
       .replaceAll(_digitGroupBoundary, ',');
-  return '$whole.${digits.substring(separator)}';
+  return '$sign$whole.${digits.substring(separator)}';
 }
 
 enum RuleTextSource {

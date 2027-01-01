@@ -131,11 +131,18 @@ Future<void> _search(WidgetTester tester, String query) async {
   await tester.pumpAndSettle();
 }
 
-ScrollPosition _scrollPosition(WidgetTester tester) => tester
+ScrollPosition _scrollPosition(
+  WidgetTester tester, {
+  Axis axis = Axis.vertical,
+}) => tester
     .state<ScrollableState>(
       find.descendant(
         of: find.byType(CustomScrollView),
-        matching: find.byType(Scrollable),
+        matching: find.byWidgetPredicate(
+          (widget) =>
+              widget is Scrollable &&
+              axisDirectionToAxis(widget.axisDirection) == axis,
+        ),
       ),
     )
     .position;
@@ -426,6 +433,7 @@ void main() {
     expect(find.byType(ListTile), findsOneWidget);
     expect(find.text('This month'), findsOneWidget);
     _expectSummary(tester, moneyIn: '0.00', spends: '1.00');
+    expect(tester.widget<Text>(_summaryAmount('Net Flow')).data, '1.00');
 
     await _choose(tester, 'Filter by date', 'Last month');
     expect(find.text('Last month'), findsOneWidget);
@@ -433,6 +441,7 @@ void main() {
     expect(find.text('December end'), findsOneWidget);
     expect(find.text('December start'), findsOneWidget);
     _expectSummary(tester, moneyIn: '0.00', spends: '7.00');
+    expect(tester.widget<Text>(_summaryAmount('Net Flow')).data, '7.00');
 
     await _choose(tester, 'Filter by date', 'Current year');
     expect(find.byType(ListTile), findsNWidgets(2));
@@ -498,7 +507,12 @@ void main() {
         direction: TransactionDirection.credit,
       ),
     ]);
-    void expectListed(Set<String> hashes, String moneyIn, String spends) {
+    void expectListed(
+      Set<String> hashes,
+      String moneyIn,
+      String spends,
+      String netFlow,
+    ) {
       expect(
         tester
             .widgetList<ListTile>(find.byType(ListTile))
@@ -507,28 +521,39 @@ void main() {
         hashes,
       );
       _expectSummary(tester, moneyIn: moneyIn, spends: spends);
+      expect(tester.widget<Text>(_summaryAmount('Net Flow')).data, netFlow);
     }
 
-    expectListed({'Corner Bakery', 'Grocer', 'Employer'}, '90.00', '6.50');
+    expectListed(
+      {'Corner Bakery', 'Grocer', 'Employer'},
+      '90.00',
+      '6.50',
+      '83.50',
+    );
     await _search(tester, 'bAKERY');
-    expectListed({'Corner Bakery'}, '0.00', '2.50');
+    expectListed({'Corner Bakery'}, '0.00', '2.50', '2.50');
     expect(_dayTotal('2.50'), findsOneWidget);
     await _search(tester, 'birthday CAKE');
-    expectListed({'Corner Bakery'}, '0.00', '2.50');
+    expectListed({'Corner Bakery'}, '0.00', '2.50', '2.50');
 
     await _chooseDirection(tester, 'Credit');
-    expectListed({}, '0.00', '0.00');
+    expectListed({}, '0.00', '0.00', '0.00');
     expect(
       find.text('No transactions match your search or filter.'),
       findsOneWidget,
     );
     await tester.tap(find.byTooltip('Clear transaction search'));
     await tester.pumpAndSettle();
-    expectListed({'Employer'}, '90.00', '0.00');
+    expectListed({'Employer'}, '90.00', '0.00', '90.00');
     await _chooseDirection(tester, 'Debit');
-    expectListed({'Corner Bakery', 'Grocer'}, '0.00', '6.50');
+    expectListed({'Corner Bakery', 'Grocer'}, '0.00', '6.50', '6.50');
     await _chooseDirection(tester, 'All');
-    expectListed({'Corner Bakery', 'Grocer', 'Employer'}, '90.00', '6.50');
+    expectListed(
+      {'Corner Bakery', 'Grocer', 'Employer'},
+      '90.00',
+      '6.50',
+      '83.50',
+    );
   });
 
   testWidgets('Applies combined filters and immediately clears sheet groups', (
@@ -764,8 +789,8 @@ void main() {
       tester,
     ) async {
       await _pumpView(tester, [
-        _transaction('Books', DateTime(2026, 1, 12), 10),
-        _transaction('Lunch', DateTime(2026, 1, 12), 20),
+        _transaction('Books', DateTime(2026, 1, 12), 1),
+        _transaction('Lunch', DateTime(2026, 1, 12), 29),
         _transaction(
           'Refund',
           DateTime(2026, 1, 12),
@@ -781,12 +806,15 @@ void main() {
       ], brightness: brightness);
       TextStyle style(Finder finder) => tester.widget<Text>(finder).style!;
 
-      expect(style(_amount('Books', '0.10')).color, debit);
-      expect(style(_amount('Books', '0.10')).fontSize, 16);
+      expect(style(_amount('Books', '0.01')).color, debit);
+      expect(style(_amount('Books', '0.01')).fontSize, 16);
       expect(style(_amount('Salary', '1.00')).color, credit);
       expect(style(_amount('Salary', '1.00')).fontSize, 16);
       expect(style(_summaryAmount('Money in')).color, credit);
       expect(style(_summaryAmount('Total Spends')).color, debit);
+      final netFlow = _summaryAmount('Net Flow');
+      expect(tester.widget<Text>(netFlow).data, '1.10');
+      expect(style(netFlow).color, credit);
 
       expect(find.text('Sun, Jan 11'), findsOneWidget);
       expect(_dayTotal(), findsOneWidget);
@@ -800,6 +828,14 @@ void main() {
         tester.getTopRight(_dayTotal()).dx,
         closeTo(tester.getTopRight(find.byKey(const ValueKey('Books'))).dx, 4),
       );
+
+      await _search(tester, 'Books');
+      expect(tester.widget<Text>(netFlow).data, '0.01');
+      expect(style(netFlow).color, debit);
+
+      await _search(tester, 'No matching transactions');
+      expect(tester.widget<Text>(netFlow).data, '0.00');
+      expect(style(netFlow).color, credit);
     });
   }
 
@@ -1058,6 +1094,7 @@ void main() {
       _transaction('Bakery', _now, 4321),
       _transaction('Grocer', _now, 200),
     ]);
+    logs.clear();
     await tester.longPress(find.text('Bakery'));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Grocer'));
@@ -1432,7 +1469,7 @@ void main() {
     });
   }
 
-  for (final size in const [Size(800, 600), Size(320, 640)]) {
+  for (final size in const [Size(800, 600), Size(396, 640), Size(320, 640)]) {
     testWidgets('Sizes summary cards like the filter pills at '
         '${size.width}x${size.height}', (tester) async {
       await _pumpView(tester, [
@@ -1451,7 +1488,7 @@ void main() {
         ),
       );
       expect(tester.getSize(pill).height, 48);
-      for (final label in ['Money in', 'Total Spends']) {
+      for (final label in ['Money in', 'Total Spends', 'Net Flow']) {
         final card = find.descendant(
           of: find.ancestor(of: find.text(label), matching: find.byType(Card)),
           matching: find.byType(Material),
@@ -1465,6 +1502,28 @@ void main() {
           );
         }
       }
+
+      final summary = find.ancestor(
+        of: find.text('Net Flow'),
+        matching: find.byType(SingleChildScrollView),
+      );
+      final netCard = find.widgetWithText(Card, 'Net Flow');
+      final viewport = tester.getRect(summary);
+      final position = _scrollPosition(tester, axis: Axis.horizontal);
+      expect(find.byType(RawScrollbar), findsNothing);
+      if (size.width == 320) {
+        expect(position.maxScrollExtent, greaterThan(0));
+        expect(tester.getRect(netCard).left, lessThan(viewport.right));
+        expect(tester.getRect(netCard).right, greaterThan(viewport.right));
+
+        await tester.drag(summary, const Offset(-200, 0));
+        await tester.pumpAndSettle();
+        expect(position.extentAfter, 0);
+        expect(_scrollPosition(tester).pixels, 0);
+      } else {
+        expect(position.maxScrollExtent, 0);
+      }
+      expect(tester.getRect(netCard).right, moreOrLessEquals(viewport.right));
     });
   }
 
@@ -1579,7 +1638,9 @@ void main() {
     expect(visibleOutlines(), isEmpty);
   });
 
-  testWidgets('Logs filter changes without private values', (tester) async {
+  testWidgets('Logs summaries and filter changes without private values', (
+    tester,
+  ) async {
     final logs = <String>[];
     final previousDebugPrint = debugPrint;
     debugPrint = (message, {wrapWidth}) => logs.add(message ?? '');
@@ -1587,15 +1648,25 @@ void main() {
     await _pumpView(tester, [
       _transaction('Bakery', _now, 4321, description: 'Birthday cake'),
     ]);
+    expect(
+      logs,
+      contains(startsWith('Cointrail INFO transactions.summary_ready ')),
+    );
 
     await _search(tester, 'birthday');
     expect(
-      logs.single,
-      allOf(
-        contains('DEBUG transactions.filter_changed'),
-        contains('"searchActive":true'),
-        contains('"results":1'),
+      logs.where(
+        (line) =>
+            line.startsWith('Cointrail DEBUG transactions.summary_recomputed '),
       ),
+      hasLength(2),
+    );
+    expect(
+      logs.singleWhere(
+        (line) =>
+            line.startsWith('Cointrail DEBUG transactions.filter_changed '),
+      ),
+      allOf(contains('"searchActive":true'), contains('"results":1')),
     );
     await _chooseDirection(tester, 'Debit');
     expect(
