@@ -1350,18 +1350,17 @@ void main() {
       );
       await tester.pumpAndSettle();
       final dateFilter = find.byTooltip('Filter by date');
-      final typeFilter = find.byTooltip('Filter by type');
+      final filters = find.byTooltip('Filter transactions');
       await tester.tap(dateFilter);
       await tester.pumpAndSettle();
       await tester.tap(
         find.widgetWithText(CheckedPopupMenuItem<void>, 'Last month'),
       );
       await tester.pumpAndSettle();
-      await tester.tap(typeFilter);
+      await tester.tap(filters);
       await tester.pumpAndSettle();
-      await tester.tap(
-        find.widgetWithText(CheckedPopupMenuItem<void>, 'Debit'),
-      );
+      await tester.tap(find.widgetWithText(ChoiceChip, 'Debit'));
+      await tester.tap(find.byTooltip('Apply filters'));
       await tester.pumpAndSettle();
       await tester.enterText(find.byType(TextField), 'coffee');
       await tester.pumpAndSettle();
@@ -1440,11 +1439,17 @@ void main() {
         find.descendant(of: dateFilter, matching: find.text('Last month')),
         findsOneWidget,
       );
-      expect(
-        find.descendant(of: typeFilter, matching: find.text('Debit')),
-        findsOneWidget,
-      );
       expect(find.widgetWithText(TextField, 'coffee'), findsOneWidget);
+      await tester.tap(filters);
+      await tester.pumpAndSettle();
+      expect(
+        tester
+            .widget<ChoiceChip>(find.widgetWithText(ChoiceChip, 'Debit'))
+            .selected,
+        isTrue,
+      );
+      await tester.tap(find.byTooltip('Apply filters'));
+      await tester.pumpAndSettle();
       await tester.pump(const Duration(seconds: 5));
       await tester.pumpAndSettle();
       expect(find.text(summary), findsNothing);

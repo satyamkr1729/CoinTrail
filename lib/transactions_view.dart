@@ -1,4 +1,3 @@
-import 'package:flutter/rendering.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'app_log.dart';
@@ -7,6 +6,9 @@ import 'inbox_search.dart';
 import 'rules.dart';
 import 'search_field.dart';
 import 'transaction_category.dart';
+import 'transaction_filter_options.dart';
+import 'transaction_filter_sheet.dart';
+import 'transaction_rows.dart';
 import 'workspace.dart';
 
 enum TransactionPeriod {
@@ -24,13 +26,13 @@ class TransactionFilter {
   const TransactionFilter({
     this.period = TransactionPeriod.currentMonth,
     this.dates,
-    this.direction,
+    this.options = const TransactionFilterOptions(),
     this.query = '',
   }) : assert((period == TransactionPeriod.dateRange) == (dates != null));
 
   final TransactionPeriod period;
   final DateTimeRange? dates;
-  final TransactionDirection? direction;
+  final TransactionFilterOptions options;
   final String query;
 
   TransactionFilter withPeriod(
@@ -39,46 +41,70 @@ class TransactionFilter {
   ]) => TransactionFilter(
     period: period,
     dates: dates,
-    direction: direction,
+    options: options,
     query: query,
   );
 
-  TransactionFilter withDirection(TransactionDirection? direction) =>
+  TransactionFilter withOptions(TransactionFilterOptions options) =>
       TransactionFilter(
         period: period,
         dates: dates,
-        direction: direction,
+        options: options,
         query: query,
       );
 
   TransactionFilter withQuery(String query) => TransactionFilter(
     period: period,
     dates: dates,
-    direction: direction,
+    options: options,
     query: query,
   );
 
   bool includesDate(DateTime date, DateTime now) {
     final day = DateUtils.dateOnly(date.toLocal());
-    return switch (period) {
-      TransactionPeriod.currentMonth => DateUtils.isSameMonth(day, now),
-      TransactionPeriod.lastMonth => DateUtils.isSameMonth(
-        day,
-        DateTime(now.year, now.month - 1),
-      ),
-      TransactionPeriod.currentYear => day.year == now.year,
-      TransactionPeriod.dateRange =>
-        !day.isBefore(dates!.start) && !day.isAfter(dates!.end),
-    };
+    final range = _dateBounds(now);
+    return !day.isBefore(range.start) && !day.isAfter(range.end);
   }
 
-  bool matches(SavedTransaction transaction) {
-    if (direction != null && transaction.direction != direction) return false;
-    final text = query.trim().toLowerCase();
-    final values = transaction.values;
-    return transaction.description.toLowerCase().contains(text) ||
-        values.merchant.toLowerCase().contains(text) ||
-        values.merchantDisplayName.toLowerCase().contains(text);
+  ({DateTime start, DateTime end}) _dateBounds(DateTime now) =>
+      switch (period) {
+        TransactionPeriod.currentMonth => (
+          start: DateTime(now.year, now.month),
+          end: DateTime(now.year, now.month + 1, 0),
+        ),
+        TransactionPeriod.lastMonth => (
+          start: DateTime(now.year, now.month - 1),
+          end: DateTime(now.year, now.month, 0),
+        ),
+        TransactionPeriod.currentYear => (
+          start: DateTime(now.year),
+          end: DateTime(now.year, 12, 31),
+        ),
+        TransactionPeriod.dateRange => (start: dates!.start, end: dates!.end),
+      };
+
+  bool matches(SavedTransaction transaction) =>
+      _matcher(query.trim().toLowerCase())(transaction);
+
+  bool Function(SavedTransaction) _matcher(String text) {
+    final direction = options.direction;
+    final categories = options.categories;
+    final paymentModes = options.paymentModes;
+    final unavailable = RuleValues.unavailableMerchantDisplayName.toLowerCase();
+    return (transaction) {
+      if (direction != null && direction != transaction.direction ||
+          categories != null && !categories.contains(transaction.category) ||
+          paymentModes != null &&
+              !paymentModes.contains(transaction.paymentMode)) {
+        return false;
+      }
+      if (text.isEmpty) return true;
+      final merchant = transaction.values.merchant;
+      return transaction.description.toLowerCase().contains(text) ||
+          merchant.toLowerCase().contains(text) ||
+          merchant == RuleValues.unavailableMerchant &&
+              unavailable.contains(text);
+    };
   }
 }
 
@@ -93,17 +119,82 @@ Color directionColor(BuildContext context, TransactionDirection direction) {
   };
 }
 
-String _total(
-  Iterable<SavedTransaction> transactions,
-  TransactionDirection direction,
-) => formatAmountMinor(
-  transactions
-      .where((transaction) => transaction.direction == direction)
-      .fold(
-        BigInt.zero,
-        (sum, transaction) => sum + BigInt.from(transaction.values.amountMinor),
-      ),
-);
+typedef _DatedTransaction = ({DateTime day, SavedTransaction transaction});
+
+class _TransactionResults {
+  _TransactionResults(this.filter, this.today, this.ordered) {
+    final range = filter._dateBounds(today);
+    final text = filter.query.trim().toLowerCase();
+    searchActive = text.isNotEmpty;
+    final matches = filter._matcher(text);
+    var credit = BigInt.zero;
+    var debit = BigInt.zero;
+    DateTime? day;
+    BigInt? dayDebit;
+
+    void finishDay() {
+      if (day case final date?) {
+        rows[dayRowIndices.last] = TransactionDayRow(date, dayDebit);
+        if (dayDebit case final total?) debit += total;
+      }
+    }
+
+    for (
+      var index = _firstDayAtOrBefore(range.end);
+      index < ordered.length;
+      index++
+    ) {
+      final entry = ordered[index];
+      if (entry.day.isBefore(range.start)) break;
+      hasTransactionsInPeriod = true;
+      final transaction = entry.transaction;
+      if (!matches(transaction)) continue;
+      if (day != entry.day) {
+        finishDay();
+        day = entry.day;
+        dayDebit = null;
+        dayRowIndices.add(rows.length);
+        rows.add(TransactionDayRow(entry.day, null));
+      }
+      final amount = BigInt.from(transaction.values.amountMinor);
+      if (transaction.direction == TransactionDirection.credit) {
+        credit += amount;
+      } else {
+        dayDebit = (dayDebit ?? BigInt.zero) + amount;
+      }
+      rows.add(TransactionCardRow(transaction));
+      count++;
+    }
+    finishDay();
+    moneyIn = formatAmountMinor(credit);
+    spends = formatAmountMinor(debit);
+  }
+
+  final TransactionFilter filter;
+  final DateTime today;
+  final List<_DatedTransaction> ordered;
+  final rows = <TransactionListRow>[];
+  final dayRowIndices = <int>[];
+  bool hasTransactionsInPeriod = false;
+  int count = 0;
+  late final bool searchActive;
+  late final String moneyIn;
+  late final String spends;
+
+  int _firstDayAtOrBefore(DateTime end) {
+    var first = 0;
+    var last = ordered.length;
+    while (first < last) {
+      final middle = (first + last) ~/ 2;
+      if (ordered[middle].day.isAfter(end)) {
+        first = middle + 1;
+      } else {
+        last = middle;
+      }
+    }
+    return first;
+  }
+}
 
 class TransactionsView extends StatefulWidget {
   const TransactionsView({
@@ -140,8 +231,13 @@ class TransactionsView extends StatefulWidget {
 
 class _TransactionsViewState extends State<TransactionsView> {
   late final _search = TextEditingController(text: widget.filter.query);
-  final _selected = <String>{};
+  final _selected = <String, SavedTransaction>{};
   bool _actingOnSelection = false;
+  List<SavedTransaction>? _orderedInput;
+  (String, Duration)? _orderedTimeZone;
+  List<_DatedTransaction> _ordered = const [];
+  _TransactionResults? _preparedResults;
+  _TransactionResults? _renderedResults;
 
   bool get _busy => widget.busy || _actingOnSelection;
   DateTime get _now => widget.now ?? DateTime.now();
@@ -160,9 +256,14 @@ class _TransactionsViewState extends State<TransactionsView> {
 
   void _toggleSelection(SavedTransaction transaction) {
     setState(() {
-      if (!_selected.remove(transaction.hash)) _selected.add(transaction.hash);
+      if (_selected.remove(transaction.hash) == null) {
+        _selected[transaction.hash] = transaction;
+      }
     });
   }
+
+  List<SavedTransaction> _selectedTransactions() =>
+      _selected.values.toList()..sort((a, b) => b.date.compareTo(a.date));
 
   Future<void> _runSelectionAction(Future<bool> Function() action) async {
     if (_busy) return;
@@ -235,18 +336,111 @@ class _TransactionsViewState extends State<TransactionsView> {
     setState(_selected.clear);
   }
 
-  void _changeFilter(TransactionFilter filter) {
+  _TransactionResults _resultsFor(TransactionFilter filter) {
     final now = _now;
-    AppLog.debug('transactions.filter_changed', {
-      'period': filter.period.name,
-      'direction': filter.direction?.name ?? 'all',
-      'searchActive': filter.query.trim().isNotEmpty,
-      'results': widget.transactions
-          .where((item) => filter.includesDate(item.date, now))
-          .where(filter.matches)
-          .length,
-    });
+    final timeZone = (now.timeZoneName, now.timeZoneOffset);
+    if (!identical(_orderedInput, widget.transactions) ||
+        _ordered.length != widget.transactions.length ||
+        _orderedTimeZone != timeZone) {
+      _ordered =
+          [
+            for (final transaction in widget.transactions)
+              (
+                day: DateUtils.dateOnly(transaction.date.toLocal()),
+                transaction: transaction,
+              ),
+          ]..sort((a, b) {
+            final dayOrder = b.day.compareTo(a.day);
+            return dayOrder == 0
+                ? b.transaction.date.compareTo(a.transaction.date)
+                : dayOrder;
+          });
+      _orderedInput = widget.transactions;
+      _orderedTimeZone = timeZone;
+    }
+    final today = DateUtils.dateOnly(now);
+    final cached = _preparedResults;
+    if (cached != null &&
+        identical(cached.ordered, _ordered) &&
+        identical(cached.filter, filter) &&
+        cached.today == today) {
+      return cached;
+    }
+    return _preparedResults = _TransactionResults(filter, today, _ordered);
+  }
+
+  int _changeFilter(TransactionFilter filter) {
+    final results = _resultsFor(filter);
+    if (AppLog.debugEnabled) {
+      AppLog.debug('transactions.filter_changed', {
+        'period': filter.period.name,
+        ..._filterLogFields(filter.options),
+        'searchActive': results.searchActive,
+        'results': results.count,
+      });
+    }
     widget.onFilterChanged(filter);
+    return results.count;
+  }
+
+  Map<String, Object> _filterLogFields(TransactionFilterOptions options) => {
+    'active': options.isActive,
+    'direction': options.direction?.name ?? 'all',
+    'categories': options.categories?.length ?? 0,
+    'paymentModes': options.paymentModes?.length ?? 0,
+  };
+
+  Future<void> _openFilters() async {
+    FocusManager.instance.primaryFocus?.unfocus();
+    final initial = widget.filter.options;
+    try {
+      await showTransactionFilterSheet(
+        context,
+        initial: initial,
+        onApply: (options) async {
+          if (!mounted) return false;
+          if (options == widget.filter.options) return true;
+          try {
+            final count = _changeFilter(widget.filter.withOptions(options));
+            AppLog.info('transactions.filters_applied', {
+              ..._filterLogFields(options),
+              'results': count,
+            });
+            return true;
+          } catch (error, stack) {
+            AppLog.error(
+              'transactions.filters_apply_failed',
+              error,
+              stack,
+              _filterLogFields(options),
+            );
+            return false;
+          }
+        },
+      );
+    } catch (error, stack) {
+      AppLog.error('transactions.filter_sheet_failed', error, stack);
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Couldn’t open filters. Try again.')),
+      );
+    }
+  }
+
+  void _refreshSelection(_TransactionResults results) {
+    final previous = _renderedResults;
+    _renderedResults = results;
+    if (identical(previous, results) || _selected.isEmpty) return;
+    final updated = <String, SavedTransaction>{};
+    for (final row in results.rows) {
+      if (row case TransactionCardRow(:final transaction)
+          when _selected.containsKey(transaction.hash)) {
+        updated[transaction.hash] = transaction;
+      }
+    }
+    _selected
+      ..clear()
+      ..addAll(updated);
   }
 
   void _changePeriod(TransactionPeriod period, [DateTimeRange? dates]) {
@@ -287,18 +481,12 @@ class _TransactionsViewState extends State<TransactionsView> {
 
   @override
   Widget build(BuildContext context) {
-    final now = _now;
-    final inPeriod = widget.transactions
-        .where((item) => widget.filter.includesDate(item.date, now))
-        .toList();
-    final listed = inPeriod.where(widget.filter.matches).toList()
-      ..sort((a, b) => b.date.compareTo(a.date));
-    final selection = listed
-        .where((transaction) => _selected.contains(transaction.hash))
-        .toList();
+    final results = _resultsFor(widget.filter);
+    _refreshSelection(results);
+    final selecting = _selected.isNotEmpty;
 
     return PopScope(
-      canPop: selection.isEmpty && !_actingOnSelection,
+      canPop: !selecting && !_actingOnSelection,
       onPopInvokedWithResult: _handleBack,
       child: LayoutBuilder(
         builder: (context, constraints) => Column(
@@ -317,22 +505,39 @@ class _TransactionsViewState extends State<TransactionsView> {
                   enabled: !_busy,
                   onChanged: (query) =>
                       _changeFilter(widget.filter.withQuery(query)),
+                  trailing: IconButton(
+                    tooltip: 'Filter transactions',
+                    isSelected: widget.filter.options.isActive,
+                    icon: const Icon(Icons.filter_list),
+                    selectedIcon: const Icon(Icons.filter_alt),
+                    onPressed: _busy ? null : _openFilters,
+                  ),
                 ),
               ),
             ),
             Expanded(
               child: Stack(
                 children: [
-                  _list(inPeriod, listed, selecting: selection.isNotEmpty),
-                  if (selection.isNotEmpty)
-                    Align(
-                      alignment: Alignment.bottomCenter,
-                      child: SafeArea(
-                        top: false,
-                        minimum: const EdgeInsets.all(16),
-                        child: _selectionActions(selection),
-                      ),
+                  _list(results, selecting: selecting),
+                  Align(
+                    alignment: selecting
+                        ? Alignment.bottomCenter
+                        : AlignmentDirectional.bottomEnd,
+                    child: SafeArea(
+                      top: false,
+                      minimum: const EdgeInsets.all(16),
+                      child: selecting
+                          ? _selectionActions()
+                          : FloatingActionButton(
+                              heroTag: null,
+                              tooltip: 'Add transaction',
+                              onPressed: _busy || widget.storageError != null
+                                  ? null
+                                  : widget.onAddTransaction,
+                              child: const Icon(Icons.add),
+                            ),
                     ),
+                  ),
                 ],
               ),
             ),
@@ -342,82 +547,32 @@ class _TransactionsViewState extends State<TransactionsView> {
     );
   }
 
-  Widget _filters() {
+  Widget _dateFilter() {
     final filter = widget.filter;
-    return Row(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Expanded(
-          child: Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            crossAxisAlignment: WrapCrossAlignment.center,
-            children: [
-              _FilterPill(
-                icon: Icons.calendar_month_outlined,
-                label: filter.dates == null
-                    ? filter.period.label
-                    : formatInboxDateRange(context, filter.dates!),
-                tooltip: 'Filter by date',
-                enabled: !_busy,
-                options: [
-                  for (final period in TransactionPeriod.values)
-                    (
-                      label: period.label,
-                      selected: period == filter.period,
-                      onSelected: period == TransactionPeriod.dateRange
-                          ? _pickDateRange
-                          : () => _changePeriod(period),
-                    ),
-                ],
-              ),
-              _FilterPill(
-                icon: Icons.swap_vert,
-                label: filter.direction?.label ?? 'All',
-                tooltip: 'Filter by type',
-                enabled: !_busy,
-                options: [
-                  for (final direction in [
-                    null,
-                    TransactionDirection.credit,
-                    TransactionDirection.debit,
-                  ])
-                    (
-                      label: direction?.label ?? 'All',
-                      selected: direction == filter.direction,
-                      onSelected: () =>
-                          _changeFilter(filter.withDirection(direction)),
-                    ),
-                ],
-              ),
-            ],
-          ),
-        ),
-        const SizedBox(width: 8),
-        IconButton.filledTonal(
-          tooltip: 'Add transaction',
-          style: IconButton.styleFrom(minimumSize: const Size.square(48)),
-          onPressed: _busy || widget.storageError != null
-              ? null
-              : widget.onAddTransaction,
-          icon: const Icon(Icons.add),
-        ),
-      ],
+    return Align(
+      alignment: AlignmentDirectional.centerStart,
+      child: _FilterPill(
+        icon: Icons.calendar_month_outlined,
+        label: filter.dates == null
+            ? filter.period.label
+            : formatInboxDateRange(context, filter.dates!),
+        tooltip: 'Filter by date',
+        enabled: !_busy,
+        options: [
+          for (final period in TransactionPeriod.values)
+            (
+              label: period.label,
+              selected: period == filter.period,
+              onSelected: period == TransactionPeriod.dateRange
+                  ? _pickDateRange
+                  : () => _changePeriod(period),
+            ),
+        ],
+      ),
     );
   }
 
-  Widget _list(
-    List<SavedTransaction> inPeriod,
-    List<SavedTransaction> listed, {
-    required bool selecting,
-  }) {
-    final byDay = <DateTime, List<SavedTransaction>>{};
-    for (final transaction in listed) {
-      final day = DateUtils.dateOnly(transaction.date.toLocal());
-      byDay.putIfAbsent(day, () => []).add(transaction);
-    }
-    final days = byDay.entries.toList();
-
+  Widget _list(_TransactionResults results, {required bool selecting}) {
     return CustomScrollView(
       // Start at the top whenever the filter changes.
       key: ObjectKey(widget.filter),
@@ -437,7 +592,7 @@ class _TransactionsViewState extends State<TransactionsView> {
                 ),
                 const SizedBox(height: 10),
               ],
-              _filters(),
+              _dateFilter(),
               const SizedBox(height: 16),
               if (widget.storageError case final error?)
                 Text(
@@ -450,7 +605,7 @@ class _TransactionsViewState extends State<TransactionsView> {
                     Expanded(
                       child: _SummaryCard(
                         label: 'Money in',
-                        amount: _total(inPeriod, TransactionDirection.credit),
+                        amount: results.moneyIn,
                         color: directionColor(
                           context,
                           TransactionDirection.credit,
@@ -461,7 +616,7 @@ class _TransactionsViewState extends State<TransactionsView> {
                     Expanded(
                       child: _SummaryCard(
                         label: 'Total Spends',
-                        amount: _total(inPeriod, TransactionDirection.debit),
+                        amount: results.spends,
                         color: directionColor(
                           context,
                           TransactionDirection.debit,
@@ -471,11 +626,11 @@ class _TransactionsViewState extends State<TransactionsView> {
                   ],
                 ),
                 const SizedBox(height: 18),
-                if (listed.isEmpty)
+                if (results.rows.isEmpty)
                   Padding(
                     padding: const EdgeInsets.symmetric(vertical: 36),
                     child: Text(
-                      inPeriod.isEmpty
+                      !results.hasTransactionsInPeriod
                           ? 'No transactions for this period.'
                           : 'No transactions match your search or filter.',
                       textAlign: TextAlign.center,
@@ -485,33 +640,36 @@ class _TransactionsViewState extends State<TransactionsView> {
             ],
           ),
         ),
-        SliverList.builder(
-          // Lets the pinned rows repaint whenever the list scrolls.
-          addRepaintBoundaries: false,
-          itemCount: days.length,
-          itemBuilder: (context, index) => _TransactionDay(
-            day: days[index].key,
-            transactions: days[index].value,
-            selectedHashes: selecting ? _selected : null,
-            onActivate: _busy
+        TransactionRows(
+          rows: results.rows,
+          dayRowIndices: results.dayRowIndices,
+          headerBuilder: (_, row) => _TransactionDayHeader(row: row),
+          cardBuilder: (_, transaction) => _TransactionCard(
+            transaction: transaction,
+            selected: selecting
+                ? _selected.containsKey(transaction.hash)
+                : null,
+            onTap: _busy
                 ? null
                 : selecting
-                ? _toggleSelection
-                : widget.onOpenTransaction,
-            onStartSelection: _busy || selecting ? null : _toggleSelection,
+                ? () => _toggleSelection(transaction)
+                : () => widget.onOpenTransaction(transaction),
+            onLongPress: _busy || selecting
+                ? null
+                : () => _toggleSelection(transaction),
           ),
         ),
         SliverPadding(
           padding: EdgeInsets.only(
             bottom:
-                MediaQuery.paddingOf(context).bottom + (selecting ? 96 : 20),
+                MediaQuery.paddingOf(context).bottom + (selecting ? 96 : 80),
           ),
         ),
       ],
     );
   }
 
-  Widget _selectionActions(List<SavedTransaction> selection) {
+  Widget _selectionActions() {
     final colors = Theme.of(context).colorScheme;
     return Material(
       color: colors.surfaceContainerHigh,
@@ -533,7 +691,7 @@ class _TransactionsViewState extends State<TransactionsView> {
               onPressed: _busy
                   ? null
                   : () => _runSelectionAction(
-                      () => _changeSelectedCategory(selection),
+                      () => _changeSelectedCategory(_selectedTransactions()),
                     ),
               icon: const Icon(Icons.category_outlined),
             ),
@@ -547,7 +705,8 @@ class _TransactionsViewState extends State<TransactionsView> {
               onPressed: _busy
                   ? null
                   : () => _runSelectionAction(
-                      () => widget.onDeleteTransactions(selection),
+                      () =>
+                          widget.onDeleteTransactions(_selectedTransactions()),
                     ),
               icon: const Icon(Icons.delete_outline),
             ),
@@ -668,149 +827,50 @@ class _SummaryCard extends StatelessWidget {
   }
 }
 
-class _TransactionDay extends StatelessWidget {
-  const _TransactionDay({
-    required this.day,
-    required this.transactions,
-    required this.selectedHashes,
-    required this.onActivate,
-    required this.onStartSelection,
-  });
+class _TransactionDayHeader extends StatelessWidget {
+  const _TransactionDayHeader({required this.row});
 
-  final DateTime day;
-  final List<SavedTransaction> transactions;
-  final Set<String>? selectedHashes;
-  final ValueChanged<SavedTransaction>? onActivate;
-  final ValueChanged<SavedTransaction>? onStartSelection;
+  final TransactionDayRow row;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final localizations = MaterialLocalizations.of(context);
-    final amount = _total(transactions, TransactionDirection.debit);
-    final hasDebits = transactions.any(
-      (transaction) => transaction.direction == TransactionDirection.debit,
-    );
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      // Paints and hit tests the pinned row above the cards.
-      verticalDirection: VerticalDirection.up,
-      children: [
-        RepaintBoundary(
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(20, 0, 20, 14),
-            child: Column(
-              children: [
-                for (final transaction in transactions)
-                  _TransactionCard(
-                    transaction: transaction,
-                    selected: selectedHashes?.contains(transaction.hash),
-                    onTap: onActivate == null
-                        ? null
-                        : () => onActivate!(transaction),
-                    onLongPress: onStartSelection == null
-                        ? null
-                        : () => onStartSelection!(transaction),
-                  ),
-              ],
-            ),
-          ),
-        ),
-        _StickyHeader(
-          child: Semantics(
-            container: true,
-            explicitChildNodes: true,
-            // Hides the cards that scroll beneath the pinned row.
-            child: ColoredBox(
-              color: theme.scaffoldBackgroundColor,
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(22, 0, 22, 8),
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Expanded(
-                      child: Text(
-                        localizations.formatMediumDate(day),
-                        style: theme.textTheme.titleSmall,
-                      ),
-                    ),
-                    if (hasDebits) ...[
-                      const SizedBox(width: 12),
-                      Text(
-                        amount,
-                        semanticsLabel: 'Daily expenditure $amount',
-                        style: theme.textTheme.titleSmall?.copyWith(
-                          color: directionColor(
-                            context,
-                            TransactionDirection.debit,
-                          ),
-                        ),
-                      ),
-                    ],
-                  ],
+    final debitTotal = row.debitTotal;
+    final amount = debitTotal == null ? null : formatAmountMinor(debitTotal);
+    return Semantics(
+      container: true,
+      explicitChildNodes: true,
+      header: true,
+      child: ColoredBox(
+        color: theme.scaffoldBackgroundColor,
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(22, 0, 22, 8),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: Text(
+                  localizations.formatMediumDate(row.day),
+                  style: theme.textTheme.titleSmall,
                 ),
               ),
-            ),
+              if (amount != null) ...[
+                const SizedBox(width: 12),
+                Text(
+                  amount,
+                  semanticsLabel: 'Daily expenditure $amount',
+                  style: theme.textTheme.titleSmall?.copyWith(
+                    color: directionColor(context, TransactionDirection.debit),
+                  ),
+                ),
+              ],
+            ],
           ),
         ),
-      ],
+      ),
     );
   }
-}
-
-/// Keeps [child] at the top of the viewport while its parent box is there.
-class _StickyHeader extends SingleChildRenderObjectWidget {
-  const _StickyHeader({required super.child});
-
-  @override
-  RenderObject createRenderObject(BuildContext context) =>
-      _RenderStickyHeader();
-}
-
-/// Reads its position while painting, so nothing between it and the viewport
-/// may be a repaint boundary.
-class _RenderStickyHeader extends RenderProxyBox {
-  Offset? _paintedShift;
-
-  Offset get _shift {
-    final top = localToGlobal(
-      Offset.zero,
-      ancestor: RenderAbstractViewport.of(this),
-    ).dy;
-    final room = (parent! as RenderBox).size.height - size.height;
-    return Offset(0, (-top).clamp(0, room));
-  }
-
-  @override
-  void paint(PaintingContext context, Offset offset) {
-    final shift = _shift;
-    if (shift != _paintedShift) {
-      _paintedShift = shift;
-      markNeedsSemanticsUpdate();
-    }
-    super.paint(context, offset + shift);
-  }
-
-  @override
-  void applyPaintTransform(RenderBox child, Matrix4 transform) {
-    final shift = _shift;
-    transform.translateByDouble(shift.dx, shift.dy, 0, 1);
-  }
-
-  // The shifted child can lie outside this box.
-  @override
-  bool hitTest(BoxHitTestResult result, {required Offset position}) =>
-      hitTestChildren(result, position: position);
-
-  @override
-  bool hitTestChildren(BoxHitTestResult result, {required Offset position}) =>
-      result.addWithPaintOffset(
-        offset: _shift,
-        position: position,
-        hitTest: (result, position) =>
-            super.hitTestChildren(result, position: position),
-      );
 }
 
 class _TransactionCard extends StatelessWidget {

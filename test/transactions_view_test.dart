@@ -1,9 +1,11 @@
 import 'dart:async';
 
 import 'package:cointrail/category_icon.dart';
+import 'package:cointrail/payment_mode.dart';
 import 'package:cointrail/rules.dart';
 import 'package:cointrail/transaction_category.dart';
 import 'package:cointrail/transaction_details_page.dart';
+import 'package:cointrail/transaction_filter_options.dart';
 import 'package:cointrail/transactions_view.dart';
 import 'package:cointrail/workspace.dart';
 import 'package:flutter/rendering.dart';
@@ -19,6 +21,7 @@ SavedTransaction _transaction(
   int amountMinor, {
   TransactionDirection direction = TransactionDirection.debit,
   TransactionCategory category = TransactionCategory.others,
+  PaymentMode paymentMode = PaymentMode.others,
   String description = '',
 }) => SavedTransaction(
   hash: merchant,
@@ -29,6 +32,7 @@ SavedTransaction _transaction(
   date: date.toUtc(),
   direction: direction,
   category: category,
+  paymentMode: paymentMode,
   description: description,
 );
 
@@ -83,6 +87,24 @@ Future<void> _choose(WidgetTester tester, String tooltip, String option) async {
   await tester.pumpAndSettle();
   await tester.tap(item);
   await tester.pumpAndSettle();
+}
+
+final _openFilters = find.byTooltip('Filter transactions');
+final _clearFilters = find.byTooltip('Clear filters');
+final _applyFilters = find.byTooltip('Apply filters');
+
+Finder _iconButton(Finder tooltip) =>
+    find.ancestor(of: tooltip, matching: find.byType(IconButton)).first;
+
+Future<void> _tap(WidgetTester tester, Finder finder) async {
+  await tester.tap(finder);
+  await tester.pumpAndSettle();
+}
+
+Future<void> _chooseDirection(WidgetTester tester, String direction) async {
+  await _tap(tester, _openFilters);
+  await _tap(tester, find.widgetWithText(ChoiceChip, direction).first);
+  await _tap(tester, _applyFilters);
 }
 
 Future<void> _enterDateRange(
@@ -458,7 +480,7 @@ void main() {
     expectRange();
   });
 
-  testWidgets('Searches and filters by type without changing the summary', (
+  testWidgets('Search and direction filter the rows and summary together', (
     tester,
   ) async {
     await _pumpView(tester, [
@@ -476,7 +498,7 @@ void main() {
         direction: TransactionDirection.credit,
       ),
     ]);
-    void expectListed(Set<String> hashes) {
+    void expectListed(Set<String> hashes, String moneyIn, String spends) {
       expect(
         tester
             .widgetList<ListTile>(find.byType(ListTile))
@@ -484,30 +506,255 @@ void main() {
             .toSet(),
         hashes,
       );
-      _expectSummary(tester, moneyIn: '90.00', spends: '6.50');
+      _expectSummary(tester, moneyIn: moneyIn, spends: spends);
     }
 
-    expectListed({'Corner Bakery', 'Grocer', 'Employer'});
+    expectListed({'Corner Bakery', 'Grocer', 'Employer'}, '90.00', '6.50');
     await _search(tester, 'bAKERY');
-    expectListed({'Corner Bakery'});
+    expectListed({'Corner Bakery'}, '0.00', '2.50');
     expect(_dayTotal('2.50'), findsOneWidget);
     await _search(tester, 'birthday CAKE');
-    expectListed({'Corner Bakery'});
+    expectListed({'Corner Bakery'}, '0.00', '2.50');
 
-    await _choose(tester, 'Filter by type', 'Credit');
-    expectListed({});
+    await _chooseDirection(tester, 'Credit');
+    expectListed({}, '0.00', '0.00');
     expect(
       find.text('No transactions match your search or filter.'),
       findsOneWidget,
     );
     await tester.tap(find.byTooltip('Clear transaction search'));
     await tester.pumpAndSettle();
-    expectListed({'Employer'});
-    await _choose(tester, 'Filter by type', 'Debit');
-    expectListed({'Corner Bakery', 'Grocer'});
-    await _choose(tester, 'Filter by type', 'All');
-    expectListed({'Corner Bakery', 'Grocer', 'Employer'});
+    expectListed({'Employer'}, '90.00', '0.00');
+    await _chooseDirection(tester, 'Debit');
+    expectListed({'Corner Bakery', 'Grocer'}, '0.00', '6.50');
+    await _chooseDirection(tester, 'All');
+    expectListed({'Corner Bakery', 'Grocer', 'Employer'}, '90.00', '6.50');
   });
+
+  testWidgets('Applies combined filters and immediately clears sheet groups', (
+    tester,
+  ) async {
+    final priorMonth = DateTime(2025, 12, 15);
+    await _pumpView(tester, [
+      _transaction(
+        'Market UPI',
+        priorMonth,
+        200,
+        category: TransactionCategory.groceries,
+        paymentMode: PaymentMode.upi,
+      ),
+      _transaction(
+        'Market Cash',
+        priorMonth,
+        300,
+        category: TransactionCategory.groceries,
+        paymentMode: PaymentMode.cash,
+      ),
+      _transaction(
+        'Market Wallet',
+        priorMonth,
+        400,
+        category: TransactionCategory.groceries,
+        paymentMode: PaymentMode.wallet,
+      ),
+      _transaction(
+        'Market Dinner',
+        priorMonth,
+        500,
+        category: TransactionCategory.foodAndDining,
+        paymentMode: PaymentMode.cash,
+      ),
+      _transaction(
+        'Market Refund',
+        priorMonth,
+        8000,
+        direction: TransactionDirection.credit,
+        category: TransactionCategory.refunds,
+        paymentMode: PaymentMode.upi,
+      ),
+      _transaction(
+        'Bakery',
+        priorMonth,
+        900,
+        category: TransactionCategory.groceries,
+        paymentMode: PaymentMode.upi,
+      ),
+      _transaction('Market Today', _now, 700),
+    ]);
+    await _choose(tester, 'Filter by date', 'Last month');
+    await _search(tester, 'market');
+    _expectSummary(tester, moneyIn: '80.00', spends: '14.00');
+
+    await _tap(tester, _openFilters);
+    expect(
+      tester.widget<IconButton>(_iconButton(_clearFilters)).onPressed,
+      isNull,
+    );
+    await _tap(tester, find.widgetWithText(ChoiceChip, 'Debit'));
+    expect(
+      tester.widget<IconButton>(_iconButton(_clearFilters)).onPressed,
+      isNotNull,
+    );
+    await _tap(tester, find.widgetWithText(ChoiceChip, 'Specific Categories'));
+    await _tap(tester, find.byTooltip('Reset categories'));
+    await _tap(tester, find.widgetWithText(CheckboxListTile, 'Groceries'));
+    await _tap(tester, find.text('Done'));
+    final upi = find.widgetWithText(FilterChip, 'UPI');
+    await tester.ensureVisible(upi);
+    await tester.pumpAndSettle();
+    await _tap(tester, upi);
+    final cash = find.widgetWithText(FilterChip, 'Cash');
+    await tester.ensureVisible(cash);
+    await tester.pumpAndSettle();
+    await _tap(tester, cash);
+    _expectSummary(tester, moneyIn: '80.00', spends: '14.00');
+    await _tap(tester, _applyFilters);
+
+    void expectFiltered() {
+      expect(find.byKey(const ValueKey('Market UPI')), findsOneWidget);
+      expect(find.byKey(const ValueKey('Market Cash')), findsOneWidget);
+      expect(find.byType(ListTile), findsNWidgets(2));
+      expect(_dayTotal('5.00'), findsOneWidget);
+      _expectSummary(tester, moneyIn: '0.00', spends: '5.00');
+    }
+
+    expectFiltered();
+    await _tap(tester, _openFilters);
+    await _tap(tester, find.widgetWithText(ChoiceChip, 'Credit'));
+    _expectSummary(tester, moneyIn: '0.00', spends: '5.00');
+    await _goBack(tester);
+    expectFiltered();
+
+    await _tap(tester, _openFilters);
+    await _tap(tester, _clearFilters);
+    expect(_applyFilters, findsNothing);
+    _expectSummary(tester, moneyIn: '80.00', spends: '14.00');
+    expect(find.byKey(const ValueKey('Bakery')), findsNothing);
+    expect(find.byKey(const ValueKey('Market Today')), findsNothing);
+    expect(find.text('Last month'), findsOneWidget);
+    expect(
+      tester.widget<TextField>(find.byType(TextField)).controller!.text,
+      'market',
+    );
+    await _tap(tester, _openFilters);
+    expect(
+      tester.widget<IconButton>(_iconButton(_clearFilters)).onPressed,
+      isNull,
+    );
+  });
+
+  testWidgets('Stages category selections and guards an empty category set', (
+    tester,
+  ) async {
+    await _pumpView(tester, [], size: const Size(320, 640));
+    await _tap(tester, _openFilters);
+    final specific = find.widgetWithText(ChoiceChip, 'Specific Categories');
+    final groceries = find.widgetWithText(CheckboxListTile, 'Groceries');
+    final daily = find.widgetWithText(CheckboxListTile, 'Daily Consumables');
+    await _tap(tester, specific);
+    expect(tester.widget<CheckboxListTile>(groceries).value, isTrue);
+    expect(tester.widget<CheckboxListTile>(daily).value, isTrue);
+    await _tap(tester, find.byTooltip('Reset categories'));
+    expect(tester.widget<CheckboxListTile>(groceries).value, isFalse);
+    final done = find.ancestor(
+      of: find.text('Done'),
+      matching: find.byWidgetPredicate((widget) => widget is ButtonStyleButton),
+    );
+    expect(tester.widget<ButtonStyleButton>(done).onPressed, isNull);
+    await _tap(tester, groceries);
+    await _tap(tester, find.text('Done'));
+    expect(
+      tester.widget<IconButton>(_iconButton(_clearFilters)).onPressed,
+      isNotNull,
+    );
+    await _tap(tester, _applyFilters);
+
+    await _tap(tester, _openFilters);
+    await _tap(tester, specific);
+    expect(tester.widget<CheckboxListTile>(groceries).value, isTrue);
+    expect(tester.widget<CheckboxListTile>(daily).value, isFalse);
+    await _tap(tester, daily);
+    await _goBack(tester);
+    await _tap(tester, specific);
+    expect(tester.widget<CheckboxListTile>(daily).value, isFalse);
+    await _tap(tester, find.text('Done'));
+    await _tap(tester, _clearFilters);
+    expect(_applyFilters, findsNothing);
+    await _tap(tester, _openFilters);
+    await _tap(tester, specific);
+    expect(tester.widget<CheckboxListTile>(groceries).value, isTrue);
+    expect(tester.widget<CheckboxListTile>(daily).value, isTrue);
+  });
+
+  testWidgets('Keeps both filter actions in a floating pill above scrolling', (
+    tester,
+  ) async {
+    await _pumpView(tester, [], size: const Size(320, 420));
+    tester.view.padding = const FakeViewPadding(bottom: 24);
+    await tester.pumpAndSettle();
+    await _tap(tester, _openFilters);
+    final pill = find
+        .ancestor(
+          of: _applyFilters,
+          matching: find.byWidgetPredicate(
+            (widget) =>
+                widget is Material &&
+                widget.shape is StadiumBorder &&
+                widget.elevation > 0,
+          ),
+        )
+        .first;
+    final initial = tester.getRect(pill);
+    expect(initial.center.dx, 160);
+    expect(initial.bottom, lessThanOrEqualTo(396));
+    expect(find.descendant(of: pill, matching: _clearFilters), findsOneWidget);
+    for (final action in [_clearFilters, _applyFilters]) {
+      final size = tester.getSize(_iconButton(action));
+      expect(size.width, greaterThanOrEqualTo(48));
+      expect(size.height, greaterThanOrEqualTo(48));
+    }
+
+    final lastMode = find.widgetWithText(FilterChip, 'Others');
+    await tester.ensureVisible(lastMode);
+    await tester.pumpAndSettle();
+    expect(tester.getRect(lastMode).bottom, lessThan(initial.top));
+    expect(tester.getRect(pill), initial);
+    await _tap(tester, lastMode);
+    expect(
+      tester.widget<IconButton>(_iconButton(_clearFilters)).onPressed,
+      isNotNull,
+    );
+    await _tap(tester, lastMode);
+    expect(
+      tester.widget<IconButton>(_iconButton(_clearFilters)).onPressed,
+      isNull,
+    );
+    await _tap(tester, lastMode);
+    await _tap(tester, _clearFilters);
+    expect(_applyFilters, findsNothing);
+    _expectSummary(tester, moneyIn: '0.00', spends: '0.00');
+  });
+
+  testWidgets(
+    'Includes edited transactions that now match the applied filter',
+    (tester) async {
+      final transaction = _transaction('Bakery', _now, 100);
+      final filter = TransactionFilter(
+        options: TransactionFilterOptions.selected(
+          paymentModes: {PaymentMode.upi},
+        ),
+      );
+      await _pumpView(tester, [transaction], filter: filter);
+      expect(find.byKey(const ValueKey('Bakery')), findsNothing);
+      _expectSummary(tester, moneyIn: '0.00', spends: '0.00');
+
+      await _pumpView(tester, [
+        transaction.copyWith(paymentMode: PaymentMode.upi),
+      ], filter: filter);
+      expect(find.byKey(const ValueKey('Bakery')), findsOneWidget);
+      _expectSummary(tester, moneyIn: '0.00', spends: '1.00');
+    },
+  );
 
   for (final (brightness, debit, credit) in const [
     (Brightness.light, Color(0xffb3261e), Color(0xff1b5e20)),
@@ -783,11 +1030,14 @@ void main() {
     await _pumpView(tester, [_transaction('Bakery', _now, 100)]);
     for (final change in [
       () => _search(tester, 'bak'),
-      () => _choose(tester, 'Filter by type', 'Debit'),
+      () => _chooseDirection(tester, 'Debit'),
       () => _choose(tester, 'Filter by date', 'Current year'),
     ]) {
       await tester.longPress(find.byType(ListTile));
       await tester.pumpAndSettle();
+      expect(find.byType(Checkbox), findsOneWidget);
+      await _tap(tester, _openFilters);
+      await _tap(tester, _applyFilters);
       expect(find.byType(Checkbox), findsOneWidget);
       await change();
       expect(find.text('Bakery'), findsOneWidget);
@@ -863,11 +1113,11 @@ void main() {
     expect(pill.center.dx, 400);
     expect(pill.bottom, 584);
     final search = tester.getRect(find.byType(TextField));
+    final filterAction = tester.getRect(_openFilters);
+    expect(find.byTooltip('Add transaction'), findsNothing);
     final scrolling = [
       find.text('Connect mailbox'),
       find.byTooltip('Filter by date'),
-      find.byTooltip('Filter by type'),
-      find.byTooltip('Add transaction'),
       find.text('Money in'),
       find.text('Total Spends'),
     ];
@@ -891,6 +1141,7 @@ void main() {
       expect(finder, findsNothing);
     }
     expect(tester.getRect(find.byType(TextField)), search);
+    expect(tester.getRect(_openFilters), filterAction);
     expect(tester.getRect(_selectionPill), pill);
     expect(
       tester.getRect(find.byKey(const ValueKey('Shop 1'))).bottom,
@@ -1028,6 +1279,30 @@ void main() {
     expectFewDays();
   });
 
+  testWidgets('Builds only nearby cards within a dense day', (tester) async {
+    await _pumpView(tester, [
+      for (var minute = 0; minute < 1000; minute++)
+        _transaction(
+          'Ledger item $minute',
+          _now.add(Duration(minutes: 1000 - minute)),
+          100,
+        ),
+    ]);
+    void expectFewCards() => expect(
+      find.byType(ListTile, skipOffstage: false).evaluate().length,
+      inInclusiveRange(1, 20),
+    );
+
+    expect(find.text('Ledger item 0'), findsOneWidget);
+    expect(find.text('Ledger item 999', skipOffstage: false), findsNothing);
+    expectFewCards();
+    _scrollPosition(tester).jumpTo(1800);
+    await tester.pumpAndSettle();
+    expect(find.text('Ledger item 0', skipOffstage: false), findsNothing);
+    expectFewCards();
+    expect(_dayTotal('1,000.00'), findsOneWidget);
+  });
+
   testWidgets('Returns to the top when the filter changes', (tester) async {
     await _pumpView(tester, [
       for (var day = 1; day <= 15; day++)
@@ -1035,7 +1310,7 @@ void main() {
     ]);
     for (final change in [
       () => _search(tester, 'shop'),
-      () => _choose(tester, 'Filter by type', 'Debit'),
+      () => _chooseDirection(tester, 'Debit'),
     ]) {
       final position = _scrollPosition(tester);
       position.jumpTo(20);
@@ -1045,9 +1320,17 @@ void main() {
       expect(_scrollPosition(tester).pixels, 0);
       expect(find.text('Shop 15'), findsOneWidget);
     }
+
+    final position = _scrollPosition(tester);
+    position.jumpTo(20);
+    await tester.pumpAndSettle();
+    await _tap(tester, _openFilters);
+    await _tap(tester, _applyFilters);
+    expect(_scrollPosition(tester), same(position));
+    expect(position.pixels, 20);
   });
 
-  testWidgets('Keeps filter labels full size and Add at the right edge', (
+  testWidgets('Keeps the date label full size and Add at the bottom right', (
     tester,
   ) async {
     var opens = 0;
@@ -1065,28 +1348,35 @@ void main() {
     );
     final add = find.byTooltip('Add transaction');
     final date = find.byTooltip('Filter by date');
-    final type = find.byTooltip('Filter by type');
     final dateLabel = find.text('Dec 20, 2025 – Jan 20, 2026');
     final search = find.byType(TextField);
-    expect(tester.getRect(add).left, greaterThan(tester.getRect(type).right));
-    expect(tester.getCenter(add).dy, tester.getCenter(type).dy);
-    expect(tester.getRect(add).right, tester.getRect(search).right);
+    void expectBottomRight(Size size) {
+      final button = tester.getRect(add);
+      expect(size.width - button.right, inInclusiveRange(12, 24));
+      expect(size.height - button.bottom, inInclusiveRange(12, 24));
+    }
+
+    expectBottomRight(const Size(800, 600));
+    expect(
+      tester.getCenter(_openFilters).dx,
+      greaterThan(tester.getCenter(search).dx),
+    );
+    expect(
+      tester.getRect(search).contains(tester.getCenter(_openFilters)),
+      isTrue,
+    );
 
     tester.view.physicalSize = const Size(320, 640);
     tester.platformDispatcher.textScaleFactorTestValue = 2;
     addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
-    expect(tester.getRect(add).right, tester.getRect(search).right);
-    expect(tester.getRect(type).top, greaterThan(tester.getRect(date).bottom));
+    expectBottomRight(const Size(320, 640));
     expect(
       find.descendant(of: date, matching: find.byType(FittedBox)),
       findsNothing,
     );
-    expect(
-      tester.widget<Text>(dateLabel).style?.fontSize,
-      tester.widget<Text>(find.text('All')).style?.fontSize,
-    );
+    expect(dateLabel, findsOneWidget);
     await tester.tap(add);
     expect(opens, 1);
 
@@ -1130,11 +1420,13 @@ void main() {
       expect(tester.takeException(), isNull);
       expect(_selectionPill, findsOneWidget);
       await tester.ensureVisible(
-        find.byTooltip('Filter by type', skipOffstage: false),
+        find.byTooltip('Filter by date', skipOffstage: false),
       );
       await tester.pumpAndSettle();
       expect(find.text('Dec 20, 2025 – Jan 20, 2026'), findsOneWidget);
-      await _choose(tester, 'Filter by type', 'Debit');
+      tester.view.physicalSize = const Size(800, 600);
+      await tester.pumpAndSettle();
+      await _chooseDirection(tester, 'Debit');
       expect(tester.takeException(), isNull);
       expect(_selectionPill, findsNothing);
     });
@@ -1152,15 +1444,13 @@ void main() {
           direction: TransactionDirection.credit,
         ),
       ], size: size);
-      for (final tooltip in ['Filter by date', 'Filter by type']) {
-        final pill = find.descendant(
-          of: find.byTooltip(tooltip),
-          matching: find.byWidgetPredicate(
-            (widget) => widget is Container && widget.decoration != null,
-          ),
-        );
-        expect(tester.getSize(pill).height, 48, reason: tooltip);
-      }
+      final pill = find.descendant(
+        of: find.byTooltip('Filter by date'),
+        matching: find.byWidgetPredicate(
+          (widget) => widget is Container && widget.decoration != null,
+        ),
+      );
+      expect(tester.getSize(pill).height, 48);
       for (final label in ['Money in', 'Total Spends']) {
         final card = find.descendant(
           of: find.ancestor(of: find.text(label), matching: find.byType(Card)),
@@ -1242,7 +1532,7 @@ void main() {
           of: find.byType(InputDecorator),
           matching: find.byType(CustomPaint),
         )
-        .first;
+        .last;
     List<(RRect, Paint)> visibleOutlines() {
       final outlines = <(RRect, Paint)>[];
       var fills = 0;
@@ -1307,8 +1597,15 @@ void main() {
         contains('"results":1'),
       ),
     );
-    await _choose(tester, 'Filter by type', 'Debit');
-    expect(logs.last, contains('"direction":"debit"'));
+    await _chooseDirection(tester, 'Debit');
+    expect(
+      logs.last,
+      allOf(
+        contains('INFO transactions.filters_applied'),
+        contains('"direction":"debit"'),
+        contains('"results":1'),
+      ),
+    );
     expect(logs.join(), isNot(contains('transactions.date_filter_applied')));
     await _choose(tester, 'Filter by date', 'Current year');
     expect(
