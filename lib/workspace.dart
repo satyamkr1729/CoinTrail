@@ -18,6 +18,7 @@ import 'outlook.dart';
 import 'outlook_auth.dart';
 import 'payment_mode.dart';
 import 'rules.dart';
+import 'saved_filters.dart';
 import 'transaction_category.dart';
 import 'transaction_timestamp.dart';
 
@@ -126,6 +127,7 @@ class CointrailStore {
   static const channel = MethodChannel('cointrail/storage');
   static const _themeKey = 'settings/theme';
   static const _categoryRulesKey = 'settings/categoryRules';
+  static const _savedFiltersKey = 'settings/savedFilters';
 
   Future<List<Map<String, dynamic>>> _values(String prefix) async {
     final rows = await channel.invokeListMethod<String>('listValues', {
@@ -165,6 +167,21 @@ class CointrailStore {
       'rules': settings.rules.length,
       'debitDefault': settings.debitDefault.id,
       'creditDefault': settings.creditDefault.id,
+    });
+  }
+
+  Future<SavedFilterSettings> savedFilterSettings() async {
+    final stored = (await _values(_savedFiltersKey)).singleOrNull;
+    return stored == null
+        ? SavedFilterSettings()
+        : SavedFilterSettings.fromJson(stored);
+  }
+
+  Future<void> saveSavedFilterSettings(SavedFilterSettings settings) async {
+    await _write(_savedFiltersKey, settings.toJson());
+    AppLog.info('saved_filters.saved', {
+      'filters': settings.filters.length,
+      'hasDefault': settings.defaultId != null,
     });
   }
 

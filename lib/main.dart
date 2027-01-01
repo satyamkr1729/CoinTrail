@@ -20,6 +20,8 @@ import 'outlook.dart';
 import 'outlook_auth.dart';
 import 'rule_editor.dart';
 import 'rules.dart';
+import 'saved_filters.dart';
+import 'saved_filters_page.dart';
 import 'search_field.dart';
 import 'transaction_category.dart';
 import 'transaction_details_page.dart';
@@ -178,6 +180,7 @@ enum _SyncOutcome { completed, failed, skipped }
 enum _AppMenu {
   emailRules('Email rules', Icons.rule_outlined),
   categoryRules('Category rules', Icons.category_outlined),
+  savedFilters('Saved Filters', Icons.bookmark_outline),
   mailboxes('Mailboxes', Icons.mail_outline);
 
   const _AppMenu(this.label, this.icon);
@@ -209,6 +212,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   final _emailRules = ValueNotifier<List<MailRule>>(const []);
   final _emailRuleSearch = TextEditingController();
   CategoryRuleSettings? _categorySettings;
+  SavedFilterSettings _savedFilters = SavedFilterSettings();
   List<SavedTransaction> _transactions = [];
   TransactionFilter _transactionFilter = const TransactionFilter();
   List<MailHeader> _headers = [];
@@ -306,20 +310,36 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
 
   Future<void> _start() async {
     try {
-      final (accounts, rules, transactions, categorySettings) = await (
+      final (
+        accounts,
+        rules,
+        transactions,
+        categorySettings,
+        savedFilters,
+      ) = await (
         widget.store.accounts(),
         widget.store.rules(),
         widget.store.transactions(),
         widget.store.categoryRuleSettings(),
+        widget.store.savedFilterSettings(),
       ).wait;
       AppLog.info('workspace.loaded', {
         'mailboxes': accounts.length,
         'rules': rules.length,
         'transactions': transactions.length,
         'categoryRules': categorySettings.rules.length,
+        'savedFilters': savedFilters.filters.length,
+        'hasDefaultFilter': savedFilters.defaultId != null,
       });
       if (!mounted) return;
       _setInboxState(() {
+        // Later reloads keep the filters chosen since launch.
+        if (_categorySettings == null) {
+          _transactionFilter = _transactionFilter.withSavedFilter(
+            savedFilters.defaultFilter,
+          );
+        }
+        _savedFilters = savedFilters;
         _accounts = accounts;
         _emailRules.value = rules;
         _categorySettings = categorySettings;
@@ -1192,31 +1212,47 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     );
   }
 
+  Future<void> _showSavedFilters() => Navigator.of(context).push<void>(
+    MaterialPageRoute(
+      builder: (_) =>
+          SavedFiltersPage(settings: _savedFilters, onSave: _saveSavedFilters),
+    ),
+  );
+
+  Future<void> _saveSavedFilters(SavedFilterSettings updated) async {
+    await widget.store.saveSavedFilterSettings(updated);
+    if (!mounted) return;
+    setState(() {
+      _savedFilters = updated;
+      final activeId = _transactionFilter.savedFilterId;
+      if (activeId == null) return;
+      final active = updated.byId(activeId);
+      if (active?.options != _transactionFilter.options) {
+        _transactionFilter = _transactionFilter.withSavedFilter(active);
+      }
+    });
+  }
+
   Future<void> _openAppMenuItem(_AppMenu item) async {
     final fields = {'page': item.name};
-    final mailboxes = item == _AppMenu.mailboxes;
+    final event = switch (item) {
+      _AppMenu.emailRules || _AppMenu.categoryRules => 'rules',
+      _AppMenu.savedFilters => 'saved_filters',
+      _AppMenu.mailboxes => 'mailboxes',
+    };
     AppLog.debug('navigation.app_menu_selected', fields);
     try {
       Navigator.of(context).pop();
       final route = switch (item) {
         _AppMenu.emailRules => _showEmailRules(),
         _AppMenu.categoryRules => _showCategoryRules(),
+        _AppMenu.savedFilters => _showSavedFilters(),
         _AppMenu.mailboxes => _showMailboxes(),
       };
-      AppLog.info(
-        mailboxes ? 'navigation.mailboxes_opened' : 'navigation.rules_opened',
-        fields,
-      );
+      AppLog.info('navigation.${event}_opened', fields);
       await route;
     } catch (error, stack) {
-      AppLog.error(
-        mailboxes
-            ? 'navigation.mailboxes_open_failed'
-            : 'navigation.rules_open_failed',
-        error,
-        stack,
-        fields,
-      );
+      AppLog.error('navigation.${event}_open_failed', error, stack, fields);
       if (mounted) {
         _notice('Could not open ${item.label.toLowerCase()}.', error: true);
       }
@@ -1912,6 +1948,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
                       child: TransactionsView(
                         transactions: _transactions,
                         filter: _transactionFilter,
+                        savedFilters: _savedFilters.filters,
                         onFilterChanged: (filter) =>
                             setState(() => _transactionFilter = filter),
                         onAddTransaction: _openAddTransaction,

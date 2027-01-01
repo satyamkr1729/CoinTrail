@@ -5,10 +5,13 @@ import 'payment_mode.dart';
 import 'transaction_category.dart';
 import 'transaction_filter_options.dart';
 
+/// With [requireFilters], at least one filter must be chosen to apply, and
+/// clearing only resets the choices in the open sheet.
 Future<void> showTransactionFilterSheet(
   BuildContext context, {
   required TransactionFilterOptions initial,
   required Future<bool> Function(TransactionFilterOptions) onApply,
+  bool requireFilters = false,
 }) {
   AppLog.debug('transactions.filter_sheet_opened', {
     'active': initial.isActive,
@@ -18,15 +21,24 @@ Future<void> showTransactionFilterSheet(
     isScrollControlled: true,
     useSafeArea: true,
     enableDrag: false,
-    builder: (_) => _TransactionFilterSheet(initial: initial, onApply: onApply),
+    builder: (_) => _TransactionFilterSheet(
+      initial: initial,
+      onApply: onApply,
+      requireFilters: requireFilters,
+    ),
   );
 }
 
 class _TransactionFilterSheet extends StatefulWidget {
-  const _TransactionFilterSheet({required this.initial, required this.onApply});
+  const _TransactionFilterSheet({
+    required this.initial,
+    required this.onApply,
+    required this.requireFilters,
+  });
 
   final TransactionFilterOptions initial;
   final Future<bool> Function(TransactionFilterOptions) onApply;
+  final bool requireFilters;
 
   @override
   State<_TransactionFilterSheet> createState() =>
@@ -57,11 +69,19 @@ class _TransactionFilterSheetState extends State<_TransactionFilterSheet> {
     });
   }
 
-  Future<void> _clear() {
+  void _clear() {
     AppLog.debug('transactions.filter_reset_requested', {
       'hadAppliedFilters': widget.initial.isActive,
     });
-    return _commit(const TransactionFilterOptions());
+    if (widget.requireFilters) {
+      _edit(() {
+        _direction = null;
+        _categories = null;
+        _paymentModes = null;
+      });
+    } else {
+      _commit(const TransactionFilterOptions());
+    }
   }
 
   void _togglePaymentMode(PaymentMode mode, bool selected) {
@@ -224,7 +244,10 @@ class _TransactionFilterSheetState extends State<_TransactionFilterSheet> {
                       IconButton.filled(
                         tooltip: 'Apply filters',
                         style: _actionStyle,
-                        onPressed: _applying ? null : _apply,
+                        onPressed:
+                            _applying || widget.requireFilters && !_hasFilters
+                            ? null
+                            : _apply,
                         icon: const Icon(Icons.check),
                       ),
                     ],

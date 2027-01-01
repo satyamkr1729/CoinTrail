@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:cointrail/category_icon.dart';
 import 'package:cointrail/payment_mode.dart';
 import 'package:cointrail/rules.dart';
+import 'package:cointrail/saved_filters.dart';
 import 'package:cointrail/transaction_category.dart';
 import 'package:cointrail/transaction_details_page.dart';
 import 'package:cointrail/transaction_filter_options.dart';
@@ -40,6 +41,8 @@ Future<void> _pumpView(
   WidgetTester tester,
   List<SavedTransaction> transactions, {
   TransactionFilter filter = const TransactionFilter(),
+  List<SavedFilter> savedFilters = const [],
+  ValueChanged<TransactionFilter>? onFilterChanged,
   Size size = const Size(800, 600),
   Brightness brightness = Brightness.light,
   VoidCallback? onAdd,
@@ -62,7 +65,11 @@ Future<void> _pumpView(
           builder: (context, setState) => TransactionsView(
             transactions: transactions,
             filter: filter,
-            onFilterChanged: (value) => setState(() => filter = value),
+            savedFilters: savedFilters,
+            onFilterChanged: (value) {
+              onFilterChanged?.call(value);
+              setState(() => filter = value);
+            },
             onAddTransaction: onAdd ?? () {},
             onOpenTransaction: onOpen ?? (_) {},
             onDeleteTransactions: onDelete ?? (_) async => false,
@@ -87,6 +94,57 @@ Future<void> _choose(WidgetTester tester, String tooltip, String option) async {
   await tester.pumpAndSettle();
   await tester.tap(item);
   await tester.pumpAndSettle();
+}
+
+final _groceries = SavedFilter(
+  id: 'id-1',
+  name: 'Groceries',
+  options: TransactionFilterOptions.selected(
+    direction: TransactionDirection.debit,
+    categories: {TransactionCategory.groceries},
+    paymentModes: {PaymentMode.upi},
+  ),
+);
+final _income = SavedFilter(
+  id: 'id-2',
+  name: 'Income',
+  options: TransactionFilterOptions.selected(
+    direction: TransactionDirection.credit,
+  ),
+);
+
+Finder _pill(String tooltip) => find.descendant(
+  of: find.byTooltip(tooltip),
+  matching: find.byWidgetPredicate(
+    (widget) => widget is Container && widget.decoration != null,
+  ),
+);
+
+final _datePill = _pill('Filter by date');
+final _savedFilterPill = _pill('Choose saved filter');
+final _menuItems = find.byType(CheckedPopupMenuItem<void>);
+
+void _expectSavedFilter(WidgetTester tester, String label) => expect(
+  tester
+      .widget<Text>(
+        find.descendant(of: _savedFilterPill, matching: find.byType(Text)),
+      )
+      .data,
+  label,
+);
+
+Future<void> _expectSavedFilterMenu(
+  WidgetTester tester,
+  List<(String, bool)> options,
+) async {
+  await _tap(tester, _savedFilterPill);
+  expect(
+    tester
+        .widgetList<CheckedPopupMenuItem<void>>(_menuItems)
+        .map((item) => ((item.child! as Text).data, item.checked)),
+    options,
+  );
+  await _goBack(tester);
 }
 
 final _openFilters = find.byTooltip('Filter transactions');
@@ -1481,13 +1539,12 @@ void main() {
           direction: TransactionDirection.credit,
         ),
       ], size: size);
-      final pill = find.descendant(
-        of: find.byTooltip('Filter by date'),
-        matching: find.byWidgetPredicate(
-          (widget) => widget is Container && widget.decoration != null,
-        ),
+      expect(tester.getSize(_savedFilterPill).height, 48);
+      // The date label may wrap to more lines in half of a phone's width.
+      expect(
+        tester.getSize(_datePill).height,
+        size.width == 800 ? 48 : greaterThanOrEqualTo(48),
       );
-      expect(tester.getSize(pill).height, 48);
       for (final label in ['Money in', 'Total Spends', 'Net Flow']) {
         final card = find.descendant(
           of: find.ancestor(of: find.text(label), matching: find.byType(Card)),
@@ -1526,6 +1583,259 @@ void main() {
       expect(tester.getRect(netCard).right, moreOrLessEquals(viewport.right));
     });
   }
+
+  testWidgets('Labels and checks the active saved filter', (tester) async {
+    for (final (filter, label) in [
+      (const TransactionFilter(), 'No filter'),
+      (const TransactionFilter().withSavedFilter(_income), 'Income'),
+      (const TransactionFilter().withOptions(_income.options), 'Custom'),
+      (
+        TransactionFilter(options: _income.options, savedFilterId: 'deleted'),
+        'Custom',
+      ),
+      (const TransactionFilter(savedFilterId: 'id-2'), 'No filter'),
+    ]) {
+      await _pumpView(
+        tester,
+        [],
+        filter: filter,
+        savedFilters: [_income, _groceries],
+      );
+      _expectSavedFilter(tester, label);
+      await _expectSavedFilterMenu(tester, [
+        for (final option in ['No filter', 'Income', 'Groceries'])
+          (option, option == label),
+      ]);
+    }
+  });
+
+  testWidgets('Restores a saved filter that was changed by hand', (
+    tester,
+  ) async {
+    final changes = <TransactionFilter>[];
+    await _pumpView(
+      tester,
+      [
+        _transaction(
+          'Market',
+          _now,
+          100,
+          category: TransactionCategory.groceries,
+          paymentMode: PaymentMode.upi,
+        ),
+        _transaction('Cinema', _now, 200),
+      ],
+      savedFilters: [_groceries, _income],
+      onFilterChanged: changes.add,
+    );
+    await _choose(tester, 'Choose saved filter', 'Groceries');
+    _expectSavedFilter(tester, 'Groceries');
+    expect(changes.single.options, _groceries.options);
+    expect(find.byType(ListTile), findsOneWidget);
+
+    await _choose(tester, 'Choose saved filter', 'Groceries');
+    await _tap(tester, _openFilters);
+    await _tap(tester, _applyFilters);
+    _expectSavedFilter(tester, 'Groceries');
+    expect(changes, hasLength(1));
+
+    await _chooseDirection(tester, 'All');
+    _expectSavedFilter(tester, 'Custom');
+    await _choose(tester, 'Choose saved filter', 'Groceries');
+    _expectSavedFilter(tester, 'Groceries');
+    expect(changes.last.options, _groceries.options);
+
+    await _chooseDirection(tester, 'All');
+    await _chooseDirection(tester, 'Debit');
+    _expectSavedFilter(tester, 'Custom');
+    expect(changes.last.options, _groceries.options);
+    await _choose(tester, 'Choose saved filter', 'Groceries');
+    _expectSavedFilter(tester, 'Groceries');
+
+    await _choose(tester, 'Choose saved filter', 'Income');
+    _expectSavedFilter(tester, 'Income');
+    expect(changes.last.options, _income.options);
+
+    await _tap(tester, _openFilters);
+    await _tap(tester, _clearFilters);
+    _expectSavedFilter(tester, 'No filter');
+    final count = changes.length;
+    await _choose(tester, 'Choose saved filter', 'No filter');
+    expect(changes, hasLength(count));
+  });
+
+  testWidgets('Keeps the date and search apart from the saved filter', (
+    tester,
+  ) async {
+    late TransactionFilter current;
+    await _pumpView(
+      tester,
+      [],
+      savedFilters: [_groceries],
+      onFilterChanged: (filter) => current = filter,
+    );
+    void expectFilter(
+      String label,
+      TransactionFilterOptions options,
+      TransactionPeriod period,
+    ) {
+      _expectSavedFilter(tester, label);
+      expect(current.options, options);
+      expect(current.period, period);
+      expect(current.query, 'market');
+      expect(
+        tester.widget<TextField>(find.byType(TextField)).controller!.text,
+        'market',
+      );
+    }
+
+    await _search(tester, 'market');
+    await _choose(tester, 'Filter by date', 'Last month');
+    await _choose(tester, 'Choose saved filter', 'Groceries');
+    expectFilter('Groceries', _groceries.options, TransactionPeriod.lastMonth);
+
+    await _search(tester, 'shop');
+    _expectSavedFilter(tester, 'Groceries');
+    await _search(tester, 'market');
+    await _choose(tester, 'Filter by date', 'Current year');
+    expectFilter(
+      'Groceries',
+      _groceries.options,
+      TransactionPeriod.currentYear,
+    );
+
+    await _choose(tester, 'Choose saved filter', 'No filter');
+    expectFilter(
+      'No filter',
+      const TransactionFilterOptions(),
+      TransactionPeriod.currentYear,
+    );
+  });
+
+  for (final (width, scale) in const [
+    (800.0, 1.0),
+    (360.0, 1.0),
+    (320.0, 1.0),
+    (320.0, 2.0),
+  ]) {
+    testWidgets('Splits one row between the pills at $width and ${scale}x', (
+      tester,
+    ) async {
+      tester.platformDispatcher.textScaleFactorTestValue = scale;
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      final saved = SavedFilter(
+        id: 'id-3',
+        name: 'Weekend restaurants, cafes and takeaways paid for by card ' * 2,
+        options: _income.options,
+      );
+      await _pumpView(
+        tester,
+        [],
+        size: Size(width, 640),
+        filter: TransactionFilter(
+          period: TransactionPeriod.dateRange,
+          dates: DateTimeRange(
+            start: DateTime(2025, 12, 20),
+            end: DateTime(2026, 1, 20),
+          ),
+        ).withSavedFilter(saved),
+        savedFilters: [saved],
+      );
+      expect(tester.takeException(), isNull);
+
+      final date = tester.getRect(_datePill);
+      final filter = tester.getRect(_savedFilterPill);
+      expect(date.left, 20);
+      expect(filter.left - date.right, 10);
+      expect(filter.right, width - 20);
+      expect(filter.width, date.width);
+      expect(filter.center.dy, date.center.dy);
+      for (final pill in [_datePill, _savedFilterPill]) {
+        final arrow = find.descendant(
+          of: pill,
+          matching: find.byIcon(Icons.arrow_drop_down),
+        );
+        // The padding and the border.
+        expect(tester.getRect(arrow).right, tester.getRect(pill).right - 13);
+      }
+
+      RenderParagraph paragraph(Finder text) => tester.renderObject(
+        find.descendant(of: text, matching: find.byType(RichText)),
+      );
+      final dateLabel = find.text('Dec 20, 2025 – Jan 20, 2026');
+      expect(paragraph(dateLabel).didExceedMaxLines, isFalse);
+      expect(date.expandToInclude(tester.getRect(dateLabel)), date);
+
+      final label = paragraph(find.text(saved.name));
+      expect(label.maxLines, 1);
+      expect(label.overflow, TextOverflow.ellipsis);
+      expect(label.didExceedMaxLines, isTrue);
+
+      await _tap(tester, _savedFilterPill);
+      expect(tester.takeException(), isNull);
+      final option = find.descendant(
+        of: _menuItems.last,
+        matching: find.text(saved.name),
+      );
+      expect(paragraph(option).didExceedMaxLines, isFalse);
+      final menuItem = tester.getRect(_menuItems.last);
+      expect(menuItem.expandToInclude(tester.getRect(option)), menuItem);
+    });
+  }
+
+  testWidgets('Disables the saved filters while busy', (tester) async {
+    for (final busy in [true, false]) {
+      await _pumpView(tester, [], savedFilters: [_groceries], busy: busy);
+      await _tap(tester, _savedFilterPill);
+      expect(_menuItems, busy ? findsNothing : findsNWidgets(2));
+    }
+  });
+
+  testWidgets('Logs saved filter choices and failures without names', (
+    tester,
+  ) async {
+    final logs = <String>[];
+    final previousDebugPrint = debugPrint;
+    debugPrint = (message, {wrapWidth}) => logs.add(message ?? '');
+    addTearDown(() => debugPrint = previousDebugPrint);
+    var fail = false;
+    await _pumpView(
+      tester,
+      [],
+      savedFilters: [_groceries, _income],
+      onFilterChanged: (_) {
+        if (fail) throw StateError('Groceries');
+      },
+    );
+    Iterable<String> savedFilterLogs() =>
+        logs.where((line) => line.contains(' saved_filters.'));
+
+    await _choose(tester, 'Choose saved filter', 'Income');
+    expect(savedFilterLogs(), [
+      'Cointrail DEBUG saved_filters.select_requested '
+          '{"savedFilterId":"id-2","savedFilters":2}',
+      'Cointrail INFO saved_filters.applied '
+          '{"savedFilterId":"id-2","savedFilters":2,"results":0}',
+    ]);
+
+    logs.clear();
+    await _choose(tester, 'Choose saved filter', 'Income');
+    expect(savedFilterLogs(), isEmpty);
+
+    fail = true;
+    await _choose(tester, 'Choose saved filter', 'Groceries');
+    _expectSavedFilter(tester, 'Income');
+    expect(find.text('Couldn’t apply the filter. Try again.'), findsOneWidget);
+    expect(savedFilterLogs(), [
+      startsWith('Cointrail DEBUG saved_filters.select_requested '),
+      allOf(
+        startsWith('Cointrail ERROR saved_filters.apply_failed '),
+        contains('"savedFilterId":"id-1"'),
+      ),
+    ]);
+    expect(logs.join(), isNot(contains('Groceries')));
+    expect(logs.join(), isNot(contains('Income')));
+  });
 
   testWidgets('Drops search focus on outside touches but not on clear', (
     tester,

@@ -8,7 +8,11 @@ import 'package:cointrail/mailbox.dart';
 import 'package:cointrail/main.dart';
 import 'package:cointrail/payment_mode.dart';
 import 'package:cointrail/rules.dart';
+import 'package:cointrail/saved_filters.dart';
+import 'package:cointrail/saved_filters_page.dart';
 import 'package:cointrail/transaction_category.dart';
+import 'package:cointrail/transaction_filter_options.dart';
+import 'package:cointrail/transactions_view.dart';
 import 'package:cointrail/workspace.dart';
 import 'package:flutter/services.dart' show PlatformException, SystemChannels;
 import 'package:flutter_test/flutter_test.dart';
@@ -1582,6 +1586,7 @@ void main() {
 
     final emailRules = drawerItem('Email rules', Icons.rule_outlined);
     final categoryRules = drawerItem('Category rules', Icons.category_outlined);
+    drawerItem('Saved Filters', Icons.bookmark_outline);
     await tester.tap(emailRules);
     await tester.pumpAndSettle();
     expect(drawer, findsNothing);
@@ -1867,6 +1872,171 @@ void main() {
       expect(output, isNot(contains(private)));
     }
   });
+
+  testWidgets('Opens with the default saved filter applied', (tester) async {
+    await _pumpSavedFilters(tester, _sampleSavedFilters(defaultId: 'income'));
+    final view = _transactionsView(tester);
+    expect(view.filter.savedFilterId, 'income');
+    expect(view.filter.options.direction, TransactionDirection.credit);
+    expect(view.filter.period, TransactionPeriod.currentMonth);
+    expect(view.savedFilters, hasLength(2));
+  });
+
+  testWidgets('Opens without a filter when there is no default', (
+    tester,
+  ) async {
+    await _pumpSavedFilters(tester, _sampleSavedFilters());
+    final view = _transactionsView(tester);
+    expect(view.filter.savedFilterId, isNull);
+    expect(view.filter.options.isActive, isFalse);
+  });
+
+  testWidgets('Applies edits and deletion of the active saved filter', (
+    tester,
+  ) async {
+    final settings = _sampleSavedFilters(defaultId: 'income');
+    await _pumpSavedFilters(tester, settings);
+
+    final edited = settings.withFilter(
+      SavedFilter(
+        id: 'income',
+        name: 'Salary',
+        options: TransactionFilterOptions.selected(
+          categories: {TransactionCategory.salary},
+        ),
+      ),
+    );
+    await _saveFilters(tester, edited);
+    var filter = _transactionsView(tester).filter;
+    expect(filter.savedFilterId, 'income');
+    expect(filter.options, edited.byId('income')!.options);
+
+    await _saveFilters(tester, edited.without({'spends'}));
+    expect(_transactionsView(tester).filter, same(filter));
+
+    await _saveFilters(tester, edited.without({'income'}));
+    filter = _transactionsView(tester).filter;
+    expect(filter.savedFilterId, isNull);
+    expect(filter.options.isActive, isFalse);
+  });
+
+  testWidgets('Keeps the current filters when a failed disconnect reloads', (
+    tester,
+  ) async {
+    await _pumpEmailRules(
+      tester,
+      [],
+      connected: true,
+      onDelete: () => throw PlatformException(code: 'storage_error'),
+    );
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    final view = _transactionsView(tester);
+    final custom = view.filter.withOptions(
+      TransactionFilterOptions.selected(paymentModes: {PaymentMode.upi}),
+    );
+    view.onFilterChanged(custom);
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byTooltip('App menu'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(ListTile, 'Mailboxes'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byTooltip('Disconnect mailbox'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, 'Disconnect'));
+    await tester.pumpAndSettle();
+    expect(find.byType(SnackBar), findsOneWidget);
+    expect(_transactionsView(tester).filter, same(custom));
+  });
+
+  testWidgets('Keeps custom filters when saved filters change', (tester) async {
+    final settings = _sampleSavedFilters(defaultId: 'income');
+    await _pumpSavedFilters(tester, settings);
+    final view = _transactionsView(tester);
+    final custom = view.filter.withOptions(
+      TransactionFilterOptions.selected(paymentModes: {PaymentMode.upi}),
+    );
+    view.onFilterChanged(custom);
+    await tester.pumpAndSettle();
+
+    await _saveFilters(tester, settings.without({'income'}));
+    expect(_transactionsView(tester).filter, same(custom));
+  });
+}
+
+SavedFilterSettings _sampleSavedFilters({String? defaultId}) =>
+    SavedFilterSettings(
+      filters: [
+        SavedFilter(
+          id: 'spends',
+          name: 'Spends',
+          options: TransactionFilterOptions.selected(
+            direction: TransactionDirection.debit,
+          ),
+        ),
+        SavedFilter(
+          id: 'income',
+          name: 'Income',
+          options: TransactionFilterOptions.selected(
+            direction: TransactionDirection.credit,
+          ),
+        ),
+      ],
+      defaultId: defaultId,
+    );
+
+Future<void> _pumpSavedFilters(
+  WidgetTester tester,
+  SavedFilterSettings settings,
+) async {
+  final rows = {'settings/savedFilters': jsonEncode(settings.toJson())};
+  final messenger =
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+  messenger.setMockMethodCallHandler(CointrailStore.channel, (call) async {
+    switch (call.method) {
+      case 'listValues':
+        final prefix = call.arguments['prefix'] as String;
+        return [
+          for (final row in rows.entries)
+            if (row.key.startsWith(prefix)) row.value,
+        ];
+      case 'listTransactions':
+        return <String>[];
+      case 'writeValue':
+        rows[call.arguments['key'] as String] =
+            call.arguments['value'] as String;
+        return null;
+      default:
+        throw StateError('Unexpected storage request: ${call.method}');
+    }
+  });
+  addTearDown(
+    () => messenger.setMockMethodCallHandler(CointrailStore.channel, null),
+  );
+  await tester.pumpWidget(const MyApp());
+  await tester.pumpAndSettle();
+}
+
+TransactionsView _transactionsView(WidgetTester tester) =>
+    tester.widget<TransactionsView>(
+      find.byType(TransactionsView, skipOffstage: false),
+    );
+
+Future<void> _saveFilters(
+  WidgetTester tester,
+  SavedFilterSettings settings,
+) async {
+  await tester.tap(find.byTooltip('App menu'));
+  await tester.pumpAndSettle();
+  await tester.tap(find.widgetWithText(ListTile, 'Saved Filters'));
+  await tester.pumpAndSettle();
+  await tester
+      .widget<SavedFiltersPage>(find.byType(SavedFiltersPage))
+      .onSave(settings);
+  await tester.pumpAndSettle();
+  await tester.pageBack();
+  await tester.pumpAndSettle();
 }
 
 Future<ThemeData> _storedTheme(WidgetTester tester, ThemeMode mode) async {

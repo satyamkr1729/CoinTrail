@@ -4,6 +4,7 @@ import 'app_log.dart';
 import 'category_icon.dart';
 import 'inbox_search.dart';
 import 'rules.dart';
+import 'saved_filters.dart';
 import 'search_field.dart';
 import 'transaction_category.dart';
 import 'transaction_filter_options.dart';
@@ -28,12 +29,16 @@ class TransactionFilter {
     this.dates,
     this.options = const TransactionFilterOptions(),
     this.query = '',
+    this.savedFilterId,
   }) : assert((period == TransactionPeriod.dateRange) == (dates != null));
 
   final TransactionPeriod period;
   final DateTimeRange? dates;
   final TransactionFilterOptions options;
   final String query;
+
+  /// The saved filter that [options] came from, until they are changed by hand.
+  final String? savedFilterId;
 
   TransactionFilter withPeriod(
     TransactionPeriod period, [
@@ -43,21 +48,31 @@ class TransactionFilter {
     dates: dates,
     options: options,
     query: query,
+    savedFilterId: savedFilterId,
   );
 
-  TransactionFilter withOptions(TransactionFilterOptions options) =>
-      TransactionFilter(
-        period: period,
-        dates: dates,
-        options: options,
-        query: query,
-      );
+  TransactionFilter withOptions(
+    TransactionFilterOptions options, {
+    String? savedFilterId,
+  }) => TransactionFilter(
+    period: period,
+    dates: dates,
+    options: options,
+    query: query,
+    savedFilterId: savedFilterId,
+  );
+
+  TransactionFilter withSavedFilter(SavedFilter? saved) => withOptions(
+    saved?.options ?? const TransactionFilterOptions(),
+    savedFilterId: saved?.id,
+  );
 
   TransactionFilter withQuery(String query) => TransactionFilter(
     period: period,
     dates: dates,
     options: options,
     query: query,
+    savedFilterId: savedFilterId,
   );
 
   bool includesDate(DateTime date, DateTime now) {
@@ -211,6 +226,7 @@ class TransactionsView extends StatefulWidget {
     required this.onOpenTransaction,
     required this.onChangeTransactionCategories,
     required this.onDeleteTransactions,
+    this.savedFilters = const [],
     this.onConnectMailbox,
     this.busy = false,
     this.storageError,
@@ -225,6 +241,7 @@ class TransactionsView extends StatefulWidget {
   final Future<bool> Function(List<SavedTransaction>, TransactionCategory)
   onChangeTransactionCategories;
   final Future<bool> Function(List<SavedTransaction>) onDeleteTransactions;
+  final List<SavedFilter> savedFilters;
   final VoidCallback? onConnectMailbox;
   final bool busy;
   final String? storageError;
@@ -444,6 +461,31 @@ class _TransactionsViewState extends State<TransactionsView> {
     }
   }
 
+  bool _isActiveFilter(SavedFilter? saved) {
+    final filter = widget.filter;
+    return saved == null
+        ? !filter.options.isActive
+        : filter.options.isActive && saved.id == filter.savedFilterId;
+  }
+
+  void _selectSavedFilter(SavedFilter? saved) {
+    if (_isActiveFilter(saved)) return;
+    final fields = {
+      'savedFilterId': saved?.id ?? 'none',
+      'savedFilters': widget.savedFilters.length,
+    };
+    AppLog.debug('saved_filters.select_requested', fields);
+    try {
+      final count = _changeFilter(widget.filter.withSavedFilter(saved));
+      AppLog.info('saved_filters.applied', {...fields, 'results': count});
+    } catch (error, stack) {
+      AppLog.error('saved_filters.apply_failed', error, stack, fields);
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Couldn’t apply the filter. Try again.')),
+      );
+    }
+  }
+
   void _refreshSelection(_TransactionResults results) {
     final previous = _renderedResults;
     _renderedResults = results;
@@ -566,26 +608,44 @@ class _TransactionsViewState extends State<TransactionsView> {
 
   Widget _dateFilter() {
     final filter = widget.filter;
-    return Align(
-      alignment: AlignmentDirectional.centerStart,
-      child: _FilterPill(
-        icon: Icons.calendar_month_outlined,
-        label: filter.dates == null
-            ? filter.period.label
-            : formatInboxDateRange(context, filter.dates!),
-        tooltip: 'Filter by date',
-        enabled: !_busy,
-        options: [
-          for (final period in TransactionPeriod.values)
-            (
-              label: period.label,
-              selected: period == filter.period,
-              onSelected: period == TransactionPeriod.dateRange
-                  ? _pickDateRange
-                  : () => _changePeriod(period),
-            ),
-        ],
-      ),
+    return _FilterPill(
+      icon: Icons.calendar_month_outlined,
+      label: filter.dates == null
+          ? filter.period.label
+          : formatInboxDateRange(context, filter.dates!),
+      tooltip: 'Filter by date',
+      enabled: !_busy,
+      options: [
+        for (final period in TransactionPeriod.values)
+          (
+            label: period.label,
+            selected: period == filter.period,
+            onSelected: period == TransactionPeriod.dateRange
+                ? _pickDateRange
+                : () => _changePeriod(period),
+          ),
+      ],
+    );
+  }
+
+  Widget _savedFilter() {
+    final options = [
+      for (final saved in [null, ...widget.savedFilters])
+        (
+          label: saved?.name ?? noFilterLabel,
+          selected: _isActiveFilter(saved),
+          onSelected: () => _selectSavedFilter(saved),
+        ),
+    ];
+    return _FilterPill(
+      icon: Icons.bookmark_outline,
+      label:
+          options.where((option) => option.selected).firstOrNull?.label ??
+          customFilterLabel,
+      tooltip: 'Choose saved filter',
+      enabled: !_busy,
+      singleLine: true,
+      options: options,
     );
   }
 
@@ -659,7 +719,13 @@ class _TransactionsViewState extends State<TransactionsView> {
                 ),
                 const SizedBox(height: 10),
               ],
-              _dateFilter(),
+              Row(
+                children: [
+                  Expanded(child: _dateFilter()),
+                  const SizedBox(width: 10),
+                  Expanded(child: _savedFilter()),
+                ],
+              ),
               const SizedBox(height: 16),
               if (widget.storageError case final error?)
                 Text(
@@ -767,6 +833,7 @@ class _FilterPill extends StatelessWidget {
     required this.tooltip,
     required this.enabled,
     required this.options,
+    this.singleLine = false,
   });
 
   final IconData icon;
@@ -774,6 +841,7 @@ class _FilterPill extends StatelessWidget {
   final String tooltip;
   final bool enabled;
   final List<({String label, bool selected, VoidCallback onSelected})> options;
+  final bool singleLine;
 
   @override
   Widget build(BuildContext context) {
@@ -800,13 +868,14 @@ class _FilterPill extends StatelessWidget {
           shape: StadiumBorder(side: BorderSide(color: colors.outline)),
         ),
         child: Row(
-          mainAxisSize: MainAxisSize.min,
           children: [
             Icon(icon, size: 20, color: foreground),
             const SizedBox(width: 8),
-            Flexible(
+            Expanded(
               child: Text(
                 label,
+                maxLines: singleLine ? 1 : null,
+                overflow: singleLine ? TextOverflow.ellipsis : null,
                 style: theme.textTheme.labelLarge?.copyWith(color: foreground),
               ),
             ),
