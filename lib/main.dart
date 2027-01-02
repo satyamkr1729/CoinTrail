@@ -271,6 +271,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   TransactionFilter _transactionFilter = const TransactionFilter();
   _HomeDestination _homeDestination = _HomeDestination.transactions;
   bool _hasOpenedAnalytics = false;
+  bool _returnToAnalyticsOnBack = false;
   List<MailHeader> _headers = [];
   List<String> _messageIds = [];
   MailboxAccount? _account;
@@ -2020,21 +2021,46 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     );
   }
 
-  void _selectHomeDestination(int index) {
+  void _selectHomeDestination(
+    int index, {
+    TransactionFilter? transactionFilter,
+  }) {
     final destination = _HomeDestination.values[index];
-    if (destination == _homeDestination) return;
+    if (destination == _homeDestination && transactionFilter == null) return;
     AppLog.debug('navigation.home_destination_requested', {
       'previous': _homeDestination.name,
       'destination': destination.name,
     });
     FocusManager.instance.primaryFocus?.unfocus();
     setState(() {
+      _returnToAnalyticsOnBack =
+          destination == _HomeDestination.transactions &&
+          transactionFilter != null;
       _homeDestination = destination;
+      if (transactionFilter != null) _transactionFilter = transactionFilter;
       if (destination == _HomeDestination.analytics) _hasOpenedAnalytics = true;
     });
     AppLog.info('navigation.home_destination_changed', {
       'destination': destination.name,
     });
+  }
+
+  void _returnToAnalytics() {
+    final defaultFilter = _savedFilters.defaultFilter;
+    final fields = {'hasDefaultFilter': defaultFilter != null};
+    AppLog.debug('analytics.drilldown_back_requested', fields);
+    try {
+      _selectHomeDestination(
+        _HomeDestination.analytics.index,
+        transactionFilter: const TransactionFilter().withSavedFilter(
+          defaultFilter,
+        ),
+      );
+      AppLog.info('analytics.drilldown_returned', fields);
+    } catch (error, stack) {
+      AppLog.error('analytics.drilldown_back_failed', error, stack, fields);
+      _notice('Couldn’t return to Analytics. Try again.', error: true);
+    }
   }
 
   Widget _homeFooter() {
@@ -2162,6 +2188,9 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
                             onFilterChanged: (filter) =>
                                 setState(() => _transactionFilter = filter),
                             onOpenTransaction: _openTransaction,
+                            onBackFromDrilldown: _returnToAnalyticsOnBack
+                                ? _returnToAnalytics
+                                : null,
                             onChangeTransactionCategories:
                                 _changeTransactionCategories,
                             onDeleteTransactions: _deleteTransactions,
@@ -2182,6 +2211,11 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
                               scrollController: _analyticsScrollController,
                               active: showAnalytics && _active,
                               storageError: _storageError,
+                              onOpenTransactions: (filter) =>
+                                  _selectHomeDestination(
+                                    _HomeDestination.transactions.index,
+                                    transactionFilter: filter,
+                                  ),
                             ),
                         ],
                       ),

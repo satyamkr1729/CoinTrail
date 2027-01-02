@@ -4,8 +4,9 @@ import 'app_log.dart';
 import 'category_icon.dart';
 import 'payment_mode.dart';
 import 'payment_mode_field.dart';
-import 'rules.dart';
+import 'rules.dart' show formatAmountMinor;
 import 'transaction_category.dart';
+import 'transaction_filter_options.dart';
 import 'transactions_view.dart';
 import 'workspace.dart';
 
@@ -27,21 +28,35 @@ enum _ExpenseGrouping {
 
   (Object?, String) groupFor(SavedTransaction transaction) => switch (this) {
     category => (transaction.category, transaction.category.label),
-    merchant => _textGroup(
-      transaction.values.merchant == RuleValues.unavailableMerchant
-          ? null
-          : transaction.values.merchant,
-    ),
     paymentMode => (transaction.paymentMode, transaction.paymentMode.label),
-    paymentInstrument => _textGroup(transaction.values.instrument),
+    merchant || paymentInstrument => _searchField!.groupFor(transaction),
   };
 
-  static (String?, String) _textGroup(String? value) {
-    final label = value?.trim();
-    if (label == null || label.isEmpty) {
-      return (null, RuleValues.unavailableMerchantDisplayName);
-    }
-    return (label.toLowerCase(), label);
+  TransactionSearchField? get _searchField => switch (this) {
+    merchant => TransactionSearchField.merchant,
+    paymentInstrument => TransactionSearchField.paymentInstrument,
+    category || paymentMode => null,
+  };
+
+  TransactionFilter transactionFilter(
+    TransactionFilter dates,
+    _ExpenseGroup group,
+  ) {
+    final key = group.key;
+    final field = _searchField;
+    return TransactionFilter(
+      period: dates.period,
+      dates: dates.dates,
+      options: TransactionFilterOptions.selected(
+        direction: TransactionDirection.debit,
+        categories: key is TransactionCategory ? {key} : null,
+        paymentModes: key is PaymentMode ? {key} : null,
+      ),
+      query: field == null ? '' : group.label,
+      exactGroupSearch: field == null
+          ? null
+          : (field: field, key: key as String?),
+    );
   }
 }
 
@@ -96,6 +111,7 @@ class AnalyticsView extends StatefulWidget {
     required this.transactions,
     required this.scrollController,
     required this.active,
+    required this.onOpenTransactions,
     this.storageError,
     this.now,
   });
@@ -103,6 +119,7 @@ class AnalyticsView extends StatefulWidget {
   final List<SavedTransaction> transactions;
   final ScrollController scrollController;
   final bool active;
+  final ValueChanged<TransactionFilter> onOpenTransactions;
   final String? storageError;
   final DateTime? now;
 
@@ -117,6 +134,7 @@ class _AnalyticsViewState extends State<AnalyticsView> {
   var _grouping = _ExpenseGrouping.category;
   var _showAll = false;
   var _reportedSummary = false;
+  final _collapsedGroups = <Object?>{};
   _SummaryInput? _summaryInput;
   _ExpenseSummary? _summary;
 
@@ -132,10 +150,20 @@ class _AnalyticsViewState extends State<AnalyticsView> {
         range.end.day + 1,
       ),
     );
-    if (_summaryInput == input) return _summary;
+    final previous = _summaryInput;
+    if (previous == input) return _summary;
+    if (previous != null &&
+        (previous.start != input.start ||
+            previous.endExclusive != input.endExclusive)) {
+      _collapsedGroups.clear();
+    }
     _summaryInput = input;
 
-    final fields = {'period': _dateFilter.period.name, ..._grouping.logFields};
+    final fields = {
+      'period': _dateFilter.period.name,
+      ..._grouping.logFields,
+      'collapsedGroups': _collapsedGroups.length,
+    };
     try {
       final summary = _summarize(widget.transactions, input);
       final resultFields = {...fields, 'groups': summary.groups.length};
@@ -156,6 +184,7 @@ class _AnalyticsViewState extends State<AnalyticsView> {
     setState(() {
       _dateFilter = _dateFilter.withPeriod(period, dates);
       _showAll = false;
+      _collapsedGroups.clear();
     });
   }
 
@@ -168,8 +197,110 @@ class _AnalyticsViewState extends State<AnalyticsView> {
     setState(() {
       _grouping = grouping;
       _showAll = false;
+      _collapsedGroups.clear();
     });
     AppLog.info('analytics.grouping_changed', grouping.logFields);
+  }
+
+  void _openTransactions(_ExpenseGroup group) {
+    final fields = {'period': _dateFilter.period.name, ..._grouping.logFields};
+    AppLog.debug('analytics.group_transactions_requested', fields);
+    try {
+      widget.onOpenTransactions(
+        _grouping.transactionFilter(_dateFilter, group),
+      );
+      AppLog.info('analytics.group_transactions_opened', fields);
+    } catch (error, stack) {
+      AppLog.error('analytics.group_transactions_failed', error, stack, fields);
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Couldn’t open transactions. Try again.')),
+      );
+    }
+  }
+
+  void _setCollapsed(_ExpenseGroup group, bool collapsed) {
+    if (_collapsedGroups.contains(group.key) == collapsed) return;
+    final fields = {
+      'period': _dateFilter.period.name,
+      ..._grouping.logFields,
+      'collapsed': collapsed,
+    };
+    AppLog.debug('analytics.group_collapse_requested', fields);
+    setState(() {
+      if (collapsed) {
+        _collapsedGroups.add(group.key);
+      } else {
+        _collapsedGroups.remove(group.key);
+      }
+    });
+    AppLog.info('analytics.group_collapse_changed', {
+      ...fields,
+      'collapsedGroups': _collapsedGroups.length,
+    });
+  }
+
+  BigInt _totalAfterCollapse(_ExpenseSummary summary) {
+    var total = summary.total;
+    if (_collapsedGroups.isEmpty) return total;
+    for (final group in summary.groups) {
+      if (_collapsedGroups.contains(group.key)) total -= group.amount;
+    }
+    return total;
+  }
+
+  Widget _groupCard(_ExpenseGroup group, BigInt total) {
+    final collapsed = _collapsedGroups.contains(group.key);
+    final towardStart =
+        collapsed == (Directionality.of(context) == TextDirection.rtl);
+    final direction = towardStart
+        ? DismissDirection.endToStart
+        : DismissDirection.startToEnd;
+    final marker = collapsed ? Icons.chevron_right : Icons.chevron_left;
+    final colors = Theme.of(context).colorScheme;
+    void toggle() => _setCollapsed(group, !collapsed);
+
+    return Padding(
+      key: ValueKey((_grouping, group.key)),
+      padding: const EdgeInsets.only(top: 8),
+      child: Dismissible(
+        key: ValueKey((
+          _grouping,
+          _dateFilter,
+          _summaryInput?.start,
+          _summaryInput?.endExclusive,
+          group.key,
+          collapsed,
+        )),
+        direction: direction,
+        resizeDuration: null,
+        onDismissed: (_) => toggle(),
+        background: DecoratedBox(
+          decoration: BoxDecoration(
+            color: colors.primaryContainer,
+            borderRadius: BorderRadius.circular(14),
+          ),
+          child: Align(
+            alignment: collapsed ? Alignment.centerLeft : Alignment.centerRight,
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              child: Icon(marker, color: colors.onPrimaryContainer),
+            ),
+          ),
+        ),
+        child: _ExpenseGroupCard(
+          group: group,
+          total: total,
+          collapsed: collapsed,
+          onTap: collapsed ? toggle : () => _openTransactions(group),
+          marker: IconButton(
+            tooltip: '${collapsed ? 'Restore' : 'Collapse'} ${group.label}',
+            icon: Icon(marker),
+            color: colors.primary,
+            onPressed: toggle,
+          ),
+        ),
+      ),
+    );
   }
 
   @override
@@ -190,6 +321,7 @@ class _AnalyticsViewState extends State<AnalyticsView> {
     final showMore = !_showAll && groupCount > _initialGroupCount;
     final visibleCount = showMore ? _initialGroupCount : groupCount;
     final theme = Theme.of(context);
+    final total = summary == null ? BigInt.zero : _totalAfterCollapse(summary);
 
     return CustomScrollView(
       controller: widget.scrollController,
@@ -216,7 +348,7 @@ class _AnalyticsViewState extends State<AnalyticsView> {
                     Text('Total expenses', style: theme.textTheme.titleSmall),
                     const SizedBox(height: 4),
                     Text(
-                      formatAmountMinor(summary.total),
+                      formatAmountMinor(total),
                       style: theme.textTheme.headlineSmall,
                     ),
                   ],
@@ -259,13 +391,8 @@ class _AnalyticsViewState extends State<AnalyticsView> {
             padding: const EdgeInsets.symmetric(horizontal: 20),
             sliver: SliverList.builder(
               itemCount: visibleCount,
-              itemBuilder: (context, index) => Padding(
-                padding: const EdgeInsets.only(top: 8),
-                child: _ExpenseGroupCard(
-                  group: summary.groups[index],
-                  total: summary.total,
-                ),
-              ),
+              itemBuilder: (context, index) =>
+                  _groupCard(summary.groups[index], total),
             ),
           ),
         if (showMore)
@@ -287,14 +414,27 @@ class _AnalyticsViewState extends State<AnalyticsView> {
 }
 
 class _ExpenseGroupCard extends StatelessWidget {
-  const _ExpenseGroupCard({required this.group, required this.total});
+  const _ExpenseGroupCard({
+    required this.group,
+    required this.total,
+    required this.collapsed,
+    required this.onTap,
+    required this.marker,
+  });
 
   final _ExpenseGroup group;
   final BigInt total;
+  final bool collapsed;
+  final VoidCallback onTap;
+  final Widget marker;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final title = Text(group.label, style: theme.textTheme.titleSmall);
+    if (collapsed) {
+      return _ExpenseCard(leftAction: marker, onTap: onTap, children: [title]);
+    }
     final icon = switch (group.key) {
       TransactionCategory category => CategoryIcon(category, size: 32),
       PaymentMode mode => Icon(paymentModeIcon(mode), size: 32),
@@ -306,8 +446,10 @@ class _ExpenseGroupCard extends StatelessWidget {
     final percentage = '${(share * 100).toStringAsFixed(1)}%';
     return _ExpenseCard(
       leading: icon,
+      rightAction: marker,
+      onTap: onTap,
       children: [
-        Text(group.label, style: theme.textTheme.titleSmall),
+        title,
         const SizedBox(height: 4),
         OverflowBar(
           alignment: MainAxisAlignment.spaceBetween,
@@ -339,35 +481,57 @@ class _ExpenseGroupCard extends StatelessWidget {
 }
 
 class _ExpenseCard extends StatelessWidget {
-  const _ExpenseCard({required this.children, this.leading});
+  const _ExpenseCard({
+    required this.children,
+    this.leading,
+    this.leftAction,
+    this.rightAction,
+    this.onTap,
+  });
 
   final List<Widget> children;
   final Widget? leading;
+  final Widget? leftAction;
+  final Widget? rightAction;
+  final VoidCallback? onTap;
 
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
+    final details = Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+      child: Row(
+        children: [
+          if (leading case final icon?) ...[icon, const SizedBox(width: 12)],
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: children,
+            ),
+          ),
+        ],
+      ),
+    );
     return Card(
       color: colors.surfaceContainerLow,
       margin: EdgeInsets.zero,
       elevation: 0,
+      clipBehavior: Clip.antiAlias,
       shape: RoundedRectangleBorder(
         borderRadius: BorderRadius.circular(14),
         side: BorderSide(color: colors.outlineVariant),
       ),
-      child: Padding(
-        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
-        child: Row(
-          children: [
-            if (leading case final icon?) ...[icon, const SizedBox(width: 12)],
-            Expanded(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: children,
-              ),
-            ),
-          ],
-        ),
+      child: Row(
+        textDirection: TextDirection.ltr,
+        children: [
+          ?leftAction,
+          Expanded(
+            child: onTap == null
+                ? details
+                : InkWell(onTap: onTap, child: details),
+          ),
+          ?rightAction,
+        ],
       ),
     );
   }

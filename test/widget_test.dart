@@ -1444,6 +1444,297 @@ void main() {
     );
   });
 
+  testWidgets('Opens exact analytics transactions and resets them on Back', (
+    tester,
+  ) async {
+    tester.view
+      ..devicePixelRatio = 1
+      ..physicalSize = const Size(700, 1000);
+    addTearDown(tester.view.reset);
+
+    Map<String, Object?> transaction(
+      String hash,
+      String merchant,
+      int amount, {
+      int day = 6,
+      int hour = 12,
+      String direction = 'debit',
+      String mode = 'upi',
+      String category = 'groceries',
+      String? instrument = 'Blue card',
+      String description = '',
+    }) => {
+      'hash': hash,
+      'merchant': merchant,
+      'amountMinor': amount,
+      'occurredAtUtcUs': DateTime(2026, 1, day, hour).microsecondsSinceEpoch,
+      'direction': direction,
+      'paymentMode': mode,
+      'category': category,
+      'paymentInstrument': instrument,
+      'description': description,
+      'captureMetadata': jsonEncode({
+        'subject': '',
+        'sender': '',
+        'ruleName': '',
+      }),
+    };
+
+    final transactions = [
+      transaction('first', 'Cafe', 1400, day: 5, hour: 0),
+      transaction(
+        'last',
+        ' cafe ',
+        2300,
+        day: 7,
+        hour: 23,
+        instrument: ' blue CARD ',
+      ),
+      transaction(
+        'similar-name',
+        'Cafe Annex',
+        2800,
+        mode: 'cash',
+        category: 'food_and_dining',
+        instrument: 'Blue card backup',
+      ),
+      transaction(
+        'description-match',
+        'Library',
+        500,
+        category: 'education',
+        instrument: 'Blue card backup',
+        description: 'Cafe gift',
+      ),
+      transaction(
+        'unavailable',
+        RuleValues.unavailableMerchant,
+        600,
+        mode: 'cash',
+        category: 'education',
+        instrument: null,
+      ),
+      transaction(
+        'blank',
+        '',
+        700,
+        mode: 'cash',
+        category: 'education',
+        instrument: ' ',
+      ),
+      transaction(
+        'literal-name',
+        'Not Available',
+        800,
+        mode: 'cash',
+        category: 'education',
+        instrument: 'Gray card',
+      ),
+      transaction(
+        'credit',
+        'Cafe',
+        5100,
+        direction: 'credit',
+        category: 'others',
+      ),
+      transaction('before-range', 'Cafe', 6100, day: 4, hour: 23),
+      transaction('after-range', 'Cafe', 7100, day: 8, hour: 0),
+    ];
+    final settings = _sampleSavedFilters(defaultId: 'income');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    var exits = 0;
+    messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'SystemNavigator.pop') exits++;
+      return null;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+    );
+    messenger.setMockMethodCallHandler(
+      CointrailStore.channel,
+      (call) async => switch (call.method) {
+        'listValues' =>
+          call.arguments['prefix'] == 'settings/savedFilters'
+              ? [jsonEncode(settings.toJson())]
+              : <String>[],
+        'listTransactions' => transactions,
+        _ => throw StateError('Unexpected storage request: ${call.method}'),
+      },
+    );
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(CointrailStore.channel, null),
+    );
+
+    Future<void> tap(Finder finder) async {
+      await tester.tap(finder);
+      await tester.pumpAndSettle();
+    }
+
+    Future<void> openGroup(
+      String grouping,
+      String label, {
+      String? amount,
+    }) async {
+      await tap(_homeDestination('Analytics'));
+      await tap(find.byTooltip('Group by'));
+      await tap(find.widgetWithText(CheckedPopupMenuItem<void>, grouping));
+      final cardLabel = find.text(label);
+      await tap(
+        amount == null
+            ? cardLabel
+            : find.descendant(
+                of: find.ancestor(
+                  of: find.text(amount),
+                  matching: find.widgetWithText(Card, label),
+                ),
+                matching: cardLabel,
+              ),
+      );
+    }
+
+    final search = find.byType(TextField);
+    void expectTransactions({
+      required Set<String> hashes,
+      required String spends,
+      String query = '',
+      Set<TransactionCategory>? categories,
+      Set<PaymentMode>? paymentModes,
+    }) {
+      expect(_homeTitle('Transactions'), findsOneWidget);
+      expect(tester.widget<TextField>(search).controller!.text, query);
+      final filter = _transactionsView(tester).filter;
+      expect(filter.period, TransactionPeriod.dateRange);
+      expect(filter.dates!.start, DateTime(2026, 1, 5));
+      expect(filter.dates!.end, DateTime(2026, 1, 7));
+      expect(filter.savedFilterId, isNull);
+      expect(filter.options.direction, TransactionDirection.debit);
+      expect(filter.options.categories, categories);
+      expect(filter.options.paymentModes, paymentModes);
+      expect(
+        find.descendant(
+          of: find.widgetWithText(Card, 'Total Spends'),
+          matching: find.text(spends),
+        ),
+        findsOneWidget,
+      );
+      for (final transaction in transactions) {
+        final hash = transaction['hash']! as String;
+        expect(
+          find.byKey(ValueKey(hash)),
+          hashes.contains(hash) ? findsOneWidget : findsNothing,
+        );
+      }
+    }
+
+    await tester.pumpWidget(const MyApp());
+    await tester.pumpAndSettle();
+    expect(_transactionsView(tester).filter.savedFilterId, 'income');
+    await tester.enterText(search, 'previous query');
+    await tester.pumpAndSettle();
+
+    await tap(_homeDestination('Analytics'));
+    await tap(find.byTooltip('Filter by date').hitTestable());
+    await tap(find.widgetWithText(CheckedPopupMenuItem<void>, 'Date range'));
+    await tap(find.byTooltip('Switch to input'));
+    final dates = find.descendant(
+      of: find.byType(DateRangePickerDialog),
+      matching: search,
+    );
+    await tester.enterText(dates.first, '01/05/2026');
+    await tester.enterText(dates.last, '01/07/2026');
+    await tap(find.text('Apply'));
+
+    await openGroup('Category', 'Groceries');
+    expectTransactions(
+      hashes: {'first', 'last'},
+      spends: '37.00',
+      categories: {TransactionCategory.groceries},
+    );
+    await openGroup('Payment mode', 'UPI');
+    expectTransactions(
+      hashes: {'first', 'last', 'description-match'},
+      spends: '42.00',
+      paymentModes: {PaymentMode.upi},
+    );
+    await openGroup('Merchant', 'Cafe');
+    expectTransactions(
+      hashes: {'first', 'last'},
+      spends: '37.00',
+      query: 'Cafe',
+    );
+    await tester.enterText(search, 'cafe');
+    await tester.pumpAndSettle();
+    expectTransactions(
+      hashes: {'first', 'last', 'similar-name', 'description-match'},
+      spends: '70.00',
+      query: 'cafe',
+    );
+    await openGroup('Merchant', 'Not Available', amount: '13.00');
+    expectTransactions(
+      hashes: {'unavailable', 'blank'},
+      spends: '13.00',
+      query: 'Not Available',
+    );
+    await openGroup('Payment instrument', 'Blue card');
+    expectTransactions(
+      hashes: {'first', 'last'},
+      spends: '37.00',
+      query: 'Blue card',
+    );
+    await openGroup('Payment instrument', 'Not Available');
+    expectTransactions(
+      hashes: {'unavailable', 'blank'},
+      spends: '13.00',
+      query: 'Not Available',
+    );
+    await tap(find.byTooltip('Clear transaction search'));
+    expectTransactions(
+      hashes: {
+        'first',
+        'last',
+        'similar-name',
+        'description-match',
+        'unavailable',
+        'blank',
+        'literal-name',
+      },
+      spends: '91.00',
+    );
+
+    await openGroup('Merchant', 'Cafe');
+    expectTransactions(
+      hashes: {'first', 'last'},
+      spends: '37.00',
+      query: 'Cafe',
+    );
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+
+    expect(exits, 0);
+    expect(_homeTitle('Analytics'), findsOneWidget);
+    expect(find.text('Cafe'), findsOneWidget);
+    final analyticsDate = tester.widget<TransactionDateFilter>(
+      find.byType(TransactionDateFilter),
+    );
+    expect(analyticsDate.filter.dates!.start, DateTime(2026, 1, 5));
+    expect(analyticsDate.filter.dates!.end, DateTime(2026, 1, 7));
+    final resetFilter = _transactionsView(tester).filter;
+    expect(resetFilter.period, TransactionPeriod.currentMonth);
+    expect(resetFilter.dates, isNull);
+    expect(resetFilter.savedFilterId, settings.defaultId);
+    expect(resetFilter.options, settings.defaultFilter!.options);
+    expect(resetFilter.query, isEmpty);
+    expect(resetFilter.exactGroupSearch, isNull);
+
+    await tap(_homeDestination('Transactions'));
+    expect(_homeTitle('Transactions'), findsOneWidget);
+    expect(tester.widget<TextField>(search).controller!.text, isEmpty);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(exits, 1);
+  });
+
   testWidgets(
     'Restores tab scroll positions and scrolls the active list to top',
     (tester) async {

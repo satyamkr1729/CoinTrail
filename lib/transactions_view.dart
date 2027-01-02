@@ -23,6 +23,27 @@ enum TransactionPeriod {
   final String label;
 }
 
+enum TransactionSearchField {
+  merchant,
+  paymentInstrument;
+
+  (String?, String) groupFor(SavedTransaction transaction) {
+    final values = transaction.values;
+    final value = switch (this) {
+      merchant =>
+        values.merchant == RuleValues.unavailableMerchant
+            ? null
+            : values.merchant,
+      paymentInstrument => values.instrument,
+    };
+    final label = value?.trim();
+    if (label == null || label.isEmpty) {
+      return (null, RuleValues.unavailableMerchantDisplayName);
+    }
+    return (label.toLowerCase(), label);
+  }
+}
+
 @immutable
 class TransactionFilter {
   const TransactionFilter({
@@ -30,6 +51,7 @@ class TransactionFilter {
     this.dates,
     this.options = const TransactionFilterOptions(),
     this.query = '',
+    this.exactGroupSearch,
     this.savedFilterId,
   }) : assert((period == TransactionPeriod.dateRange) == (dates != null));
 
@@ -37,6 +59,9 @@ class TransactionFilter {
   final DateTimeRange? dates;
   final TransactionFilterOptions options;
   final String query;
+
+  /// The analytics group to search for while [query] shows its display label.
+  final ({TransactionSearchField field, String? key})? exactGroupSearch;
 
   /// The saved filter that [options] came from, until they are changed by hand.
   final String? savedFilterId;
@@ -49,6 +74,7 @@ class TransactionFilter {
     dates: dates,
     options: options,
     query: query,
+    exactGroupSearch: exactGroupSearch,
     savedFilterId: savedFilterId,
   );
 
@@ -60,6 +86,7 @@ class TransactionFilter {
     dates: dates,
     options: options,
     query: query,
+    exactGroupSearch: exactGroupSearch,
     savedFilterId: savedFilterId,
   );
 
@@ -106,6 +133,7 @@ class TransactionFilter {
     final direction = options.direction;
     final categories = options.categories;
     final paymentModes = options.paymentModes;
+    final exactGroup = exactGroupSearch;
     final unavailable = RuleValues.unavailableMerchantDisplayName.toLowerCase();
     return (transaction) {
       if (direction != null && direction != transaction.direction ||
@@ -113,6 +141,9 @@ class TransactionFilter {
           paymentModes != null &&
               !paymentModes.contains(transaction.paymentMode)) {
         return false;
+      }
+      if (exactGroup != null) {
+        return exactGroup.field.groupFor(transaction).$1 == exactGroup.key;
       }
       if (text.isEmpty) return true;
       final merchant = transaction.values.merchant;
@@ -141,7 +172,7 @@ class _TransactionResults {
   _TransactionResults(this.filter, this.today, this.ordered) {
     final range = filter.dateBounds(today);
     final text = filter.query.trim().toLowerCase();
-    searchActive = text.isNotEmpty;
+    searchActive = text.isNotEmpty || filter.exactGroupSearch != null;
     final matches = filter._matcher(text);
     var credit = BigInt.zero;
     var debit = BigInt.zero;
@@ -245,6 +276,7 @@ class TransactionsView extends StatefulWidget {
     this.savedFilters = const [],
     this.onAddTransaction,
     this.onConnectMailbox,
+    this.onBackFromDrilldown,
     this.addState,
     this.busy = false,
     this.active = true,
@@ -262,6 +294,7 @@ class TransactionsView extends StatefulWidget {
   final Future<bool> Function(List<SavedTransaction>) onDeleteTransactions;
   final List<SavedFilter> savedFilters;
   final VoidCallback? onConnectMailbox;
+  final VoidCallback? onBackFromDrilldown;
   final ValueNotifier<TransactionAddState>? addState;
   final bool busy;
   final bool active;
@@ -293,7 +326,15 @@ class _TransactionsViewState extends State<TransactionsView> {
   @override
   void didUpdateWidget(covariant TransactionsView oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (widget.filter != oldWidget.filter) _selected.clear();
+    if (widget.filter == oldWidget.filter) return;
+    _selected.clear();
+    final query = widget.filter.query;
+    if (_search.text != query) {
+      _search.value = TextEditingValue(
+        text: query,
+        selection: TextSelection.collapsed(offset: query.length),
+      );
+    }
   }
 
   @override
@@ -383,6 +424,10 @@ class _TransactionsViewState extends State<TransactionsView> {
       return;
     }
     if (_busy) return;
+    if (_selected.isEmpty) {
+      widget.onBackFromDrilldown?.call();
+      return;
+    }
     AppLog.debug('transactions.selection_cleared_by_back', {
       'selected': _selected.length,
     });
@@ -547,7 +592,11 @@ class _TransactionsViewState extends State<TransactionsView> {
     }
 
     return PopScope(
-      canPop: !widget.active || (!selecting && !_actingOnSelection),
+      canPop:
+          !widget.active ||
+          (!selecting &&
+              !_actingOnSelection &&
+              widget.onBackFromDrilldown == null),
       onPopInvokedWithResult: widget.active ? _handleBack : null,
       child: LayoutBuilder(
         builder: (context, constraints) => Column(

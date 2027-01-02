@@ -52,6 +52,8 @@ Future<void> _pump(
   List<SavedTransaction> transactions, {
   DateTime? now,
   String? storageError,
+  bool active = true,
+  ValueChanged<TransactionFilter>? onOpenTransactions,
 }) async {
   await tester.pumpWidget(
     MaterialApp(
@@ -59,7 +61,8 @@ Future<void> _pump(
         body: AnalyticsView(
           transactions: transactions,
           scrollController: controller,
-          active: true,
+          active: active,
+          onOpenTransactions: onOpenTransactions ?? (_) {},
           now: now ?? _now,
           storageError: storageError,
         ),
@@ -82,6 +85,33 @@ Future<void> _chooseGrouping(WidgetTester tester, String next) async {
 Future<void> _choosePeriod(WidgetTester tester, String period) async {
   await _tap(tester, find.byTooltip('Filter by date'));
   await _tap(tester, find.widgetWithText(CheckedPopupMenuItem<void>, period));
+}
+
+Finder _cardFor(String label) =>
+    find.ancestor(of: find.text(label), matching: find.byType(Card));
+
+Finder _cardText(String label, String text) =>
+    find.descendant(of: _cardFor(label), matching: find.text(text));
+
+void _expectShare(
+  WidgetTester tester,
+  String label,
+  String percentage,
+  double value,
+) {
+  expect(_cardText(label, percentage), findsOneWidget);
+  final bar = tester.widget<LinearProgressIndicator>(
+    find.descendant(
+      of: _cardFor(label),
+      matching: find.byType(LinearProgressIndicator),
+    ),
+  );
+  expect(bar.value, closeTo(value, 1e-9));
+}
+
+Future<void> _swipe(WidgetTester tester, String label, double dx) async {
+  await tester.drag(find.text(label), Offset(dx, 0));
+  await tester.pumpAndSettle();
 }
 
 void main() {
@@ -199,6 +229,12 @@ void main() {
       lessThan(tester.getTopLeft(find.text('Shopping')).dy),
     );
 
+    await _tap(tester, find.byTooltip('Collapse Groceries'));
+    expect(_cardText('Total expenses', '50.00'), findsOneWidget);
+    _expectShare(tester, 'Shopping', '50.0%', 0.5);
+    expect(find.text('Transportation'), findsNothing);
+    await _tap(tester, find.byTooltip('Restore Groceries'));
+
     await _tap(tester, find.text('Show more'));
     expect(find.text('Transportation'), findsOneWidget);
     expect(find.text('3.0%'), findsOneWidget);
@@ -209,6 +245,124 @@ void main() {
     expect(find.text('Show more'), findsOneWidget);
     expect(find.text('100.00'), findsOneWidget);
     expect(find.text('Transit'), findsNothing);
+  });
+
+  testWidgets('Restores compact cards by tap or right swipe', (tester) async {
+    final controller = _configureView(tester);
+    final opened = <TransactionFilter>[];
+    await _pump(tester, controller, [
+      _transaction('Market', 9000, category: TransactionCategory.groceries),
+      _transaction('Shop', 3000, category: TransactionCategory.shopping),
+    ], onOpenTransactions: opened.add);
+
+    const groceries = 'Groceries';
+    final collapse = find.byTooltip('Collapse Groceries');
+    final restore = find.byTooltip('Restore Groceries');
+    final expanded = tester.getRect(_cardFor(groceries));
+    expect(tester.getCenter(collapse).dx, greaterThan(expanded.center.dx));
+    _expectShare(tester, 'Shopping', '25.0%', 0.25);
+
+    await _swipe(tester, groceries, 400);
+    expect(_cardText('Total expenses', '120.00'), findsOneWidget);
+    expect(collapse, findsOneWidget);
+
+    await _swipe(tester, groceries, -400);
+    final compact = tester.getRect(_cardFor(groceries));
+    expect(compact.top, expanded.top);
+    expect(compact.height, lessThan(expanded.height));
+    expect(tester.getCenter(restore).dx, lessThan(compact.center.dx));
+    expect(_cardText(groceries, '90.00'), findsNothing);
+    expect(_cardText('Total expenses', '30.00'), findsOneWidget);
+    _expectShare(tester, 'Shopping', '100.0%', 1);
+    expect(opened, isEmpty);
+
+    await _tap(tester, find.text(groceries));
+    expect(_cardText('Total expenses', '120.00'), findsOneWidget);
+    _expectShare(tester, groceries, '75.0%', 0.75);
+    _expectShare(tester, 'Shopping', '25.0%', 0.25);
+    expect(opened, isEmpty);
+
+    await _tap(tester, collapse);
+    await _swipe(tester, groceries, -400);
+    expect(restore, findsOneWidget);
+    await _swipe(tester, groceries, 400);
+    expect(_cardText('Total expenses', '120.00'), findsOneWidget);
+    _expectShare(tester, groceries, '75.0%', 0.75);
+    expect(opened, isEmpty);
+
+    await _tap(tester, find.text(groceries));
+    expect(opened, hasLength(1));
+  });
+
+  testWidgets(
+    'Shows zero when all groups are collapsed and restores by marker',
+    (tester) async {
+      final controller = _configureView(tester);
+      await _pump(tester, controller, [
+        _transaction('Market', 9000, category: TransactionCategory.groceries),
+        _transaction('Shop', 3000, category: TransactionCategory.shopping),
+      ]);
+
+      await _tap(tester, find.byTooltip('Collapse Groceries'));
+      await _tap(tester, find.byTooltip('Collapse Shopping'));
+      expect(_cardText('Total expenses', '0.00'), findsOneWidget);
+      expect(find.text('Groceries'), findsOneWidget);
+      expect(find.text('Shopping'), findsOneWidget);
+      expect(find.byType(LinearProgressIndicator), findsNothing);
+
+      await _tap(tester, find.byTooltip('Restore Shopping'));
+      expect(find.byTooltip('Restore Groceries'), findsOneWidget);
+      expect(_cardText('Total expenses', '30.00'), findsOneWidget);
+      _expectShare(tester, 'Shopping', '100.0%', 1);
+    },
+  );
+
+  testWidgets('Preserves collapse through refresh and resets it with scope', (
+    tester,
+  ) async {
+    final controller = _configureView(tester);
+    final unavailable = _transaction(RuleValues.unavailableMerchant, 9000);
+    final oldUnavailable = _transaction(
+      RuleValues.unavailableMerchant,
+      2500,
+      date: DateTime(2025, 12, 22),
+    );
+    final shop = _transaction('Shop', 3000);
+    final transactions = [unavailable, oldUnavailable, shop];
+    await _pump(tester, controller, transactions);
+    await _chooseGrouping(tester, 'Merchant');
+
+    final collapse = find.byTooltip('Collapse Not Available');
+    final restore = find.byTooltip('Restore Not Available');
+    await _tap(tester, collapse);
+    await _pump(tester, controller, transactions, active: false);
+    final updated = [
+      unavailable.copyWith(
+        values: const RuleValues(
+          amountMinor: 10500,
+          merchant: RuleValues.unavailableMerchant,
+        ),
+      ),
+      oldUnavailable,
+      shop,
+    ];
+    await _pump(tester, controller, updated);
+    expect(restore, findsOneWidget);
+    expect(_cardText('Total expenses', '30.00'), findsOneWidget);
+    await _tap(tester, restore);
+    expect(_cardText('Total expenses', '135.00'), findsOneWidget);
+
+    await _tap(tester, collapse);
+    await _chooseGrouping(tester, 'Category');
+    await _chooseGrouping(tester, 'Merchant');
+    expect(collapse, findsOneWidget);
+    expect(_cardText('Total expenses', '135.00'), findsOneWidget);
+
+    await _tap(tester, collapse);
+    await _choosePeriod(tester, 'Last month');
+    expect(collapse, findsOneWidget);
+    expect(_cardText('Total expenses', '25.00'), findsOneWidget);
+    _expectShare(tester, 'Not Available', '100.0%', 1);
   });
 
   testWidgets('Groups by merchant, payment mode, and payment instrument', (
