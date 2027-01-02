@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:typed_data';
 import 'dart:ui' show PointerDeviceKind;
 
+import 'package:cointrail/floating_actions.dart';
 import 'package:cointrail/imap.dart';
 import 'package:cointrail/mail_sync.dart';
 import 'package:cointrail/mailbox.dart';
@@ -1181,7 +1182,7 @@ void main() {
     expect(find.text('Capture transactions'), findsNothing);
   });
 
-  testWidgets('Floats Add above the full-width home navigation', (
+  testWidgets('Floats the full-width home navigation over both tabs', (
     tester,
   ) async {
     tester.view
@@ -1190,26 +1191,37 @@ void main() {
     addTearDown(tester.view.reset);
     final messenger =
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final now = DateTime.now();
+    final date = DateTime(now.year, now.month, 1, 12);
+    const categories = [
+      'shopping',
+      'groceries',
+      'food_and_dining',
+      'transportation',
+      'fuel',
+      'rent',
+    ];
     messenger.setMockMethodCallHandler(
       CointrailStore.channel,
       (call) async => switch (call.method) {
         'listValues' => <String>[],
         'listTransactions' => [
-          {
-            'hash': 'manual:bookshop',
-            'merchant': 'Bookshop',
-            'amountMinor': 100,
-            'occurredAtUtcUs': DateTime.now().microsecondsSinceEpoch,
-            'direction': 'debit',
-            'paymentMode': 'cash',
-            'category': 'shopping',
-            'description': '',
-            'captureMetadata': jsonEncode({
-              'subject': '',
-              'sender': '',
-              'ruleName': '',
-            }),
-          },
+          for (var index = 0; index < 10; index++)
+            {
+              'hash': 'manual:shop-$index',
+              'merchant': index == 0 ? 'Bookshop' : 'Shop $index',
+              'amountMinor': 100,
+              'occurredAtUtcUs': date.microsecondsSinceEpoch - index,
+              'direction': 'debit',
+              'paymentMode': 'cash',
+              'category': categories[index % categories.length],
+              'description': '',
+              'captureMetadata': jsonEncode({
+                'subject': '',
+                'sender': '',
+                'ruleName': '',
+              }),
+            },
         ],
         _ => throw StateError('Unexpected storage request: ${call.method}'),
       },
@@ -1222,6 +1234,7 @@ void main() {
     await tester.pumpAndSettle();
     final pill = find.byType(NavigationBar);
     final add = find.byType(FloatingActionButton);
+    final list = find.byType(CustomScrollView);
     void expectSelectedColors(String label) {
       final colors = Theme.of(tester.element(pill)).colorScheme;
       final bar = tester.widget<NavigationBar>(pill);
@@ -1232,7 +1245,25 @@ void main() {
       expect((selected.selectedIcon as Icon).color, colors.onPrimary);
     }
 
+    ScrollPosition scrollPosition() => tester
+        .state<ScrollableState>(
+          find.descendant(of: list, matching: find.byType(Scrollable)).first,
+        )
+        .position;
+
     expectSelectedColors('Transactions');
+    expect(
+      find.ancestor(
+        of: pill,
+        matching: find.byWidgetPredicate(
+          (widget) =>
+              widget is Material &&
+              widget.shape is StadiumBorder &&
+              widget.elevation == 6,
+        ),
+      ),
+      findsOneWidget,
+    );
     expect(tester.widget<FloatingActionButton>(add).tooltip, 'Add transaction');
     final addBeforeInset = tester.getRect(add);
     final pillBeforeInset = tester.getRect(pill);
@@ -1251,6 +1282,7 @@ void main() {
     expect(addRect.bottom, addBeforeInset.bottom - 24);
     expect(addRect.bottom, lessThan(transactionsPill.top));
     expect(addRect.right, transactionsPill.right);
+    expect(tester.getRect(list).bottom, greaterThan(transactionsPill.bottom));
 
     tester.view.physicalSize = const Size(1200, 730);
     await tester.pumpAndSettle();
@@ -1273,6 +1305,7 @@ void main() {
       ..viewInsets = const FakeViewPadding(bottom: 330);
     await tester.pumpAndSettle();
     expect(tester.getRect(search).bottom, lessThan(400));
+    expect(tester.getRect(list).bottom, lessThanOrEqualTo(400));
     expect(tester.takeException(), isNull);
     FocusManager.instance.primaryFocus?.unfocus();
     tester.view
@@ -1295,11 +1328,26 @@ void main() {
     messengerState.hideCurrentSnackBar();
     await tester.pumpAndSettle();
 
-    final list = find.byType(CustomScrollView);
+    final transactionsScroll = scrollPosition();
+    expect(transactionsScroll.maxScrollExtent, greaterThan(0));
+    transactionsScroll.jumpTo(transactionsScroll.maxScrollExtent);
+    await tester.pumpAndSettle();
+    expect(
+      tester.getRect(find.byKey(const ValueKey('manual:shop-9'))).bottom,
+      lessThan(addRect.top),
+    );
+    expect(tester.getRect(pill), transactionsPill);
+    transactionsScroll.jumpTo(0);
+    await tester.pumpAndSettle();
+
     final listBottom = tester.getRect(list).bottom;
     await tester.longPress(find.text('Bookshop'));
     await tester.pumpAndSettle();
     expect(find.byTooltip('Cancel'), findsOneWidget);
+    expect(
+      tester.getRect(find.byType(FloatingActionPill)).bottom,
+      lessThanOrEqualTo(transactionsPill.top - 8),
+    );
     expect(add, findsNothing);
     expect(tester.getRect(pill), transactionsPill);
     expect(tester.getRect(list).bottom, listBottom);
@@ -1309,6 +1357,15 @@ void main() {
     expect(_homeTitle('Analytics'), findsOneWidget);
     expectSelectedColors('Analytics');
     expect(add, findsNothing);
+    expect(tester.getRect(list).bottom, greaterThan(transactionsPill.bottom));
+    final analyticsScroll = scrollPosition();
+    expect(analyticsScroll.maxScrollExtent, greaterThan(0));
+    analyticsScroll.jumpTo(analyticsScroll.maxScrollExtent);
+    await tester.pumpAndSettle();
+    expect(
+      tester.getRect(find.widgetWithText(TextButton, 'Show more')).bottom,
+      lessThan(transactionsPill.top),
+    );
     expect(tester.getRect(pill), transactionsPill);
   });
 

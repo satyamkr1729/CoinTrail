@@ -407,7 +407,9 @@ class _AnalyticsViewState extends State<AnalyticsView> {
               ),
             ),
           ),
-        const SliverToBoxAdapter(child: SizedBox(height: 20)),
+        SliverToBoxAdapter(
+          child: SizedBox(height: MediaQuery.paddingOf(context).bottom + 20),
+        ),
       ],
     );
   }

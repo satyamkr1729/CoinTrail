@@ -93,6 +93,9 @@ Finder _cardFor(String label) =>
 Finder _cardText(String label, String text) =>
     find.descendant(of: _cardFor(label), matching: find.text(text));
 
+Finder _pillIcon(Finder pill, IconData icon) =>
+    find.descendant(of: pill, matching: find.byIcon(icon));
+
 void _expectShare(
   WidgetTester tester,
   String label,
@@ -136,23 +139,29 @@ void main() {
           .outlined,
       isFalse,
     );
-    Finder icon(IconData data) =>
-        find.descendant(of: grouping, matching: find.byIcon(data));
-    final arrow = find.descendant(
-      of: grouping,
-      matching: find.byIcon(Icons.arrow_drop_down),
-    );
-    expect(
-      tester.getCenter(icon(Icons.category_outlined)).dx,
-      lessThan(tester.getCenter(arrow).dx),
-    );
+    final colors = Theme.of(tester.element(grouping)).colorScheme;
+    final calendar = _pillIcon(date, Icons.calendar_month_outlined);
+    final category = _pillIcon(grouping, Icons.category_outlined);
+    final arrow = _pillIcon(grouping, Icons.arrow_drop_down);
+    expect(tester.getCenter(category).dx, lessThan(tester.getCenter(arrow).dx));
+    for (final icon in [calendar, category]) {
+      expect(tester.widget<Icon>(icon).color, colors.primary);
+    }
+    for (final icon in [_pillIcon(date, Icons.arrow_drop_down), arrow]) {
+      expect(tester.widget<Icon>(icon).color, colors.onSurface);
+    }
 
-    await _chooseGrouping(tester, 'Merchant');
-    expect(icon(Icons.storefront_outlined), findsOneWidget);
-    await _chooseGrouping(tester, 'Payment mode');
-    expect(icon(Icons.payments_outlined), findsOneWidget);
-    await _chooseGrouping(tester, 'Payment instrument');
-    expect(icon(Icons.credit_card_outlined), findsOneWidget);
+    for (final (label, icon) in [
+      ('Merchant', Icons.storefront_outlined),
+      ('Payment mode', Icons.payments_outlined),
+      ('Payment instrument', Icons.credit_card_outlined),
+    ]) {
+      await _chooseGrouping(tester, label);
+      expect(
+        tester.widget<Icon>(_pillIcon(grouping, icon)).color,
+        colors.primary,
+      );
+    }
     final selection = find.descendant(
       of: grouping,
       matching: find.text('Payment instrument'),
@@ -508,5 +517,16 @@ void main() {
     await _pump(tester, controller, [], storageError: storageError);
     expect(find.text(storageError), findsOneWidget);
     expect(find.text('No expenses for this period.'), findsNothing);
+    final date = find.byTooltip('Filter by date');
+    final grouping = find.byTooltip('Group by');
+    final theme = Theme.of(tester.element(date));
+    for (final icon in [
+      _pillIcon(date, Icons.calendar_month_outlined),
+      _pillIcon(grouping, Icons.category_outlined),
+      _pillIcon(date, Icons.arrow_drop_down),
+      _pillIcon(grouping, Icons.arrow_drop_down),
+    ]) {
+      expect(tester.widget<Icon>(icon).color, theme.disabledColor);
+    }
   });
 }

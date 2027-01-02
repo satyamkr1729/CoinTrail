@@ -2023,13 +2023,15 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
 
   void _selectHomeDestination(
     int index, {
+    required String source,
     TransactionFilter? transactionFilter,
   }) {
     final destination = _HomeDestination.values[index];
     if (destination == _homeDestination && transactionFilter == null) return;
+    final fields = {'destination': destination.name, 'source': source};
     AppLog.debug('navigation.home_destination_requested', {
       'previous': _homeDestination.name,
-      'destination': destination.name,
+      ...fields,
     });
     FocusManager.instance.primaryFocus?.unfocus();
     setState(() {
@@ -2040,9 +2042,20 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
       if (transactionFilter != null) _transactionFilter = transactionFilter;
       if (destination == _HomeDestination.analytics) _hasOpenedAnalytics = true;
     });
-    AppLog.info('navigation.home_destination_changed', {
-      'destination': destination.name,
-    });
+    AppLog.info('navigation.home_destination_changed', fields);
+  }
+
+  void _onHomeDestinationSelected(int index) {
+    const source = 'bottom_navigation';
+    try {
+      _selectHomeDestination(index, source: source);
+    } catch (error, stack) {
+      AppLog.error('navigation.home_destination_failed', error, stack, {
+        'destinationIndex': index,
+        'source': source,
+      });
+      _notice('Couldn’t switch tabs. Try again.', error: true);
+    }
   }
 
   void _returnToAnalytics() {
@@ -2052,6 +2065,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     try {
       _selectHomeDestination(
         _HomeDestination.analytics.index,
+        source: 'analytics_drilldown_back',
         transactionFilter: const TransactionFilter().withSavedFilter(
           defaultFilter,
         ),
@@ -2064,7 +2078,6 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   }
 
   Widget _homeFooter() {
-    const navigationHeight = 48.0;
     final scheme = Theme.of(context).colorScheme;
     return SafeArea(
       top: false,
@@ -2073,16 +2086,19 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: _homeContentMaxWidth),
           child: Padding(
-            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-            child: ClipRRect(
-              borderRadius: BorderRadius.circular(navigationHeight / 2),
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+            child: Material(
+              color: scheme.surfaceContainerHigh,
+              elevation: 6,
+              shape: const StadiumBorder(),
+              clipBehavior: Clip.antiAlias,
               child: NavigationBar(
-                height: navigationHeight,
-                backgroundColor: scheme.surfaceContainerHigh,
+                height: 48,
+                backgroundColor: Colors.transparent,
                 indicatorColor: scheme.primary,
                 elevation: 0,
                 selectedIndex: _homeDestination.index,
-                onDestinationSelected: _selectHomeDestination,
+                onDestinationSelected: _onHomeDestinationSelected,
                 labelBehavior: NavigationDestinationLabelBehavior.alwaysHide,
                 destinations: [
                   for (final destination in _HomeDestination.values)
@@ -2112,6 +2128,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
       valueListenable: _transactionAddState,
       builder: (context, addState, body) => Scaffold(
         key: _contentScaffoldKey,
+        extendBody: true,
         drawer: menuAvailable
             ? Drawer(
                 semanticLabel: 'App menu',
@@ -2214,6 +2231,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
                               onOpenTransactions: (filter) =>
                                   _selectHomeDestination(
                                     _HomeDestination.transactions.index,
+                                    source: 'analytics_drilldown',
                                     transactionFilter: filter,
                                   ),
                             ),

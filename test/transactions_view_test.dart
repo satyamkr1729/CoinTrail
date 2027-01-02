@@ -1783,13 +1783,59 @@ void main() {
     });
   }
 
-  testWidgets('Disables the saved filters while busy', (tester) async {
-    for (final busy in [true, false]) {
-      await _pumpView(tester, [], savedFilters: [_groceries], busy: busy);
-      await _tap(tester, _savedFilterPill);
-      expect(_menuItems, busy ? findsNothing : findsNWidgets(2));
-    }
-  });
+  for (final brightness in Brightness.values) {
+    testWidgets('Styles filter icons by state in ${brightness.name} mode', (
+      tester,
+    ) async {
+      for (final (busy, active) in [
+        (true, true),
+        (false, true),
+        (false, false),
+      ]) {
+        await _pumpView(
+          tester,
+          [],
+          filter: const TransactionFilter().withSavedFilter(
+            active ? _groceries : null,
+          ),
+          savedFilters: [_groceries],
+          brightness: brightness,
+          busy: busy,
+        );
+        final theme = Theme.of(tester.element(find.byType(TransactionsView)));
+        final colors = theme.colorScheme;
+        for (final (pill, leading) in [
+          (_datePill, Icons.calendar_month_outlined),
+          (_savedFilterPill, Icons.bookmark_outline),
+        ]) {
+          Color? iconColor(IconData icon) => tester
+              .widget<Icon>(
+                find.descendant(of: pill, matching: find.byIcon(icon)),
+              )
+              .color;
+          expect(
+            iconColor(leading),
+            busy ? theme.disabledColor : colors.primary,
+          );
+          expect(
+            iconColor(Icons.arrow_drop_down),
+            busy ? theme.disabledColor : colors.onSurface,
+          );
+        }
+        final funnel = find.descendant(
+          of: _openFilters,
+          matching: find.byIcon(active ? Icons.filter_alt : Icons.filter_list),
+        );
+        expect(
+          tester.widget<Icon>(funnel).color,
+          active && !busy ? colors.primary : null,
+        );
+        await _tap(tester, _savedFilterPill);
+        expect(_menuItems, busy ? findsNothing : findsNWidgets(2));
+        if (!busy) await _goBack(tester);
+      }
+    });
+  }
 
   testWidgets('Logs saved filter choices and failures without names', (
     tester,

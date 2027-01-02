@@ -619,7 +619,12 @@ class _TransactionsViewState extends State<TransactionsView> {
                     tooltip: 'Filter transactions',
                     isSelected: widget.filter.options.isActive,
                     icon: const Icon(Icons.filter_list),
-                    selectedIcon: const Icon(Icons.filter_alt),
+                    selectedIcon: Icon(
+                      Icons.filter_alt,
+                      color: _busy
+                          ? null
+                          : Theme.of(context).colorScheme.primary,
+                    ),
                     onPressed: _busy ? null : _openFilters,
                   ),
                 ),
@@ -971,7 +976,7 @@ class FilterPill extends StatelessWidget {
             : null,
         child: Row(
           children: [
-            Icon(icon, size: 20, color: foreground),
+            Icon(icon, size: 20, color: enabled ? colors.primary : foreground),
             const SizedBox(width: 8),
             Expanded(
               child: Text(
