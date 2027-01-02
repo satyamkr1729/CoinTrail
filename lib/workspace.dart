@@ -659,6 +659,22 @@ class MailWorkspace {
     required CategoryMatch categoryMatch,
     Future<void> Function(SavedTransaction transaction)? onTransactionSaved,
   }) async {
+    final sentAt = message.header.date;
+    final date = resolveTransactionTimestamp(
+      sentAt: sentAt ?? DateTime.now(),
+      sentOffsetMinutes: message.header.sentOffsetMinutes,
+      date: values.transactionDate,
+      time: values.transactionTime,
+    );
+    final logFields = {
+      'ruleId': rule.id,
+      'dateCaptured': values.transactionDate != null,
+      'timeCaptured': values.transactionTime != null,
+    };
+    AppLog.debug('transaction.timestamp_resolved', {
+      ...logFields,
+      'sentDateAvailable': sentAt != null,
+    });
     final transaction = SavedTransaction(
       hash: message.hash,
       subject: message.header.subject,
@@ -667,18 +683,14 @@ class MailWorkspace {
       ruleId: rule.id,
       emailBody: message.body,
       values: values,
-      date: resolveTransactionTimestamp(
-        sentAt: message.header.date ?? DateTime.now(),
-        sentOffsetMinutes: message.header.sentOffsetMinutes,
-        date: values.transactionDate,
-        time: values.transactionTime,
-      ),
+      date: date,
       direction: rule.direction,
       paymentMode: rule.paymentMode,
       category: categoryMatch.category,
       description: values.description ?? '',
     );
     final inserted = await store.saveTransaction(transaction);
+    if (inserted) AppLog.info('transaction.match_saved', logFields);
     if (inserted && onTransactionSaved != null) {
       try {
         await onTransactionSaved(transaction);
@@ -1158,6 +1170,8 @@ class MailWorkspace {
         AppLog.error('capture.transaction_save_failed', error, stack, {
           'ruleId': rule.id,
           'merchantSource': rule.merchantSource,
+          'dateCaptured': match.values.transactionDate != null,
+          'timeCaptured': match.values.transactionTime != null,
           'hasDescription': match.values.description != null,
           ...match.categoryMatch.logFields,
         });

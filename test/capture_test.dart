@@ -335,12 +335,22 @@ void main() {
     expect(progress.last.saved, 1);
     expect(progress.last.skipped, 99);
     final first = store.saved.values.single;
-    expect(first.date, DateTime.utc(2026, 11, 29, 13));
+    expect(first.date, DateTime(2026, 11, 29).toUtc());
     expect(first.values.amountMinor, 128015);
     expect(first.direction, TransactionDirection.debit);
     expect(first.category, TransactionCategory.shopping);
     expect(first.paymentMode, PaymentMode.creditCard);
     expect(first.description, 'Private note');
+    expect(
+      logs,
+      anyElement(startsWith('Cointrail DEBUG transaction.timestamp_resolved ')),
+    );
+    expect(
+      logs.where(
+        (line) => line.startsWith('Cointrail INFO transaction.match_saved '),
+      ),
+      hasLength(1),
+    );
     final failed = _captureEntries(logs, 'message_outcome').last;
     expect(failed, containsPair('outcome', 'failed'));
     expect(failed, containsPair('reason', 'save_failed'));
@@ -350,7 +360,11 @@ void main() {
         (line) =>
             line.startsWith('Cointrail ERROR capture.transaction_save_failed '),
       ),
-      contains('"hasDescription":true'),
+      allOf(
+        contains('"dateCaptured":true'),
+        contains('"timeCaptured":false'),
+        contains('"hasDescription":true'),
+      ),
     );
     expect(logs.join('\n'), isNot(contains('Private note')));
 

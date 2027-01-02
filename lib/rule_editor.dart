@@ -963,6 +963,8 @@ class _RulePreviewPageState extends State<_RulePreviewPage> {
         'ruleId': rule.id,
         'ruleName': rule.name,
         'merchantSource': rule.merchantSource,
+        'dateCaptured': values.transactionDate != null,
+        'timeCaptured': values.transactionTime != null,
         'hasDescription': values.description != null,
       });
       if (mounted) {

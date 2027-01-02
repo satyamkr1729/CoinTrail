@@ -597,7 +597,7 @@ void main() {
     }
   });
 
-  test('Saves captured timestamps and independently falls back to sent time', () async {
+  test('Saves captured timestamps with date and time defaults', () async {
     const body =
         'Card payment\nAmount: 280\nMerchant: Northstar Coffee\n'
         'Transaction date: 25/12/2026\nTransaction time: 6:40 PM\nReceipt ends.';
@@ -641,7 +641,19 @@ void main() {
         body.replaceFirst('Transaction time: 6:40 PM\n', ''),
         '25/12/2026',
         null,
-        DateTime.utc(2026, 12, 24, 18, 45, 23),
+        DateTime(2026, 12, 25).toUtc(),
+      ),
+      (
+        body.replaceFirst('Transaction time: 6:40 PM', 'Transaction time:'),
+        '25/12/2026',
+        null,
+        DateTime(2026, 12, 25).toUtc(),
+      ),
+      (
+        body.replaceFirst('6:40 PM', '12:60'),
+        '25/12/2026',
+        '12:60',
+        DateTime(2026, 12, 25).toUtc(),
       ),
       (
         body.replaceFirst(
@@ -681,7 +693,7 @@ void main() {
         ),
       );
       final saved = store.saved!;
-      expect(saved.date, expected);
+      expect(saved.date, expected, reason: candidate);
       expect(saved.values.transactionDate, date);
       expect(saved.values.transactionTime, time);
       expect(saved.ruleId, restored.id);

@@ -17,15 +17,19 @@ void main() {
     );
   });
 
-  test('a date alone uses the email wall clock at its original offset', () {
-    expect(
-      resolveTransactionTimestamp(
-        sentAt: sentAt,
-        sentOffsetMinutes: 330,
-        date: '2026-12-27',
-      ),
-      DateTime.utc(2026, 12, 26, 20, 15, 45, 231, 17),
-    );
+  test('a valid date without a valid time uses device-local midnight', () {
+    for (final time in [null, '  ', '12:60']) {
+      expect(
+        resolveTransactionTimestamp(
+          sentAt: sentAt,
+          sentOffsetMinutes: 330,
+          date: '2026-12-27',
+          time: time,
+        ),
+        DateTime(2026, 12, 27).toUtc(),
+        reason: 'Captured time: $time',
+      );
+    }
   });
 
   test('a time alone uses the email date and the device time zone', () {
@@ -65,22 +69,15 @@ void main() {
     }
   });
 
-  test('valid fields survive an invalid value in another field', () {
+  test('a valid time with an invalid date uses the email date', () {
     expect(
       resolveTransactionTimestamp(
         sentAt: sentAt,
+        sentOffsetMinutes: 330,
         date: '29/02/2026',
         time: '18:04',
       ),
-      DateTime(2026, 12, 25, 18, 4).toUtc(),
-    );
-    expect(
-      resolveTransactionTimestamp(
-        sentAt: sentAt,
-        date: '29/02/2024',
-        time: '12:60',
-      ),
-      DateTime.utc(2024, 2, 29, 20, 15, 45, 231, 17),
+      DateTime(2026, 12, 26, 18, 4).toUtc(),
     );
   });
 

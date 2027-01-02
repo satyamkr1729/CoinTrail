@@ -10,7 +10,7 @@ Standalone Flutter test app for turning bank and wallet emails into structured t
 
 Search **Email rules** by name to find a rule. Use **Edit** on a rule to open its stored email and change its labels or ignored text.
 
-**Transaction date** and **Transaction time** are optional labels. An invalid selection shows a warning on its label and uses the corresponding part of the email's sent timestamp when saving a transaction. Cointrail reads ambiguous numeric dates as day-first. A valid transaction time uses its explicit offset when supplied and the device's time zone otherwise.
+**Transaction date** and **Transaction time** are optional labels. An invalid selection shows a warning on its label. A valid transaction date with a missing or invalid time saves at midnight in the device's time zone. A valid time with a missing or invalid date uses the email's sent calendar date in its original offset. If both values are missing or invalid, Cointrail uses the email's sent timestamp. Cointrail reads ambiguous numeric dates as day-first. A valid transaction time uses its explicit offset when supplied and the device's time zone otherwise.
 
 ## Scan mailboxes and view transactions
 
