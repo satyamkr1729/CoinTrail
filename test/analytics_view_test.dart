@@ -1,3 +1,6 @@
+import 'dart:math' as math;
+import 'dart:ui' show Tristate;
+
 import 'package:cointrail/analytics_view.dart';
 import 'package:cointrail/payment_mode.dart';
 import 'package:cointrail/rules.dart';
@@ -8,6 +11,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
 final _now = DateTime(2026, 1, 15);
+final _pie = find.byKey(const ValueKey('analytics-expense-pie'));
 
 SavedTransaction _transaction(
   String merchant,
@@ -53,10 +57,12 @@ Future<void> _pump(
   DateTime? now,
   String? storageError,
   bool active = true,
+  ThemeData? theme,
   ValueChanged<TransactionFilter>? onOpenTransactions,
 }) async {
   await tester.pumpWidget(
     MaterialApp(
+      theme: theme,
       home: Scaffold(
         body: AnalyticsView(
           transactions: transactions,
@@ -96,6 +102,66 @@ Finder _cardText(String label, String text) =>
 Finder _pillIcon(Finder pill, IconData icon) =>
     find.descendant(of: pill, matching: find.byIcon(icon));
 
+LinearProgressIndicator _barFor(WidgetTester tester, String label) =>
+    tester.widget<LinearProgressIndicator>(
+      find.descendant(
+        of: _cardFor(label),
+        matching: find.byType(LinearProgressIndicator),
+      ),
+    );
+
+String _pieValue(WidgetTester tester) => tester
+    .widget<Semantics>(
+      find.ancestor(
+        of: _pie,
+        matching: find.byWidgetPredicate(
+          (widget) =>
+              widget is Semantics &&
+              widget.properties.label == 'Expense breakdown',
+        ),
+      ),
+    )
+    .properties
+    .value!;
+
+Offset _pointInSlice(WidgetTester tester, double centerFraction) {
+  final angle = 2 * math.pi * centerFraction - math.pi / 2;
+  final radius = tester.getSize(_pie).shortestSide / 3;
+  return tester.getCenter(_pie) +
+      Offset(math.cos(angle), math.sin(angle)) * radius;
+}
+
+Rect _sliceBounds(Color color) {
+  Rect? bounds;
+  expect(
+    _pie,
+    paints..something((method, arguments) {
+      if (method != #drawArc ||
+          (arguments.last as Paint).color.toARGB32() != color.toARGB32()) {
+        return false;
+      }
+      bounds = arguments.first as Rect;
+      return true;
+    }),
+  );
+  return bounds!;
+}
+
+bool _sliceSelected(String label) =>
+    find.semantics
+        .byLabel(label)
+        .evaluate()
+        .single
+        .getSemanticsData()
+        .flagsCollection
+        .isSelected ==
+    Tristate.isTrue;
+
+double _colorDistance(Color first, Color second) =>
+    math.pow(first.r - second.r, 2).toDouble() +
+    math.pow(first.g - second.g, 2).toDouble() +
+    math.pow(first.b - second.b, 2).toDouble();
+
 void _expectShare(
   WidgetTester tester,
   String label,
@@ -103,13 +169,7 @@ void _expectShare(
   double value,
 ) {
   expect(_cardText(label, percentage), findsOneWidget);
-  final bar = tester.widget<LinearProgressIndicator>(
-    find.descendant(
-      of: _cardFor(label),
-      matching: find.byType(LinearProgressIndicator),
-    ),
-  );
-  expect(bar.value, closeTo(value, 1e-9));
+  expect(_barFor(tester, label).value, closeTo(value, 1e-9));
 }
 
 Future<void> _swipe(WidgetTester tester, String label, double dx) async {
@@ -202,10 +262,218 @@ void main() {
     expect(merchantBar.right, categoryBar.right);
   });
 
-  testWidgets('Ranks debit groups and includes hidden groups in each share', (
+  for (final brightness in Brightness.values) {
+    testWidgets('Pie matches the cards in ${brightness.name} mode', (
+      tester,
+    ) async {
+      final controller = _configureView(tester, size: const Size(320, 900));
+      tester.platformDispatcher.textScaleFactorTestValue = 2;
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      const appBlue = Color(0xff1565c0);
+      final colors = ColorScheme.fromSeed(
+        seedColor: appBlue,
+        brightness: brightness,
+        primary: brightness == Brightness.light ? appBlue : null,
+      );
+      await _pump(tester, controller, [
+        _transaction('Market', 9000, category: TransactionCategory.groceries),
+        _transaction('Shop', 3000, category: TransactionCategory.shopping),
+      ], theme: ThemeData(colorScheme: colors));
+
+      expect(_pieValue(tester), 'Groceries, 75.0%; Shopping, 25.0%');
+      final chart = tester.getRect(_pie);
+      expect(chart.size, const Size.square(164));
+      expect(chart.top - tester.getRect(find.byTooltip('Group by')).bottom, 4);
+      expect(tester.getRect(_cardFor('Groceries')).top - chart.bottom, 12);
+
+      final groceries = _barFor(tester, 'Groceries').color!;
+      final shopping = _barFor(tester, 'Shopping').color!;
+      expect(groceries, isNot(shopping));
+      for (final color in [groceries, shopping]) {
+        expect(color, isNot(appBlue));
+        expect(color, isNot(colors.primary));
+      }
+      expect(
+        _pie,
+        paints
+          ..arc(
+            rect: const Rect.fromLTWH(9, 9, 146, 146),
+            sweepAngle: math.pi * 1.5,
+            useCenter: true,
+            color: groceries,
+          )
+          ..arc(sweepAngle: math.pi * 0.5, useCenter: true, color: shopping),
+      );
+      expect(
+        tester.widget<Card>(_cardFor('Groceries')).color,
+        isNot(tester.widget<Card>(_cardFor('Shopping')).color),
+      );
+
+      final icon = find.byIcon(Icons.shopping_cart_outlined);
+      final circle = find.ancestor(
+        of: icon,
+        matching: find.byWidgetPredicate(
+          (widget) =>
+              widget is DecoratedBox &&
+              widget.decoration is BoxDecoration &&
+              (widget.decoration as BoxDecoration).shape == BoxShape.circle,
+        ),
+      );
+      final badge = tester.widget<DecoratedBox>(circle);
+      final background = (badge.decoration as BoxDecoration).color!;
+      final foreground = tester.widget<Icon>(icon).color!;
+      final first = background.computeLuminance();
+      final second = foreground.computeLuminance();
+      expect(
+        (math.max(first, second) + .05) / (math.min(first, second) + .05),
+        greaterThanOrEqualTo(3),
+      );
+      expect(tester.takeException(), isNull);
+    });
+  }
+
+  testWidgets('Selecting a pie slice separates it and emphasizes its card', (
     tester,
   ) async {
     final controller = _configureView(tester);
+    await _pump(tester, controller, [
+      _transaction('Market', 9000, category: TransactionCategory.groceries),
+      _transaction('Shop', 3000, category: TransactionCategory.shopping),
+    ]);
+
+    final groceries = _cardFor('Groceries');
+    final shopping = _cardFor('Shopping');
+    final groceriesColor = _barFor(tester, 'Groceries').color!;
+    final shoppingColor = _barFor(tester, 'Shopping').color!;
+    final surface = Theme.of(tester.element(groceries))
+        .colorScheme
+        .surfaceContainerLow;
+    final initialGroceriesTint = tester.widget<Card>(groceries).color!;
+    final initialShoppingTint = tester.widget<Card>(shopping).color!;
+    final initialBounds = _sliceBounds(groceriesColor);
+
+    await tester.tapAt(_pointInSlice(tester, .375));
+    await tester.pumpAndSettle();
+
+    final selectedBounds = _sliceBounds(groceriesColor);
+    expect(
+      selectedBounds.intersect(Offset.zero & tester.getSize(_pie)),
+      selectedBounds,
+    );
+    expect(selectedBounds.width, closeTo(initialBounds.width, 1e-9));
+    expect(selectedBounds.height, closeTo(initialBounds.height, 1e-9));
+    expect(selectedBounds.center.dx, greaterThan(initialBounds.center.dx));
+    expect(selectedBounds.center.dy, greaterThan(initialBounds.center.dy));
+    expect(_sliceBounds(shoppingColor), initialBounds);
+    expect(_sliceSelected('Groceries, 75.0%'), isTrue);
+    expect(
+      _colorDistance(tester.widget<Card>(groceries).color!, surface),
+      greaterThan(_colorDistance(initialGroceriesTint, surface)),
+    );
+    expect(
+      tester.widget<Card>(shopping).color!.computeLuminance(),
+      lessThan(initialShoppingTint.computeLuminance()),
+    );
+    _expectShare(tester, 'Groceries', '75.0%', .75);
+    _expectShare(tester, 'Shopping', '25.0%', .25);
+
+    await tester.tapAt(_pointInSlice(tester, .375));
+    await tester.pumpAndSettle();
+    expect(_sliceBounds(groceriesColor), initialBounds);
+    expect(tester.widget<Card>(groceries).color, initialGroceriesTint);
+    expect(tester.widget<Card>(shopping).color, initialShoppingTint);
+
+    await tester.tapAt(_pointInSlice(tester, .375));
+    await tester.tapAt(_pointInSlice(tester, .875));
+    await tester.pumpAndSettle();
+    expect(_sliceSelected('Groceries, 75.0%'), isFalse);
+    expect(_sliceSelected('Shopping, 25.0%'), isTrue);
+
+    await _chooseGrouping(tester, 'Merchant');
+    expect(_sliceSelected('Shop, 25.0%'), isFalse);
+  });
+
+  testWidgets('Pinned chart can reveal a card behind Show more', (
+    tester,
+  ) async {
+    final controller = _configureView(tester, size: const Size(320, 570));
+    const categories = [
+      TransactionCategory.groceries,
+      TransactionCategory.dailyConsumables,
+      TransactionCategory.foodAndDining,
+      TransactionCategory.transportation,
+      TransactionCategory.fuel,
+      TransactionCategory.rent,
+      TransactionCategory.shopping,
+      TransactionCategory.travel,
+    ];
+    await _pump(tester, controller, [
+      for (final (index, category) in categories.indexed)
+        _transaction(
+          category.label,
+          100 * (categories.length - index),
+          category: category,
+        ),
+    ]);
+
+    expect(_cardFor('Travel'), findsNothing);
+    controller.jumpTo(controller.position.maxScrollExtent);
+    await tester.pumpAndSettle();
+
+    final pieBeforeReveal = tester.getRect(_pie);
+    final groupBy = find.byTooltip('Group by');
+    final groupingBeforeReveal = tester.getRect(groupBy);
+    final beforeRevealOffset = controller.offset;
+    expect(find.byTooltip('Filter by date').hitTestable(), findsNothing);
+    expect(find.text('Total expenses').hitTestable(), findsNothing);
+    expect(
+      pieBeforeReveal.top,
+      greaterThanOrEqualTo(groupingBeforeReveal.bottom),
+    );
+    expect(pieBeforeReveal.bottom, lessThan(570));
+    expect(find.text('Show more').hitTestable(), findsOneWidget);
+
+    tester.semantics.tap(find.semantics.byLabel('Travel, 2.8%'));
+    await tester.pumpAndSettle();
+
+    expect(controller.offset, greaterThan(beforeRevealOffset));
+    expect(tester.getRect(groupBy), groupingBeforeReveal);
+    expect(tester.getRect(_pie), pieBeforeReveal);
+    final target = tester.getRect(_cardFor('Travel'));
+    expect(target.top, greaterThanOrEqualTo(pieBeforeReveal.bottom));
+    expect(target.bottom, lessThanOrEqualTo(570));
+    expect(find.text('Show more'), findsNothing);
+    expect(_sliceSelected('Travel, 2.8%'), isTrue);
+
+    final travelOffset = controller.offset;
+    tester.semantics.tap(find.semantics.byLabel('Groceries, 22.2%'));
+    await tester.pump();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 80));
+    expect(controller.offset, lessThan(travelOffset));
+    expect(controller.position.isScrollingNotifier.value, isTrue);
+
+    tester.semantics.tap(find.semantics.byLabel('Shopping, 5.6%'));
+    await tester.pumpAndSettle();
+    final shopping = tester.getRect(_cardFor('Shopping'));
+    expect(shopping.top, greaterThanOrEqualTo(pieBeforeReveal.bottom));
+    expect(shopping.bottom, lessThanOrEqualTo(570));
+    expect(_sliceSelected('Groceries, 22.2%'), isFalse);
+    expect(_sliceSelected('Shopping, 5.6%'), isTrue);
+
+    tester.view.physicalSize = const Size(320, 320);
+    await tester.pumpAndSettle();
+    controller.jumpTo(controller.position.maxScrollExtent);
+    await tester.pumpAndSettle();
+    expect(tester.getSize(_pie).height, lessThan(pieBeforeReveal.height));
+    expect(groupBy.hitTestable(), findsOneWidget);
+    expect(find.text('Travel').hitTestable(), findsOneWidget);
+  });
+
+  testWidgets('Ranks debit groups and includes hidden groups in each share', (
+    tester,
+  ) async {
+    final controller = _configureView(tester, size: const Size(700, 1200));
     await _pump(tester, controller, [
       _transaction(
         'Transit',
@@ -233,6 +501,9 @@ void main() {
     expect(find.text('Investments'), findsOneWidget);
     expect(find.text('Transportation'), findsNothing);
     expect(find.text('Refunds'), findsNothing);
+    final initialPie = _pieValue(tester);
+    expect(initialPie, contains('Transportation, 3.0%'));
+    final shoppingColor = _barFor(tester, 'Shopping').color;
     expect(
       tester.getTopLeft(find.text('Groceries')).dy,
       lessThan(tester.getTopLeft(find.text('Shopping')).dy),
@@ -241,6 +512,9 @@ void main() {
     await _tap(tester, find.byTooltip('Collapse Groceries'));
     expect(_cardText('Total expenses', '50.00'), findsOneWidget);
     _expectShare(tester, 'Shopping', '50.0%', 0.5);
+    expect(_pieValue(tester), startsWith('Shopping, 50.0%'));
+    expect(_pieValue(tester), isNot(contains('Groceries')));
+    expect(_barFor(tester, 'Shopping').color, shoppingColor);
     expect(find.text('Transportation'), findsNothing);
     await _tap(tester, find.byTooltip('Restore Groceries'));
 
@@ -249,6 +523,7 @@ void main() {
     expect(find.text('3.0%'), findsOneWidget);
     expect(find.text('50.0%'), findsOneWidget);
     expect(find.text('Show more'), findsNothing);
+    expect(_pieValue(tester), initialPie);
 
     await _chooseGrouping(tester, 'Merchant');
     expect(find.text('Show more'), findsOneWidget);
@@ -318,11 +593,13 @@ void main() {
       expect(find.text('Groceries'), findsOneWidget);
       expect(find.text('Shopping'), findsOneWidget);
       expect(find.byType(LinearProgressIndicator), findsNothing);
+      expect(_pie, findsNothing);
 
       await _tap(tester, find.byTooltip('Restore Shopping'));
       expect(find.byTooltip('Restore Groceries'), findsOneWidget);
       expect(_cardText('Total expenses', '30.00'), findsOneWidget);
       _expectShare(tester, 'Shopping', '100.0%', 1);
+      expect(_pieValue(tester), 'Shopping, 100.0%');
     },
   );
 
@@ -372,6 +649,7 @@ void main() {
     expect(collapse, findsOneWidget);
     expect(_cardText('Total expenses', '25.00'), findsOneWidget);
     _expectShare(tester, 'Not Available', '100.0%', 1);
+    expect(_pieValue(tester), 'Not Available, 100.0%');
   });
 
   testWidgets('Groups by merchant, payment mode, and payment instrument', (
@@ -412,6 +690,7 @@ void main() {
     expect(find.text('Not Available'), findsOneWidget);
     expect(find.text('30.00'), findsOneWidget);
     expect(find.text('12.00'), findsOneWidget);
+    expect(_pieValue(tester), contains('Not Available, 28.6%'));
 
     await _chooseGrouping(tester, 'Payment mode');
     expect(find.text('UPI'), findsOneWidget);
@@ -422,6 +701,7 @@ void main() {
     );
     expect(find.text('15.00'), findsOneWidget);
     expect(find.text('27.00'), findsOneWidget);
+    expect(_pieValue(tester), 'Credit card, 64.3%; UPI, 35.7%');
 
     await _chooseGrouping(tester, 'Payment instrument');
     expect(
@@ -431,6 +711,7 @@ void main() {
     expect(find.text('Not Available'), findsOneWidget);
     expect(find.text('30.00'), findsOneWidget);
     expect(find.text('12.00'), findsOneWidget);
+    expect(_pieValue(tester), contains('Not Available, 28.6%'));
   });
 
   testWidgets(
@@ -508,15 +789,18 @@ void main() {
     await _pump(tester, controller, [_transaction('Market', 0)]);
     expect(find.text('0.0%'), findsOneWidget);
     expect(find.text('No expenses for this period.'), findsNothing);
+    expect(_pie, findsNothing);
 
     await _pump(tester, controller, []);
     expect(find.text('No expenses for this period.'), findsOneWidget);
     expect(find.text('0.0%'), findsNothing);
+    expect(_pie, findsNothing);
 
     const storageError = 'Local storage could not be opened.';
     await _pump(tester, controller, [], storageError: storageError);
     expect(find.text(storageError), findsOneWidget);
     expect(find.text('No expenses for this period.'), findsNothing);
+    expect(_pie, findsNothing);
     final date = find.byTooltip('Filter by date');
     final grouping = find.byTooltip('Group by');
     final theme = Theme.of(tester.element(date));

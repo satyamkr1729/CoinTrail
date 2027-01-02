@@ -1367,6 +1367,16 @@ void main() {
       lessThan(transactionsPill.top),
     );
     expect(tester.getRect(pill), transactionsPill);
+
+    final rentCard = find.widgetWithText(Card, 'Rent');
+    expect(rentCard, findsNothing);
+    tester.semantics.tap(find.semantics.byLabel('Rent, 10.0%'));
+    await tester.pumpAndSettle();
+
+    expect(
+      tester.getRect(rentCard).bottom,
+      lessThanOrEqualTo(transactionsPill.top),
+    );
   });
 
   testWidgets('Analytics loads on demand and updates when selected', (
