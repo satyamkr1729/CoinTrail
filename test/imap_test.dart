@@ -567,6 +567,148 @@ void main() {
       'A6 $range FROM "s20@example.test"',
     ]);
   });
+
+  group('a dropped connection', () {
+    const ids = ['1', '2', '3', '4'];
+
+    test('resumes downloads without repeating or skipping any', () async {
+      final logs = <String>[];
+      final previousDebugPrint = debugPrint;
+      debugPrint = (message, {wrapWidth}) => logs.add(message ?? '');
+      addTearDown(() => debugPrint = previousDebugPrint);
+      final server = _DroppingServer();
+      final session = await server.open();
+
+      final downloads = await session.messages(ids).toList();
+      expect(
+        [for (final item in downloads) (item.id, item.message?.body)],
+        [for (final id in ids) (id, 'Body $id')],
+      );
+      expect(server.commands, [
+        [
+          'A2 UID FETCH 1,2,3,4 (UID RFC822.SIZE)',
+          'A3 UID FETCH 1,2 (UID BODY.PEEK[])',
+          'A4 UID FETCH 3,4 (UID BODY.PEEK[])',
+        ],
+        [
+          'A2 UID FETCH 3,4 (UID RFC822.SIZE)',
+          'A3 UID FETCH 3,4 (UID BODY.PEEK[])',
+        ],
+      ]);
+
+      session.close();
+      final output = logs.join('\n');
+      expect(output, contains('Cointrail DEBUG imap.reconnecting'));
+      expect(output, contains('Cointrail INFO imap.reconnected'));
+      expect(output, contains('mailbox.messages_downloaded {"messages":4,'));
+      expect(output, isNot(contains('Body ')));
+      expect(output, isNot(contains('sender@example.test')));
+    });
+
+    test('fails when the new connection also drops', () async {
+      final server = _DroppingServer(drops: 2);
+      final session = await server.open();
+      final delivered = <String>[];
+
+      await expectLater(
+        session.messages(ids).forEach((item) => delivered.add(item.id)),
+        throwsA(isA<ImapConnectionLost>()),
+      );
+      expect(delivered, ['1', '2']);
+      expect(server.commands, hasLength(2));
+    });
+
+    test('fails when UIDVALIDITY changed', () async {
+      final server = _DroppingServer(newValidity: 79);
+      final session = await server.open();
+
+      await expectLater(
+        session.messages(ids).toList(),
+        throwsA(
+          isA<ImapException>().having(
+            (error) => error.message,
+            'message',
+            'The mailbox changed while reconnecting. Try again.',
+          ),
+        ),
+      );
+      expect(server.commands, hasLength(2));
+      expect(server.commands.last, isEmpty);
+    });
+
+    test('does not reconnect after the session is closed', () async {
+      final session = ImapMailboxSession(
+        await _searchSession((_, _) {}),
+        reconnect: () => fail('The session is closed.'),
+      );
+
+      final failed = expectLater(
+        session.messages(ids).toList(),
+        throwsA(isA<ImapConnectionLost>()),
+      );
+      await pumpEventQueue();
+      session.close();
+      await failed;
+    });
+
+    test('closing the session stops a reconnect in progress', () async {
+      final server = StreamController<Uint8List>();
+      final replacement = Completer<ImapSession>();
+      final session = ImapMailboxSession(
+        await _searchSession(
+          server: server,
+          (_, _) => unawaited(server.close()),
+        ),
+        reconnect: () => replacement.future,
+      );
+
+      final failed = expectLater(
+        session.headers(ids),
+        throwsA(isA<ImapConnectionLost>()),
+      );
+      await pumpEventQueue();
+      session.close();
+      await failed;
+
+      final unused = await _searchSession(
+        (_, _) => fail('The connection must be closed.'),
+      );
+      replacement.complete(unused);
+      await pumpEventQueue();
+      await expectLater(unused.search(), throwsA(isA<ImapException>()));
+    });
+
+    testWidgets('reconnects after a search times out', (tester) async {
+      var reconnects = 0;
+      final session = ImapMailboxSession(
+        await _searchSession((_, _) {}),
+        reconnect: () {
+          reconnects++;
+          return _searchSession((wire, reply) {
+            reply('* SEARCH 7 9\r\n${wire.split(' ').first} OK done\r\n');
+          });
+        },
+      );
+
+      final found = session.list();
+      await tester.pump(const Duration(seconds: 29));
+      expect(reconnects, 0);
+      await tester.pump(const Duration(seconds: 1));
+      expect(await found, ['9', '7']);
+      expect(reconnects, 1);
+    });
+
+    test('does not reconnect when the server rejects a request', () async {
+      final session = ImapMailboxSession(
+        await _searchSession((wire, reply) {
+          reply('${wire.split(' ').first} NO Rejected\r\n');
+        }),
+        reconnect: () => fail('The connection is still open.'),
+      );
+
+      await expectLater(session.list(), throwsA(isA<ImapException>()));
+    });
+  });
 }
 
 const _megabyte = 1024 * 1024;
@@ -603,6 +745,46 @@ Future<ImapSession> _downloadSession(
   }
   reply('$tag OK done\r\n');
 });
+
+/// Serves four messages in two downloads. The first [drops] connections close
+/// partway through the second one.
+class _DroppingServer {
+  _DroppingServer({this.drops = 1, this.newValidity = 78});
+
+  final int drops;
+  final int newValidity;
+  final commands = <List<String>>[];
+
+  Future<ImapMailboxSession> open() async =>
+      ImapMailboxSession(await _connect(), reconnect: _connect);
+
+  Future<ImapSession> _connect() {
+    final received = <String>[];
+    commands.add(received);
+    final drop = commands.length <= drops;
+    final server = StreamController<Uint8List>();
+    return _searchSession(
+      server: server,
+      validity: commands.length == 1 ? 78 : newValidity,
+      (wire, reply) {
+        received.add(wire.trimRight());
+        final [tag, _, _, uids, ...] = wire.split(' ');
+        for (final uid in uids.split(',').map(int.parse)) {
+          if (wire.contains('RFC822.SIZE')) {
+            reply(_sizeReply(uid, 2 * _megabyte));
+            continue;
+          }
+          reply(_bodyReply(uid, 'Body $uid'));
+          if (drop && uid == 3) {
+            unawaited(server.close());
+            return;
+          }
+        }
+        reply('$tag OK done\r\n');
+      },
+    );
+  }
+}
 
 /// Serves headers with the given Date values. Like a real server, it compares
 /// sent dates as written, without converting their time zones.
@@ -651,6 +833,7 @@ Future<ImapMailboxSession> _datedSession(
 Future<ImapSession> _searchSession(
   void Function(String wire, void Function(String reply) respond) write, {
   StreamController<Uint8List>? server,
+  int validity = 78,
 }) async {
   final input = server ?? StreamController<Uint8List>();
   void reply(String wire) => input.add(Uint8List.fromList(utf8.encode(wire)));
@@ -664,7 +847,7 @@ Future<ImapSession> _searchSession(
     write: (bytes) {
       final wire = utf8.decode(bytes);
       if (wire == 'A1 EXAMINE INBOX\r\n') {
-        reply('* OK [UIDVALIDITY 78] UIDs are valid\r\nA1 OK done\r\n');
+        reply('* OK [UIDVALIDITY $validity] UIDs are valid\r\nA1 OK done\r\n');
       } else {
         write(wire, reply);
       }

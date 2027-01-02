@@ -32,6 +32,11 @@ class ImapAuthenticationFailed extends ImapException {
       );
 }
 
+/// The connection dropped or timed out while it was in use.
+class ImapConnectionLost extends ImapException {
+  const ImapConnectionLost(super.message);
+}
+
 class ImapSearchCharsetUnsupported extends ImapException {
   const ImapSearchCharsetUnsupported()
     : super('The IMAP server rejected UTF-8 search.');
@@ -138,6 +143,8 @@ class ImapSession {
       AppLog.error('imap.connect_failed', error, stack);
       throw const ImapException('The IMAP connection timed out.');
     }
+    // A failed write also ends the input stream, which reports the lost connection.
+    socket.done.ignore();
     return openTransport(
       socket,
       write: socket.add,
@@ -591,11 +598,11 @@ class ImapSession {
       });
       if (error is TimeoutException) {
         close();
-        throw const ImapException('The IMAP server stopped responding.');
+        throw const ImapConnectionLost('The IMAP server stopped responding.');
       }
       if (error is SocketException) {
         close();
-        throw const ImapException('The IMAP connection was interrupted.');
+        throw const ImapConnectionLost('The IMAP connection was interrupted.');
       }
       rethrow;
     } finally {
@@ -646,7 +653,9 @@ class ImapSession {
       }
       if (line.toUpperCase().startsWith('* BYE')) {
         close();
-        throw const ImapException('The server closed the IMAP connection.');
+        throw const ImapConnectionLost(
+          'The server closed the IMAP connection.',
+        );
       }
       if (line == '+' || line.startsWith('+ ')) {
         if (nextContinuation >= continuations.length) {
@@ -696,7 +705,9 @@ class _ImapReader {
   Future<void> _fill() async {
     while (_offset == _chunk.length) {
       if (!await _stream.moveNext()) {
-        throw const ImapException('The server closed the IMAP connection.');
+        throw const ImapConnectionLost(
+          'The server closed the IMAP connection.',
+        );
       }
       _chunk = _stream.current;
       _offset = 0;

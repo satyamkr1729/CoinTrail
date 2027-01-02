@@ -207,6 +207,37 @@ void main() {
     expect(await store.reconnectRequired(_imap.id), isFalse);
   });
 
+  test('a sign-in rejected after a dropped connection is reported', () async {
+    storage.addAccount(
+      _imap,
+      const InboxCursor(token: '18', generation: '2'),
+      password: _newPassword,
+    );
+    final logs = _recordLogs();
+    final server = _ImapServer();
+    late ImapSession connection;
+    final workspace = MailWorkspace(
+      store,
+      openSession: (account, password, {onProgress}) async =>
+          connection = await server.open(account, password),
+    );
+
+    await expectLater(
+      workspace.withSession(_imap, (session) async {
+        storage.secrets[_imap.id] = _oldPassword;
+        final listed = session.list();
+        connection.close();
+        return await listed;
+      }),
+      throwsA(isA<MailboxReconnectRequired>()),
+    );
+    expect(await store.reconnectRequired(_imap.id), isTrue);
+    final output = logs.join('\n');
+    expect(output, contains('Cointrail ERROR imap.reconnect_failed'));
+    expect(output, isNot(contains(_oldPassword)));
+    expect(output, isNot(contains(_newPassword)));
+  });
+
   testWidgets('The reconnect banner clears after an IMAP sign-in', (
     tester,
   ) async {

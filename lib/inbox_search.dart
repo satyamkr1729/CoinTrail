@@ -1,6 +1,8 @@
 import 'package:material_ui/material_ui.dart';
 
-import 'mail_content.dart';
+import 'app_log.dart';
+
+const maxEmailDateRangeDays = 31;
 
 @immutable
 class InboxSearch {
@@ -13,18 +15,14 @@ class InboxSearch {
   bool get isEmpty => sender.isEmpty && subject.isEmpty && dates == null;
 }
 
-String formatInboxDate(
-  BuildContext context,
-  MailHeader header, {
-  DateTime? now,
-}) {
-  final sentDate = header.date?.toLocal();
-  if (sentDate == null) return 'Date unavailable';
+String formatInboxDate(BuildContext context, DateTime? date, {DateTime? now}) {
+  final localDate = date?.toLocal();
+  if (localDate == null) return 'Date unavailable';
   final localizations = MaterialLocalizations.of(context);
-  final monthDay = localizations.formatShortMonthDay(sentDate);
-  return sentDate.year == (now ?? DateTime.now()).year
+  final monthDay = localizations.formatShortMonthDay(localDate);
+  return localDate.year == (now ?? DateTime.now()).year
       ? monthDay
-      : '$monthDay, ${localizations.formatYear(sentDate)}';
+      : '$monthDay, ${localizations.formatYear(localDate)}';
 }
 
 String formatInboxDateRange(BuildContext context, DateTimeRange dates) {
@@ -35,18 +33,39 @@ String formatInboxDateRange(BuildContext context, DateTimeRange dates) {
       : '$start – ${localizations.formatShortDate(dates.end)}';
 }
 
+/// Limits the end date once a start is picked. Typed dates skip this check so
+/// the dialogs can explain the limit with [emailDateRangeError].
+bool isEmailDateSelectable(DateTime day, DateTime? start, DateTime? end) =>
+    start == null || end != null || _isWithinMaxRange(start, day);
+
+String? emailDateRangeError(DateTimeRange? dates) =>
+    dates == null || _isWithinMaxRange(dates.start, dates.end)
+    ? null
+    : 'Choose a range of $maxEmailDateRangeDays days or less.';
+
+bool _isWithinMaxRange(DateTime start, DateTime end) =>
+    end.isBefore(DateUtils.addDaysToDate(start, maxEmailDateRangeDays));
+
 Future<InboxSearch?> showInboxSearch(
   BuildContext context,
-  InboxSearch current,
-) => showDialog<InboxSearch>(
+  InboxSearch current, {
+  bool matchesSubjectWords = false,
+}) => showDialog<InboxSearch>(
   context: context,
-  builder: (_) => _InboxSearchDialog(current: current),
+  builder: (_) => _InboxSearchDialog(
+    current: current,
+    matchesSubjectWords: matchesSubjectWords,
+  ),
 );
 
 class _InboxSearchDialog extends StatefulWidget {
-  const _InboxSearchDialog({required this.current});
+  const _InboxSearchDialog({
+    required this.current,
+    required this.matchesSubjectWords,
+  });
 
   final InboxSearch current;
+  final bool matchesSubjectWords;
 
   @override
   State<_InboxSearchDialog> createState() => _InboxSearchDialogState();
@@ -65,6 +84,10 @@ class _InboxSearchDialogState extends State<_InboxSearchDialog> {
   late DateTimeRange? _dates = widget.current.dates;
   bool _showEmptyError = false;
 
+  String? get _error =>
+      emailDateRangeError(_dates) ??
+      (_showEmptyError ? 'Enter a sender, subject, or email date.' : null);
+
   @override
   void dispose() {
     _sender.dispose();
@@ -73,7 +96,10 @@ class _InboxSearchDialogState extends State<_InboxSearchDialog> {
   }
 
   void _submit() {
-    if (!_form.currentState!.validate()) return;
+    if (!_form.currentState!.validate() ||
+        emailDateRangeError(_dates) != null) {
+      return;
+    }
     final search = InboxSearch(
       sender: _sender.text.trim().toLowerCase(),
       subject: _subject.text.trim(),
@@ -93,7 +119,7 @@ class _InboxSearchDialogState extends State<_InboxSearchDialog> {
       firstDate: _firstDate,
       lastDate: _lastDate,
       initialDate: _dates?.start ?? DateTime.now(),
-      helpText: 'Select sent date',
+      helpText: 'Select email date',
     );
     if (date == null || !mounted) return;
     _setDates(DateTimeRange(start: date, end: date));
@@ -106,9 +132,13 @@ class _InboxSearchDialogState extends State<_InboxSearchDialog> {
       firstDate: _firstDate,
       lastDate: _lastDate,
       initialDateRange: _dates,
-      helpText: 'Select sent date range',
+      helpText: 'Select email date range',
+      selectableDayPredicate: isEmailDateSelectable,
     );
     if (dates == null || !mounted) return;
+    AppLog.debug('inbox.search_date_range_selected', {
+      'valid': emailDateRangeError(dates) == null,
+    });
     _setDates(dates);
   }
 
@@ -154,7 +184,11 @@ class _InboxSearchDialogState extends State<_InboxSearchDialog> {
           const SizedBox(height: 12),
           TextFormField(
             controller: _subject,
-            decoration: const InputDecoration(labelText: 'Subject contains'),
+            decoration: InputDecoration(
+              labelText: widget.matchesSubjectWords
+                  ? 'Subject words'
+                  : 'Subject contains',
+            ),
             textInputAction: TextInputAction.search,
             onFieldSubmitted: (_) => _submit(),
             validator: (value) => _controlCharacters.hasMatch(value ?? '')
@@ -162,13 +196,13 @@ class _InboxSearchDialogState extends State<_InboxSearchDialog> {
                 : null,
           ),
           const SizedBox(height: 16),
-          Text('Sent date', style: Theme.of(context).textTheme.labelLarge),
+          Text('Email date', style: Theme.of(context).textTheme.labelLarge),
           if (_dates case final dates?)
             Row(
               children: [
                 Expanded(child: Text(formatInboxDateRange(context, dates))),
                 IconButton(
-                  tooltip: 'Clear sent date',
+                  tooltip: 'Clear email date',
                   onPressed: () => _setDates(null),
                   icon: const Icon(Icons.clear),
                 ),
@@ -187,11 +221,11 @@ class _InboxSearchDialogState extends State<_InboxSearchDialog> {
               ),
             ],
           ),
-          if (_showEmptyError)
+          if (_error case final error?)
             Semantics(
               liveRegion: true,
               child: Text(
-                'Enter a sender, subject, or sent date.',
+                error,
                 style: TextStyle(color: Theme.of(context).colorScheme.error),
               ),
             ),

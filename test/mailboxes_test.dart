@@ -11,13 +11,14 @@ import 'package:cointrail/main.dart' show MyApp;
 import 'package:cointrail/outlook.dart' show OutlookHttpTransport;
 import 'package:cointrail/outlook_auth.dart';
 import 'package:cointrail/rules.dart';
+import 'package:cointrail/transaction_category.dart';
 import 'package:cointrail/workspace.dart';
 import 'package:flutter/services.dart' show PlatformException;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'fixtures/outlook_server.dart';
-import 'fixtures/sample_mail.dart';
+import 'sent_date.dart';
 
 const _primary = MailboxAccount.imap(
   id: 'primary',
@@ -35,6 +36,10 @@ const _outlook = MailboxAccount.outlook(
   id: 'outlook-mailbox',
   username: 'person@outlook.com',
   authorizationId: 'outlook-auth',
+);
+const _gmail = MailboxAccount.gmail(
+  id: 'gmail-mailbox',
+  username: 'person@gmail.com',
 );
 const _reconnectBanner = 'Mailbox needs reconnecting';
 
@@ -299,6 +304,37 @@ void main() {
     );
   }
 
+  for (final (account, date, subjectLabel) in [
+    (_gmail, 'Mar 9, 2025', 'Subject words'),
+    (_primary, 'Mar 5, 2025', 'Subject contains'),
+  ]) {
+    testWidgets(
+      'Shows the ${account.provider.name} date and subject search label',
+      (tester) async {
+        final workspace = _TestWorkspace([account]);
+        await workspace.cacheInbox(
+          account,
+          'Delayed receipt',
+          date: DateTime(2025, 3, 5),
+          receivedAt: DateTime(2025, 3, 9),
+        );
+        await workspace.start(tester, android: true);
+        await _openMenuItem(tester, 'Mailboxes');
+        await tester.tap(find.text(account.username));
+        await tester.pumpAndSettle();
+        expect(find.text('Delayed receipt'), findsOneWidget);
+        expect(find.text(date), findsOneWidget);
+
+        await tester.tap(find.text('Search emails'));
+        await tester.pumpAndSettle();
+        expect(
+          find.widgetWithText(TextFormField, subjectLabel),
+          findsOneWidget,
+        );
+      },
+    );
+  }
+
   testWidgets('A mailbox being disconnected cannot be reconnected', (
     tester,
   ) async {
@@ -526,33 +562,12 @@ void main() {
     tester,
   ) async {
     final workspace = _TestWorkspace(const [_primary, _secondary]);
-    const receipt =
-        'From: bank@example.test\r\nSubject: Card purchase\r\n\r\n'
-        'Amount: 12.00\r\nMerchant: Corner Bakery\r\n';
-    final sample = MailMessage.parse(
-      '2',
-      Uint8List.fromList(receipt.codeUnits),
-    );
-    TextMark mark(String value, RuleField field) {
-      final start = sample.body.indexOf(value);
-      return TextMark(start, start + value.length, field);
-    }
-
     const store = CointrailStore();
-    await store.saveRule(
-      MailRule.fromSample(
-        name: 'Card purchase',
-        sample: sample,
-        marks: [
-          mark('12.00', RuleField.amount),
-          mark('Corner Bakery', RuleField.merchant),
-        ],
-      ),
-    );
+    await _saveReceiptRule();
     await workspace.start(tester);
     workspace.commands.clear();
-    workspace.messages[_primary.id] = {2: receipt};
-    workspace.messages[_secondary.id] = {2: receipt};
+    workspace.messages[_primary.id] = {2: _receipt};
+    workspace.messages[_secondary.id] = {2: _receipt};
     await _openMenuItem(tester, 'Mailboxes');
     await _reloadWithMessageParsing(tester, _secondary);
 
@@ -582,15 +597,7 @@ void main() {
     tester,
   ) async {
     final workspace = _TestWorkspace(const [_primary, _secondary]);
-    final sample = demoMessages.first;
-    final amount = sample.body.indexOf('280.00');
-    await const CointrailStore().saveRule(
-      MailRule.fromSample(
-        name: 'Card payment',
-        sample: sample,
-        marks: [TextMark(amount, amount + '280.00'.length, RuleField.amount)],
-      ),
-    );
+    await _saveReceiptRule();
     await workspace.start(tester, android: true);
     await _openMenuItem(tester, 'Mailboxes');
     final reload = workspace.holdReload();
@@ -599,22 +606,246 @@ void main() {
 
     await tester.pageBack();
     await tester.pumpAndSettle();
-    await _openMenuItem(tester, 'Email rules');
-    await tester.tap(find.text('Scan mailbox'));
-    await tester.pumpAndSettle();
-    await tester.tap(find.text('Scan'));
-    await _finishNavigation(tester);
+    await _startScan(tester);
     expect(find.text('Waiting for mailbox sync…'), findsOneWidget);
     expect(workspace.commands, isEmpty);
 
     reload.complete({'failures': <String>[]});
     await tester.pumpAndSettle();
     expect(find.text('Waiting for mailbox sync…'), findsNothing);
-    expect(find.widgetWithText(AppBar, 'Transactions'), findsOneWidget);
+    expect(find.widgetWithText(AppBar, 'Email rules'), findsOneWidget);
     expect(workspace.commands.keys, [_primary.id]);
     expect(
       workspace.commands[_primary.id],
       contains(startsWith('UID SEARCH SENTSINCE')),
+    );
+  });
+
+  testWidgets('Mailbox actions and automatic syncs wait for a scan', (
+    tester,
+  ) async {
+    final workspace = _TestWorkspace(const [_primary, _secondary]);
+    await _saveReceiptRule();
+    await const CointrailStore().setReconnectRequired(_secondary.id);
+    await workspace.start(tester, android: true);
+    final search = workspace.holdSearch = Completer<void>();
+    final createRules = find.widgetWithText(
+      FilledButton,
+      'Create & test rules',
+    );
+    final scan = find.widgetWithText(FilledButton, 'Scan mailbox');
+    final reconnect = find.widgetWithText(TextButton, 'Reconnect');
+
+    await _startScan(tester);
+    expect(find.text('Searching for emails…'), findsOneWidget);
+    expect(tester.widget<FilledButton>(createRules).onPressed, isNull);
+    expect(tester.widget<FilledButton>(scan).onPressed, isNull);
+
+    void expectMailboxActions(Matcher state) {
+      expect(
+        tester.widget<FloatingActionButton>(_addMailboxFab).onPressed,
+        state,
+      );
+      for (final account in const [_primary, _secondary]) {
+        final card = find.descendant(
+          of: _cardFor(account),
+          matching: find.byType(ListTile),
+        );
+        expect(tester.widget<ListTile>(card).onTap, state);
+        expect(
+          tester
+              .widget<IconButton>(_action(account, 'Disconnect mailbox'))
+              .onPressed,
+          state,
+        );
+      }
+      expect(
+        tester
+            .widget<IconButton>(_action(_primary, 'Reload mailbox'))
+            .onPressed,
+        state,
+      );
+    }
+
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    expect(tester.widget<IconButton>(_reloadAll).onPressed, isNull);
+    expect(tester.widget<TextButton>(reconnect).onPressed, isNull);
+    await _openMenuItem(tester, 'Mailboxes');
+    expectMailboxActions(isNull);
+    await _resume(tester);
+    expect(workspace.requestedMailboxes, [null]);
+
+    search.complete();
+    await tester.pumpAndSettle();
+    expect(
+      find.widgetWithText(SnackBar, '0 transactions added'),
+      findsOneWidget,
+    );
+    expect(find.widgetWithText(AppBar, 'Mailboxes'), findsOneWidget);
+    expectMailboxActions(isNotNull);
+    expect(workspace.requestedMailboxes, [null, null]);
+    expect(workspace.commands.keys, [_primary.id]);
+
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    expect(tester.widget<IconButton>(_reloadAll).onPressed, isNotNull);
+    expect(tester.widget<TextButton>(reconnect).onPressed, isNotNull);
+    await _openMenuItem(tester, 'Email rules');
+    expect(tester.widget<FilledButton>(createRules).onPressed, isNotNull);
+    expect(tester.widget<FilledButton>(scan).onPressed, isNotNull);
+  });
+
+  testWidgets('A rule deleted during a scan does not change the scan', (
+    tester,
+  ) async {
+    final workspace = _TestWorkspace(const [_primary]);
+    await _saveReceiptRule();
+    await workspace.start(tester, android: true);
+    workspace.messages[_primary.id] = {2: _receipt};
+    final search = workspace.holdSearch = Completer<void>();
+    await _startScan(tester);
+    await tester.tap(find.byTooltip('Delete Card purchase'));
+    await _finishNavigation(tester);
+    await tester.tap(find.widgetWithText(FilledButton, 'Delete'));
+    await _finishNavigation(tester);
+    expect(find.text('No rules yet'), findsOneWidget);
+
+    search.complete();
+    await _finishScan(tester);
+    expect(
+      find.widgetWithText(SnackBar, '1 transaction added'),
+      findsOneWidget,
+    );
+  });
+
+  testWidgets('A scan waiting for a reload can be cancelled immediately', (
+    tester,
+  ) async {
+    final workspace = _TestWorkspace(const [_primary, _secondary]);
+    await _saveReceiptRule();
+    await workspace.start(tester, android: true);
+    await _openMenuItem(tester, 'Mailboxes');
+    final reload = workspace.holdReload();
+    await tester.tap(_action(_secondary, 'Reload mailbox'));
+    await tester.pump();
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    await _startScan(tester);
+
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(
+      find.widgetWithText(SnackBar, 'Scan cancelled.\n0 transactions added'),
+      findsOneWidget,
+    );
+    expect(find.byType(LinearProgressIndicator), findsNothing);
+
+    reload.complete({'failures': <String>[]});
+    await tester.pumpAndSettle();
+    expect(workspace.commands, isEmpty);
+  });
+
+  testWidgets('Cancelling a scan keeps what it saved and logs the outcome', (
+    tester,
+  ) async {
+    final logs = <String>[];
+    final previousDebugPrint = debugPrint;
+    debugPrint = (message, {wrapWidth}) => logs.add(message ?? '');
+    addTearDown(() => debugPrint = previousDebugPrint);
+    final workspace = _TestWorkspace(const [_primary]);
+    await _saveReceiptRule();
+    await workspace.start(tester, android: true);
+    workspace.messages[_primary.id] = {2: _receipt, 3: _receipt};
+    final insert = workspace.holdInsert = Completer<void>();
+    await _startScan(tester);
+    await _pumpUntil(tester, () => workspace.insertAttempts == 1);
+    expect(find.text('Processed 0 of 2 emails'), findsOneWidget);
+    expect(find.text('Saved 0'), findsOneWidget);
+
+    await tester.tap(find.text('Cancel'));
+    await tester.pump();
+    final cancelling = find.widgetWithText(TextButton, 'Cancelling…');
+    expect(tester.widget<TextButton>(cancelling).onPressed, isNull);
+
+    insert.complete();
+    await _finishScan(tester);
+    final notice = find.widgetWithText(
+      SnackBar,
+      'Scan cancelled.\n1 transaction added',
+    );
+    expect(notice, findsOneWidget);
+    expect(tester.widget<SnackBar>(notice).backgroundColor, isNull);
+    expect(workspace.insertAttempts, 1);
+    expect(
+      logs,
+      containsAllInOrder([
+        startsWith('Cointrail DEBUG capture.cancel_requested '),
+        allOf(
+          startsWith('Cointrail INFO capture.cancelled '),
+          contains('"candidates":2,"processed":1,"saved":1'),
+        ),
+      ]),
+    );
+    expect(logs, isNot(contains(contains('capture.failed'))));
+  });
+
+  testWidgets('Keeps a transaction edit that finishes as a scan ends', (
+    tester,
+  ) async {
+    final workspace = _TestWorkspace(const [_primary]);
+    const store = CointrailStore();
+    await _saveReceiptRule();
+    final saved = SavedTransaction.manualDraft(DateTime.now()).copyWith(
+      values: const RuleValues(amountMinor: 1200, merchant: 'Bookshop'),
+    );
+    await store.saveTransaction(saved);
+    await workspace.start(tester, android: true);
+    workspace.messages[_primary.id] = {2: _receipt};
+    final search = workspace.holdSearch = Completer<void>();
+    await _startScan(tester);
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+
+    Future<void> chooseCategory(String label) async {
+      await tester.longPress(find.text('Bookshop'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Change category'));
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.descendant(
+          of: find.byType(BottomSheet),
+          matching: find.text(label),
+        ),
+      );
+      await tester.pumpAndSettle();
+    }
+
+    await chooseCategory('Groceries');
+    expect(find.text('Groceries'), findsOneWidget);
+    expect(workspace.requestedMailboxes, [null]);
+
+    final update = workspace.holdUpdate = Completer<void>();
+    await chooseCategory('Shopping');
+    search.complete();
+    await _pumpUntil(tester, () => workspace.insertAttempts == 2);
+    await tester.pump();
+    expect(find.byType(SnackBar), findsNothing);
+    expect(find.text('Corner Bakery'), findsNothing);
+
+    update.complete();
+    await _finishScan(tester);
+    expect(
+      find.widgetWithText(SnackBar, '1 transaction added'),
+      findsOneWidget,
+    );
+    expect(find.text('Corner Bakery'), findsOneWidget);
+    expect(find.text('Shopping'), findsOneWidget);
+    expect(
+      (await store.transactions())
+          .singleWhere((item) => item.hash == saved.hash)
+          .category,
+      TransactionCategory.shopping,
     );
   });
 
@@ -822,6 +1053,10 @@ Finder _cardFor(MailboxAccount account) =>
 
 final _addMailbox = find.byTooltip('Add mailbox');
 
+final _addMailboxFab = find.byWidgetPredicate(
+  (widget) => widget is FloatingActionButton && widget.tooltip == 'Add mailbox',
+);
+
 final _inboxScroll = find
     .byWidgetPredicate(
       (widget) =>
@@ -897,16 +1132,56 @@ Future<void> _reloadWithMessageParsing(
 ) async {
   await tester.tap(_action(account, 'Reload mailbox'));
   await tester.pump();
+  await _pumpUntil(tester, () => _reloadProgress.evaluate().isEmpty);
+  await tester.pumpAndSettle();
+}
+
+Future<void> _pumpUntil(WidgetTester tester, bool Function() done) async {
   await tester.runAsync(() async {
     // The IMAP parser runs in an isolate outside the widget test clock.
     final timeout = Stopwatch()..start();
-    while (_reloadProgress.evaluate().isNotEmpty &&
-        timeout.elapsed < const Duration(seconds: 5)) {
+    while (!done() && timeout.elapsed < const Duration(seconds: 5)) {
       await Future<void>.delayed(const Duration(milliseconds: 10));
       await tester.pump();
     }
   });
-  expect(_reloadProgress, findsNothing);
+  expect(done(), isTrue);
+}
+
+final _receipt =
+    'From: bank@example.test\r\nSubject: Card purchase\r\n'
+    'Date: ${sentDate(DateTime.now(), 0)}\r\n\r\n'
+    'Amount: 12.00\r\nMerchant: Corner Bakery\r\n';
+
+Future<void> _saveReceiptRule() {
+  final sample = MailMessage.parse('2', Uint8List.fromList(_receipt.codeUnits));
+  TextMark mark(String value, RuleField field) {
+    final start = sample.body.indexOf(value);
+    return TextMark(start, start + value.length, field);
+  }
+
+  return const CointrailStore().saveRule(
+    MailRule.fromSample(
+      name: 'Card purchase',
+      sample: sample,
+      marks: [
+        mark('12.00', RuleField.amount),
+        mark('Corner Bakery', RuleField.merchant),
+      ],
+    ),
+  );
+}
+
+Future<void> _startScan(WidgetTester tester) async {
+  await _openMenuItem(tester, 'Email rules');
+  await tester.tap(find.text('Scan mailbox'));
+  await tester.pumpAndSettle();
+  await tester.tap(find.text('Scan'));
+  await _finishNavigation(tester);
+}
+
+Future<void> _finishScan(WidgetTester tester) async {
+  await _pumpUntil(tester, () => find.byType(SnackBar).evaluate().isNotEmpty);
   await tester.pumpAndSettle();
 }
 
@@ -950,8 +1225,15 @@ class _TestWorkspace {
           return null;
         case 'listTransactions':
           return transactions.values.toList();
+        case 'updateTransactionCategories':
+          await holdUpdate?.future;
+          for (final hash in args['hashes'] as List) {
+            transactions[hash]!['category'] = args['category'];
+          }
+          return null;
         case 'insertTransaction':
           insertAttempts++;
+          await holdInsert?.future;
           final hash = args['hash'] as String;
           if (transactions.containsKey(hash)) return false;
           transactions[hash] = Map<String, Object?>.from(args);
@@ -1004,6 +1286,9 @@ class _TestWorkspace {
   var forcedSyncs = 0;
   var insertAttempts = 0;
   final _cache = InboxCache(const CointrailStore(), shared: true);
+  Completer<void>? holdSearch;
+  Completer<void>? holdInsert;
+  Completer<void>? holdUpdate;
   Completer<Map<String, Object>>? _pendingReload;
   Completer<Map<String, Object>>? _pendingSync;
 
@@ -1022,9 +1307,20 @@ class _TestWorkspace {
     await tester.pumpAndSettle();
   }
 
-  Future<void> cacheInbox(MailboxAccount account, String subject) async {
+  Future<void> cacheInbox(
+    MailboxAccount account,
+    String subject, {
+    DateTime? date,
+    DateTime? receivedAt,
+  }) async {
     await _cache.saveHeaders(account.id, '1', [
-      MailHeader(id: '1', sender: 'bank@example.test', subject: subject),
+      MailHeader(
+        id: '1',
+        sender: 'bank@example.test',
+        subject: subject,
+        date: date,
+        receivedAt: receivedAt,
+      ),
     ]);
     await _cache.saveIndex(account.id, '1', ['1']);
   }
@@ -1054,7 +1350,7 @@ class _TestWorkspace {
       password: password,
       onProgress: onProgress,
       disconnect: () => unawaited(server.close()),
-      write: (bytes) {
+      write: (bytes) async {
         final wire = utf8.decode(bytes).trimRight();
         final split = wire.indexOf(' ');
         final tag = wire.substring(0, split);
@@ -1064,6 +1360,7 @@ class _TestWorkspace {
           reply('* OK [UIDVALIDITY 1] Inbox generation\r\n');
           reply('* OK [UIDNEXT 2] Next UID\r\n');
         } else if (command.startsWith('UID SEARCH')) {
+          await holdSearch?.future;
           reply('* SEARCH ${mailboxMessages.keys.join(' ')}\r\n');
         } else if (command.startsWith('UID FETCH')) {
           final uids = command.split(' ')[2].split(',').map(int.parse);

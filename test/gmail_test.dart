@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:cointrail/gmail.dart';
 import 'package:cointrail/gmail_auth.dart';
@@ -10,8 +11,6 @@ import 'package:cointrail/rules.dart';
 import 'package:cointrail/workspace.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-
-import 'sent_date.dart';
 
 void main() {
   test(
@@ -36,53 +35,106 @@ void main() {
     },
   );
 
-  test('search verifies sender, subject, and sent date from headers', () async {
-    final midnight = DateTime(2026, 1, 2);
-    final nextMidnight = DateTime(2026, 1, 3);
-    const second = Duration(seconds: 1);
-    final dates = {
-      'different-sender': sentDate(midnight, 0),
-      for (final offset in sentOffsets) ...{
-        'before$offset': sentDate(midnight.subtract(second), offset),
-        'first$offset': sentDate(midnight, offset),
-        'last$offset': sentDate(nextMidnight.subtract(second), offset),
-        'after$offset': sentDate(nextMidnight, offset),
-      },
-    };
-    final api = _GmailApi((uri, _) {
-      if (uri.pathSegments.last == 'messages') {
-        expect(uri.queryParameters['q'], '{from:bank@example.org}');
-        return _ok(_listing(dates.keys.toList()));
-      }
-      expect(uri.queryParameters['format'], 'metadata');
-      final id = uri.pathSegments.last;
-      return _ok(
-        _metadata(
-          id,
-          sender: id == 'different-sender'
-              ? 'else@example.org'
-              : 'bank@example.org',
-          date: dates[id]!,
+  test('search sends every filter to Gmail and reads no headers', () async {
+    final first = DateTime(2026, 1, 2);
+    final last = DateTime(2026, 1, 31);
+    int seconds(DateTime date) => date.millisecondsSinceEpoch ~/ 1000;
+    final after = 'after:${seconds(first) - 1}';
+    final before = 'before:${seconds(DateTime(2026, 2))}';
+    for (final (query, expected) in [
+      (
+        MailboxQuery(
+          senders: const {'Bank@example.org'},
+          subject: 'payment "received"',
+          start: first,
+          end: last,
         ),
-      );
-    });
+        '{from:bank@example.org} subject:("payment" "received") $after $before',
+      ),
+      (MailboxQuery(start: first, end: last), '$after $before'),
+      (const MailboxQuery(subject: 'Receipt'), 'subject:("Receipt")'),
+      (
+        const MailboxQuery(senders: {"o'neil@example.org", 'b@example.org'}),
+        '{from:"o\'neil@example.org" from:b@example.org}',
+      ),
+    ]) {
+      final api = _GmailApi((_, _) => _ok(_listing(['b', 'a'])));
+      final session = api.open();
+      addTearDown(session.close);
+
+      expect(await session.search(query), ['b', 'a']);
+      expect(api.requests.single.queryParameters['q'], expected);
+    }
+  });
+
+  test('combines at most 20 senders in one query', () async {
+    final api = _GmailApi(
+      (uri, _) => _ok(
+        _listing([
+          if (uri.queryParameters['q']!.contains('from:0@')) 'a' else 'b',
+        ]),
+      ),
+    );
     final session = api.open();
     addTearDown(session.close);
 
     expect(
       await session.search(
         MailboxQuery(
-          senders: const {'bank@example.org'},
-          subject: 'PAYMENT',
-          start: midnight,
-          end: midnight,
+          senders: {for (var index = 0; index < 21; index++) '$index@bank.org'},
         ),
       ),
-      unorderedEquals([
-        for (final offset in sentOffsets) ...['first$offset', 'last$offset'],
-      ]),
+      ['a', 'b'],
     );
-    expect(api.batches, [dates.length]);
+    expect(api.requests, hasLength(2));
+  });
+
+  test('scans without reading headers or saving other senders', () async {
+    final api = _GmailApi((uri, _) {
+      final id = uri.pathSegments.last;
+      if (id == 'messages') return _ok(_listing(['other', 'bank']));
+      expect(uri.queryParameters['format'], 'raw');
+      return _ok(
+        _raw(
+          id,
+          sender: id == 'bank' ? 'bank@example.org' : 'x@example.org',
+          body: 'Paid 50',
+        ),
+      );
+    });
+    final store = _CheckpointStore();
+    final progress = <CaptureProgress>[];
+
+    await _scan(api, store, onProgress: progress.add);
+
+    expect(store.saved.single.sender, 'bank@example.org');
+    expect(progress.last.total, 2);
+    expect(progress.last.processed, 2);
+    expect(progress.last.skipped, 1);
+  });
+
+  test('stops a cancelled scan and keeps what it saved', () async {
+    final api = _GmailApi((uri, _) {
+      final id = uri.pathSegments.last;
+      return _ok(
+        id == 'messages' ? _listing(['b', 'a']) : _raw(id, body: 'Paid 50'),
+      );
+    });
+    final store = _CheckpointStore();
+    final cancellation = CaptureCancellation();
+
+    await expectLater(
+      _scan(
+        api,
+        store,
+        cancellation: cancellation,
+        onProgress: (progress) {
+          if (progress.processed == 1) cancellation.cancel();
+        },
+      ),
+      throwsA(isA<CaptureCancelled>()),
+    );
+    expect(store.saved, hasLength(1));
   });
 
   test('treats a reply without content as no matching emails', () async {
@@ -142,7 +194,7 @@ void main() {
 
       final results = await session.messages(['a', 'gone', 'renew']).toList();
 
-      expect(api.batches, [3, 3, 1]);
+      expect(api.batches, [3, 1]);
       expect(refreshes, [null, 'original']);
       expect(results.map((result) => result.id), ['a', 'gone', 'renew']);
       expect(results.map((result) => result.message?.body), [
@@ -314,16 +366,7 @@ void main() {
         return (status: 429, json: const {});
       }
       if (id == 'quota' && attempt <= 2) {
-        return (
-          status: 403,
-          json: const {
-            'error': {
-              'errors': [
-                {'reason': 'userRateLimitExceeded'},
-              ],
-            },
-          },
-        );
+        return _quotaExceeded;
       }
       return _ok(_metadata(id));
     });
@@ -338,7 +381,7 @@ void main() {
   });
 
   test('stops after bounded retries and never retries other denials', () async {
-    for (final (status, requests) in [(503, 5), (403, 1)]) {
+    for (final (status, requests) in [(503, 7), (403, 1)]) {
       final api = _GmailApi((_, _) => (status: status, json: const {}));
       final session = api.open();
       addTearDown(session.close);
@@ -355,6 +398,107 @@ void main() {
       );
       expect(api.requests, hasLength(requests));
       expect(api.waits, hasLength(requests - 1));
+    }
+  });
+
+  test('explains when Gmail keeps reporting a rate limit', () async {
+    final api = _GmailApi((_, _) => _quotaExceeded);
+    final session = api.open();
+    addTearDown(session.close);
+    final rateLimited = throwsA(
+      isA<GmailException>()
+          .having((error) => error.status, 'status', 403)
+          .having(
+            (error) => error.message,
+            'message',
+            "Gmail's request limit was reached. Try again in a few minutes.",
+          ),
+    );
+
+    await expectLater(session.list(), rateLimited);
+    expect(api.waits, [
+      for (final seconds in [1, 2, 4, 8, 16, 32]) Duration(seconds: seconds),
+    ]);
+    await expectLater(session.headers(['a', 'b']), rateLimited);
+  });
+
+  test('pauses once when headers use up the quota for a minute', () async {
+    final ids = List.generate(350, (index) => '$index');
+    var sent = 0;
+    late final _GmailApi api;
+    api = _GmailApi((uri, _) {
+      expect(api.waits, hasLength(sent++ < 300 ? 0 : 1));
+      return _ok(_metadata(uri.pathSegments.last));
+    });
+    final session = api.open();
+    addTearDown(session.close);
+
+    final headers = await session.headers(ids);
+
+    expect(headers.map((header) => header.id), ids);
+    expect(api.waits, const [Duration(minutes: 1)]);
+  });
+
+  test('counts failed batch parts toward the quota', () async {
+    final ids = List.generate(60, (index) => '$index');
+    final attempted = <String>{};
+    final api = _GmailApi((uri, _) {
+      final id = uri.pathSegments.last;
+      return attempted.add(id) ? (status: 503, json: const {}) : _ok(_raw(id));
+    });
+    final session = api.open();
+    addTearDown(session.close);
+
+    final results = await session.messages(ids).toList();
+
+    expect(results.map((result) => result.id), ids);
+    expect(api.batches, List.filled(12, 10));
+    // Five groups sent twice use up the quota for the first minute.
+    expect(api.waits, [
+      for (final seconds in [1, 1, 1, 1, 1, 55, 1]) Duration(seconds: seconds),
+    ]);
+  });
+
+  test('spaces requests evenly during a scan', () async {
+    final api = _GmailApi((uri, _) => _ok(_raw(uri.pathSegments.last)));
+    final session = api.open(null, true);
+    addTearDown(session.close);
+
+    await session.messages(List.generate(30, (index) => '$index')).toList();
+
+    expect(api.batches, [10, 10, 10]);
+    expect(api.waits, List.filled(2, const Duration(milliseconds: 7200)));
+  });
+
+  test('shares the quota between sessions of one mailbox', () async {
+    final api = _GmailApi((uri, _) => _ok(_metadata(uri.pathSegments.last)));
+    final ids = List.generate(300, (index) => '$index');
+    for (final waits in [0, 1]) {
+      final session = api.open();
+      await session.headers(ids);
+      session.close();
+      expect(api.waits, hasLength(waits));
+    }
+  });
+
+  test('repeats a request after a dropped connection, up to a limit', () async {
+    for (final (drops, succeeds) in [(3, true), (4, false)]) {
+      final api = _GmailApi((uri, _) => _ok(_metadata(uri.pathSegments.last)))
+        ..drops = drops;
+      final session = api.open();
+      addTearDown(session.close);
+
+      final headers = session.headers(['a', 'b']);
+      if (succeeds) {
+        expect(await headers, hasLength(2));
+      } else {
+        await expectLater(headers, throwsA(isA<GmailException>()));
+      }
+      expect(api.waits, const [
+        Duration(seconds: 1),
+        Duration(seconds: 2),
+        Duration(seconds: 4),
+      ]);
     }
   });
 
@@ -566,7 +710,14 @@ void main() {
 
 class _CheckpointStore extends CointrailStore {
   InboxCursor current = const InboxCursor(token: 'connected');
+  final saved = <SavedTransaction>[];
   String? _headers;
+
+  @override
+  Future<bool> saveTransaction(SavedTransaction transaction) async {
+    saved.add(transaction);
+    return true;
+  }
 
   @override
   Future<InboxCursor?> cursor(String id) async => current;
@@ -589,11 +740,12 @@ class _CheckpointStore extends CointrailStore {
   Future<String?> inboxCacheDirectory() async => null;
 }
 
-Future<void> Function(List<MailRule> rules) _mailboxSync(
-  _GmailApi api,
-  CointrailStore store,
-  InboxCache cache,
-) {
+const _mailbox = MailboxAccount.gmail(
+  id: 'mailbox',
+  username: 'me@example.org',
+);
+
+MailWorkspace _workspace(_GmailApi api, CointrailStore store) {
   TestWidgetsFlutterBinding.ensureInitialized();
   final messenger =
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
@@ -604,9 +756,32 @@ Future<void> Function(List<MailRule> rules) _mailboxSync(
   addTearDown(
     () => messenger.setMockMethodCallHandler(GmailAuth.channel, null),
   );
-  final workspace = MailWorkspace(store, gmailTransport: api.request);
+  return MailWorkspace(store, gmailTransport: api.request);
+}
+
+Future<void> _scan(
+  _GmailApi api,
+  CointrailStore store, {
+  required void Function(CaptureProgress) onProgress,
+  CaptureCancellation? cancellation,
+}) => _workspace(api, store).captureAccount(
+  _mailbox,
+  [_rule()],
+  categorySettings: CategoryRuleSettings(),
+  start: DateTime(2026, 1, 2),
+  end: DateTime(2026, 1, 31),
+  onProgress: onProgress,
+  cancellation: cancellation,
+);
+
+Future<void> Function(List<MailRule> rules) _mailboxSync(
+  _GmailApi api,
+  CointrailStore store,
+  InboxCache cache,
+) {
+  final workspace = _workspace(api, store);
   return (rules) => workspace.syncAccount(
-    const MailboxAccount.gmail(id: 'mailbox', username: 'me@example.org'),
+    _mailbox,
     rules,
     categorySettings: CategoryRuleSettings(),
     cache: cache,
@@ -672,6 +847,17 @@ typedef _Reply = ({int status, Map<String, Object?> json});
 
 _Reply _ok(Map<String, Object?> json) => (status: 200, json: json);
 
+const _Reply _quotaExceeded = (
+  status: 403,
+  json: {
+    'error': {
+      'errors': [
+        {'reason': 'userRateLimitExceeded'},
+      ],
+    },
+  },
+);
+
 Map<String, Object?> _listing(List<String> ids) => {
   'messages': [
     for (final id in ids) {'id': id},
@@ -705,14 +891,19 @@ Map<String, Object?> _metadata(
   },
 };
 
-Map<String, Object?> _raw(String id, {Uint8List? bytes}) => {
+Map<String, Object?> _raw(
+  String id, {
+  Uint8List? bytes,
+  String sender = 'bank@example.org',
+  String? body,
+}) => {
   'id': id,
   'labelIds': ['INBOX'],
   'raw': base64Url.encode(
     bytes ??
         utf8.encode(
-          'From: bank@example.org\r\nSubject: Payment confirmation\r\n\r\n'
-          'Paid with message $id',
+          'From: $sender\r\nSubject: Payment confirmation\r\n\r\n'
+          '${body ?? 'Paid with message $id'}',
         ),
   ),
 };
@@ -724,15 +915,24 @@ class _GmailApi {
   final requests = <Uri>[];
   final batches = <int>[];
   final waits = <Duration>[];
+  var drops = 0;
+  var _elapsed = Duration.zero;
+  late final _quota = GmailQuota(elapsed: () => _elapsed);
 
-  GmailSession open([List<String?>? tokens]) => GmailSession.open(
-    getToken: ({rejectedToken}) async {
-      tokens?.add(rejectedToken);
-      return rejectedToken == null ? 'original' : 'renewed';
-    },
-    transport: request,
-    wait: (delay) async => waits.add(delay),
-  );
+  GmailSession open([List<String?>? tokens, bool spreadRequests = false]) =>
+      GmailSession.open(
+        getToken: ({rejectedToken}) async {
+          tokens?.add(rejectedToken);
+          return rejectedToken == null ? 'original' : 'renewed';
+        },
+        transport: request,
+        wait: (delay) async {
+          waits.add(delay);
+          _elapsed += delay;
+        },
+        quota: _quota,
+        spreadRequests: spreadRequests,
+      );
 
   Future<GmailHttpResponse> request(
     String method,
@@ -743,6 +943,10 @@ class _GmailApi {
     String? contentType,
   }) async {
     requests.add(uri);
+    if (drops > 0) {
+      drops--;
+      throw const SocketException('Connection dropped');
+    }
     if (method == 'GET') {
       final response = respond(uri, accessToken);
       return (

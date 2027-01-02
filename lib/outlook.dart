@@ -105,6 +105,7 @@ class OutlookSession implements MailboxSession {
   final OutlookHttpTransport? _transport;
   final Future<void> Function(Duration) _wait;
   final HttpClient? _client;
+  final _closed = Completer<void>();
   final _headers = <String, MailHeader>{};
 
   /// Messages whose download failed for a reason specific to that message.
@@ -746,7 +747,7 @@ class OutlookSession implements MailboxSession {
       'status': ?status,
       'delayMs': delay.inMilliseconds,
     });
-    return _wait(delay);
+    return Future.any([_wait(delay), _closed.future]);
   }
 
   static String _batchBody(List<Uri> urls, List<int> pending) => jsonEncode({
@@ -833,7 +834,10 @@ class OutlookSession implements MailboxSession {
   }
 
   @override
-  void close() => _client?.close(force: true);
+  void close() {
+    if (!_closed.isCompleted) _closed.complete();
+    _client?.close(force: true);
+  }
 
   static Uri _uri(List<String> path, [Map<String, String>? query]) => Uri(
     scheme: 'https',

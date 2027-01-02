@@ -34,6 +34,47 @@ class GmailException implements Exception {
   String toString() => message;
 }
 
+/// Tracks the quota that one Gmail user has spent, across sessions.
+class GmailQuota {
+  GmailQuota({Duration Function()? elapsed})
+    : _elapsed = elapsed ?? _startClock();
+
+  // Gmail's limit for one user of one Google Cloud project.
+  static const _limit = 6000;
+  static const _spreadLimit = 5000;
+  static const _window = Duration(minutes: 1);
+
+  final Duration Function() _elapsed;
+  final _uses = <({Duration at, int units})>[];
+
+  static Duration Function() _startClock() {
+    final clock = Stopwatch()..start();
+    return () => clock.elapsed;
+  }
+
+  /// Reserves [units] and returns how long to wait before spending them. With
+  /// [spread], requests are spaced evenly instead of sent until the limit.
+  Duration reserve(int units, {bool spread = false}) {
+    final now = _elapsed();
+    _uses.removeWhere((use) => now - use.at >= _window);
+    var at = now;
+    if (_uses.lastOrNull case final last?) {
+      final next = spread
+          ? last.at + _window * (last.units / _spreadLimit)
+          : last.at;
+      if (next > at) at = next;
+    }
+    var used = _uses.fold(0, (total, use) => total + use.units);
+    for (final use in _uses) {
+      if (used + units <= _limit) break;
+      used -= use.units;
+      if (use.at + _window > at) at = use.at + _window;
+    }
+    _uses.add((at: at, units: units));
+    return at - now;
+  }
+}
+
 typedef _Metadata = ({MailHeader header, int? size, bool inInbox});
 
 class GmailSession implements MailboxSession {
@@ -41,8 +82,11 @@ class GmailSession implements MailboxSession {
     required this._getToken,
     GmailHttpTransport? transport,
     Future<void> Function(Duration)? wait,
+    GmailQuota? quota,
+    this.spreadRequests = false,
   }) : _transport = transport,
        _wait = wait ?? Future<void>.delayed,
+       _quota = quota ?? GmailQuota(),
        _client = transport == null
            ? (HttpClient()..connectionTimeout = const Duration(seconds: 12))
            : null;
@@ -50,9 +94,12 @@ class GmailSession implements MailboxSession {
   static const _host = 'gmail.googleapis.com';
   static const _inbox = 'INBOX';
   static const _metadataBatchSize = 50;
+  static const _senderGroupSize = 20;
   static const _maxMetadataEntries = 1000;
   static const _maxMessageBytes = 10 * 1024 * 1024;
   static const _targetGroupBytes = 4 * 1024 * 1024;
+  // Groups up to ten messages whose sizes haven't been read.
+  static const _unknownMessageBytes = _targetGroupBytes ~/ 10;
   static const _maxRawResponseBytes = (_maxMessageBytes + 2) ~/ 3 * 4 + 4096;
   static const _maxBatchResponseBytes = 24 * 1024 * 1024;
   static const _maxJsonBytes = 8 * 1024 * 1024;
@@ -62,8 +109,12 @@ class GmailSession implements MailboxSession {
     Duration(seconds: 2),
     Duration(seconds: 4),
     Duration(seconds: 8),
+    Duration(seconds: 16),
+    Duration(seconds: 32),
   ];
+  static const _connectionRetries = 3;
   static final _senderAddress = RegExp(r'^[a-z0-9._+-]+@[a-z0-9.-]+$');
+  static final _whitespace = RegExp(r'\s+');
   static final _headerNewline = RegExp(r'[\r\n]+[\t ]*');
   static final _contentId = RegExp(r'^<response-(\d+)>$');
   static final _statusLine = RegExp(r'^HTTP/\d(?:\.\d)? (\d{3})(?: |$)');
@@ -75,7 +126,12 @@ class GmailSession implements MailboxSession {
   final GmailAccessToken _getToken;
   final GmailHttpTransport? _transport;
   final Future<void> Function(Duration) _wait;
+  final GmailQuota _quota;
+
+  /// Spaces requests evenly, for long work that runs beside other tasks.
+  final bool spreadRequests;
   final HttpClient? _client;
+  final _closed = Completer<void>();
   final _metadata = <String, _Metadata>{};
   String? _token;
 
@@ -136,42 +192,53 @@ class GmailSession implements MailboxSession {
     MailboxHeaderReader? readHeaders,
   }) async {
     if (query.isEmpty) return _list(isCurrent: isCurrent);
-    final senders = query.senders.map((sender) => sender.toLowerCase()).toSet();
-    final candidates = <String>{};
-
-    if (senders.isNotEmpty && senders.every(_senderAddress.hasMatch)) {
-      final terms = senders.map((sender) => 'from:$sender').toList();
-      // Keep the query bounded while combining several exact sender candidates.
-      for (var index = 0; index < terms.length; index += 20) {
-        if (isCurrent?.call() == false) return [];
-        final group = terms.skip(index).take(20).join(' ');
-        candidates.addAll(await _list(query: '{$group}', isCurrent: isCurrent));
-      }
-    } else {
-      candidates.addAll(await _list(isCurrent: isCurrent));
-    }
-
-    final matching = <({String id, int received})>[];
-    final ids = candidates.toList();
-    for (var index = 0; index < ids.length; index += _metadataBatchSize) {
+    final senders = [
+      for (final sender in query.senders)
+        if (sender.isNotEmpty) 'from:${_searchTerm(sender.toLowerCase())}',
+    ];
+    if (senders.isEmpty && query.senders.isNotEmpty) return [];
+    final filters = _filters(query);
+    final ids = <String>{};
+    var index = 0;
+    do {
+      // Keep the query bounded while combining several senders.
+      final group = senders.skip(index).take(_senderGroupSize);
+      ids.addAll(
+        await _list(
+          query: [
+            if (group.isNotEmpty) '{${group.join(' ')}}',
+            ...filters,
+          ].join(' '),
+          isCurrent: isCurrent,
+        ),
+      );
       if (isCurrent?.call() == false) return [];
-      final group = ids.skip(index).take(_metadataBatchSize).toList();
-      for (final header in await (readHeaders ?? headers)(group)) {
-        // Gmail search indexes a different date than the RFC Date header.
-        if (!query.matches(header)) continue;
-        matching.add((
-          id: header.id!,
-          received: header.receivedAt?.millisecondsSinceEpoch ?? 0,
-        ));
-      }
-    }
-    matching.sort((a, b) {
-      final order = b.received.compareTo(a.received);
-      return order == 0 ? b.id.compareTo(a.id) : order;
-    });
-    AppLog.info('gmail.search_completed', {'matches': matching.length});
-    return [for (final match in matching) match.id];
+      index += _senderGroupSize;
+    } while (index < senders.length);
+    AppLog.info('gmail.search_completed', {'matches': ids.length});
+    return ids.toList();
   }
+
+  /// Gmail matches whole subject words, and dates by when it received the mail.
+  static List<String> _filters(MailboxQuery query) {
+    int seconds(DateTime day, [int days = 0]) =>
+        DateTime(day.year, day.month, day.day + days).millisecondsSinceEpoch ~/
+        1000;
+    final words = query.subject
+        .replaceAll('"', ' ')
+        .split(_whitespace)
+        .where((word) => word.isNotEmpty);
+    return [
+      if (query.subject.isNotEmpty)
+        'subject:(${words.map((word) => '"$word"').join(' ')})',
+      if (query.start case final start?) 'after:${seconds(start) - 1}',
+      if (query.end case final end?) 'before:${seconds(end, 1)}',
+    ];
+  }
+
+  static String _searchTerm(String sender) => _senderAddress.hasMatch(sender)
+      ? sender
+      : '"${sender.replaceAll('"', '')}"';
 
   @override
   Future<List<MailHeader>> headers(List<String> ids) async {
@@ -251,15 +318,12 @@ class GmailSession implements MailboxSession {
   Stream<MailboxDownload> messages(List<String> ids) async* {
     for (var index = 0; index < ids.length; index += _metadataBatchSize) {
       final window = ids.skip(index).take(_metadataBatchSize).toList();
-      final sizes = window.length == 1
-          ? const <String, _Metadata>{}
-          : await _readMetadata(window);
       var group = <String>[];
       var bytes = 0;
       for (final id in window) {
-        final estimate = sizes[id]?.size;
+        final estimate = _metadata[id]?.size;
         final size = estimate == null || estimate <= 0
-            ? _maxMessageBytes
+            ? _unknownMessageBytes
             : estimate;
         if (group.isNotEmpty && bytes + size > _targetGroupBytes) {
           yield* _download(group);
@@ -304,7 +368,7 @@ class GmailSession implements MailboxSession {
         yield (id: id, message: null, tooLarge: false);
         continue;
       }
-      _requireSuccess(response.status, 'raw');
+      _requireSuccess(response, 'raw');
       final result = parsed[index];
       if (result == null) {
         const error = GmailException('Gmail returned an invalid message.');
@@ -475,7 +539,14 @@ class GmailSession implements MailboxSession {
   }
 
   @override
-  void close() => _client?.close(force: true);
+  void close() {
+    if (!_closed.isCompleted) _closed.complete();
+    _client?.close(force: true);
+  }
+
+  /// Ends early when the session closes, so that the next request fails.
+  Future<void> _pause(Duration delay) =>
+      Future.any([_wait(delay), _closed.future]);
 
   static Uri _uri(List<String> path, [Map<String, dynamic>? query]) => Uri(
     scheme: 'https',
@@ -510,15 +581,37 @@ class GmailSession implements MailboxSession {
     var pending = List.generate(urls.length, (index) => index);
     var renewedRequests = 0;
     var retries = 0;
+    var connectionFailures = 0;
     while (true) {
+      await _reserveQuota(pending.length, operation);
       final token = await _accessToken();
-      final received = urls.length == 1
-          ? [await _request('GET', urls.single, token, operation, maxBytes)]
-          : await _postBatch(
-              [for (final index in pending) urls[index]],
-              token,
-              operation,
-            );
+      final List<GmailHttpResponse> received;
+      try {
+        received = urls.length == 1
+            ? [await _request('GET', urls.single, token, operation, maxBytes)]
+            : await _postBatch(
+                [for (final index in pending) urls[index]],
+                token,
+                operation,
+              );
+      } on Exception catch (error, stack) {
+        if (error is! IOException && error is! TimeoutException) rethrow;
+        if (connectionFailures == _connectionRetries) {
+          AppLog.error('gmail.request_failed', error, stack, {
+            'operation': operation,
+          });
+          throw const GmailException('Could not reach Gmail. Try again.');
+        }
+        final delay = _retryDelays[connectionFailures++];
+        AppLog.debug('gmail.reconnect_scheduled', {
+          'operation': operation,
+          'requests': pending.length,
+          'attempt': connectionFailures,
+          'delayMs': delay.inMilliseconds,
+        });
+        await _pause(delay);
+        continue;
+      }
       final rejected = <int>[];
       final failed = <int>[];
       for (final (offset, response) in received.indexed) {
@@ -550,10 +643,11 @@ class GmailSession implements MailboxSession {
         AppLog.debug('gmail.retry_scheduled', {
           'operation': operation,
           'requests': failed.length,
+          'status': responses[failed.first]!.status,
           'attempt': retries,
           'delayMs': delay.inMilliseconds,
         });
-        await _wait(delay);
+        await _pause(delay);
       }
       pending = [if (renew) ...rejected, if (retry) ...failed];
     }
@@ -569,9 +663,32 @@ class GmailSession implements MailboxSession {
     ];
   }
 
+  /// Waits until [requests] fit within Gmail's limit. Every request in a batch
+  /// counts, including those that fail.
+  Future<void> _reserveQuota(int requests, String operation) async {
+    final units =
+        requests *
+        switch (operation) {
+          'raw' => 60,
+          'metadata' => 20,
+          _ => 5,
+        };
+    final delay = _quota.reserve(units, spread: spreadRequests);
+    if (delay == Duration.zero) return;
+    AppLog.debug('gmail.quota_wait', {
+      'operation': operation,
+      'requests': requests,
+      'delayMs': delay.inMilliseconds,
+    });
+    await _pause(delay);
+  }
+
   static bool _isTemporary(GmailHttpResponse response) =>
-      response.status == HttpStatus.tooManyRequests ||
       response.status >= HttpStatus.internalServerError ||
+      _isRateLimited(response);
+
+  static bool _isRateLimited(GmailHttpResponse response) =>
+      response.status == HttpStatus.tooManyRequests ||
       (response.status == HttpStatus.forbidden &&
           _rateLimitReason.hasMatch(
             utf8.decode(response.body, allowMalformed: true),
@@ -604,7 +721,7 @@ class GmailSession implements MailboxSession {
     if (response.status == HttpStatus.unauthorized || _isTemporary(response)) {
       return List.filled(urls.length, response);
     }
-    _requireSuccess(response.status, operation);
+    _requireSuccess(response, operation);
 
     final responseType = ContentType.parse(
       response.contentType ?? 'application/octet-stream',
@@ -689,6 +806,10 @@ class GmailSession implements MailboxSession {
       return response;
     } on _ResponseTooLarge {
       rethrow;
+    } on IOException {
+      rethrow;
+    } on TimeoutException {
+      rethrow;
     } catch (error, stack) {
       AppLog.error('gmail.request_failed', error, stack, {
         'operation': operation,
@@ -736,24 +857,29 @@ class GmailSession implements MailboxSession {
     GmailHttpResponse response,
     String operation,
   ) {
-    _requireSuccess(response.status, operation);
+    _requireSuccess(response, operation);
     // Gmail sends no body when none of the requested fields have a value.
     if (response.status == HttpStatus.noContent) return const {};
     return _json(response.body);
   }
 
-  static void _requireSuccess(int status, String operation) {
+  static void _requireSuccess(GmailHttpResponse response, String operation) {
+    final status = response.status;
     if (status >= 200 && status < 300) return;
+    final rateLimited = _isRateLimited(response);
     final error = status == HttpStatus.unauthorized
         ? const MailboxReconnectRequired()
         : GmailException(
-            'Gmail could not complete the request.',
+            rateLimited
+                ? "Gmail's request limit was reached. Try again in a few minutes."
+                : 'Gmail could not complete the request.',
             status: status,
           );
     final stack = StackTrace.current;
     AppLog.error('gmail.api_failed', error, stack, {
       'operation': operation,
       'status': status,
+      'rateLimited': rateLimited,
     });
     Error.throwWithStackTrace(error, stack);
   }

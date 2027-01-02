@@ -119,6 +119,26 @@ class CaptureProgress {
   final int skipped;
 }
 
+class CaptureCancelled implements Exception {
+  const CaptureCancelled();
+}
+
+/// Lets the app stop a running mailbox scan.
+class CaptureCancellation {
+  final _cancelled = Completer<void>();
+
+  bool get isCancelled => _cancelled.isCompleted;
+  Future<void> get whenCancelled => _cancelled.future;
+
+  void cancel() {
+    if (!isCancelled) _cancelled.complete();
+  }
+
+  void check() {
+    if (isCancelled) throw const CaptureCancelled();
+  }
+}
+
 enum _CaptureOutcome { saved, duplicate, skipped }
 
 class CointrailStore {
@@ -385,7 +405,7 @@ class CointrailStore {
 }
 
 class MailWorkspace {
-  const MailWorkspace(
+  MailWorkspace(
     this.store, {
     this.openSession,
     this.gmailTransport,
@@ -399,17 +419,21 @@ class MailWorkspace {
 
   static const _gmailAuth = GmailAuth();
   static const _outlookAuth = OutlookAuth();
+  final _gmailQuotas = <String, GmailQuota>{};
 
   Future<T> withSession<T>(
     MailboxAccount account,
-    Future<T> Function(MailboxSession) action,
-  ) async {
+    Future<T> Function(MailboxSession) action, {
+    bool spreadRequests = false,
+  }) async {
     try {
       final session = switch (account.provider) {
         MailboxProvider.gmail => GmailSession.open(
           getToken: ({rejectedToken}) =>
               _gmailAuth.accessToken(account, rejectedToken: rejectedToken),
           transport: gmailTransport,
+          quota: _gmailQuotas.putIfAbsent(account.id, GmailQuota.new),
+          spreadRequests: spreadRequests,
         ),
         MailboxProvider.imap => await _connectImap(account),
         MailboxProvider.outlook => await _connectOutlook(account.id),
@@ -443,7 +467,13 @@ class MailWorkspace {
     );
   }
 
-  Future<MailboxSession> _connectImap(MailboxAccount account) async {
+  Future<MailboxSession> _connectImap(MailboxAccount account) async =>
+      ImapMailboxSession(
+        await _openImap(account),
+        reconnect: () => _openImap(account),
+      );
+
+  Future<ImapSession> _openImap(MailboxAccount account) async {
     final password = await store.password(account.id);
     if (password == null) {
       throw const MailboxReconnectRequired(
@@ -451,7 +481,7 @@ class MailWorkspace {
       );
     }
     try {
-      return await _signInImap(account, password);
+      return await (openSession ?? ImapSession.connect)(account, password);
     } on ImapAuthenticationFailed {
       throw const MailboxReconnectRequired(
         'The IMAP server rejected sign-in. Reconnect this mailbox.',
@@ -708,12 +738,15 @@ class MailWorkspace {
     required DateTime start,
     required DateTime end,
     required void Function(CaptureProgress) onProgress,
+    CaptureCancellation? cancellation,
   }) async {
     if (rules.isEmpty) return;
     void showStage(String stage) => onProgress(CaptureProgress(stage: stage));
     final bySender = _rulesBySender(rules);
     showStage('Connecting to mailbox…');
-    await withSession(account, (session) async {
+    Future<void> capture(MailboxSession session) async {
+      cancellation?.check();
+      unawaited(cancellation?.whenCancelled.then((_) => session.close()));
       showStage('Searching for emails…');
       final ids = (await session.search(
         MailboxQuery(
@@ -723,6 +756,7 @@ class MailWorkspace {
           scan: true,
         ),
       )).reversed.toList();
+      cancellation?.check();
       AppLog.debug('capture.search_completed', {'candidates': ids.length});
       var processed = 0;
       var saved = 0;
@@ -757,6 +791,7 @@ class MailWorkspace {
               skipped++;
           }
           showCounts();
+          cancellation?.check();
         },
       );
       if (session is OutlookSession && session.failedIds.isNotEmpty) {
@@ -764,7 +799,15 @@ class MailWorkspace {
           'Some emails could not be downloaded. Scan again to retry them.',
         );
       }
-    });
+    }
+
+    try {
+      await withSession(account, capture, spreadRequests: true);
+    } catch (_) {
+      // Closing the session makes its remaining work fail.
+      cancellation?.check();
+      rethrow;
+    }
   }
 
   Future<void> syncAccount(
@@ -998,14 +1041,17 @@ class MailWorkspace {
   }) async {
     for (var index = 0; index < ids.length; index += _scanBatchSize) {
       final batch = ids.skip(index).take(_scanBatchSize).toList();
-      final headers = cache == null
+      // A Gmail scan already filtered its IDs. Each download has the headers.
+      final headers = cache == null && session is GmailSession
+          ? null
+          : cache == null
           ? {
               for (final header in await session.headers(batch))
                 header.id!: header,
             }
           : await cachedHeaders(cache, accountId!, session, batch);
       final alreadySaved = session is OutlookSession
-          ? await _savedOutlook(session.mailboxId, batch, headers, bySender)
+          ? await _savedOutlook(session.mailboxId, batch, headers!, bySender)
           : const <String>{};
       await _scanBatch(
         session,
@@ -1049,7 +1095,7 @@ class MailWorkspace {
   Future<void> _scanBatch(
     MailboxSession session,
     List<String> batch,
-    Map<String, MailHeader> headers,
+    Map<String, MailHeader>? headers,
     Map<String, List<MailRule>> bySender,
     CategoryRuleSettings categorySettings, {
     bool logMessages = false,
@@ -1062,7 +1108,7 @@ class MailWorkspace {
       session.messages([
         for (final id in batch)
           if (!alreadySaved.contains(id) &&
-              bySender.containsKey(headers[id]?.sender))
+              (headers == null || bySender.containsKey(headers[id]?.sender)))
             id,
       ]),
     );
@@ -1072,19 +1118,15 @@ class MailWorkspace {
           onOutcome?.call(_CaptureOutcome.duplicate);
           continue;
         }
-        final header = headers[id];
+        final header = headers?[id];
         final email = logMessages
             ? <String, Object>{
                 'emailPosition': offset + index + 1,
-                if (header != null) ...{
-                  'sender': header.sender,
-                  'subject': header.subject,
-                  'sentDate': ?header.date?.toUtc().toIso8601String(),
-                },
+                if (header != null) ..._emailLogFields(header),
               }
             : null;
         final candidates = bySender[header?.sender];
-        if (candidates == null) {
+        if (headers != null && candidates == null) {
           _logCaptureOutcome(
             email,
             'skipped',
@@ -1094,7 +1136,7 @@ class MailWorkspace {
         } else {
           final outcome = await _captureMessage(
             downloads,
-            candidates,
+            (message) => candidates ?? bySender[message.header.sender],
             categorySettings,
             email: email,
             onTransactionSaved: onTransactionSaved,
@@ -1107,10 +1149,16 @@ class MailWorkspace {
     }
   }
 
+  Map<String, Object> _emailLogFields(MailHeader header) => {
+    'sender': header.sender,
+    'subject': header.subject,
+    'sentDate': ?header.date?.toUtc().toIso8601String(),
+  };
+
   /// Captures the next message from [downloads].
   Future<_CaptureOutcome> _captureMessage(
     StreamIterator<MailboxDownload> downloads,
-    List<MailRule> rules,
+    List<MailRule>? Function(MailMessage) rulesFor,
     CategoryRuleSettings categorySettings, {
     Map<String, Object>? email,
     Future<void> Function(SavedTransaction transaction)? onTransactionSaved,
@@ -1130,6 +1178,14 @@ class MailWorkspace {
     final message = download.message;
     if (message == null) {
       _logCaptureOutcome(email, 'skipped', reason: 'missing_message');
+      return _CaptureOutcome.skipped;
+    }
+    if (email != null && !email.containsKey('sender')) {
+      email.addAll(_emailLogFields(message.header));
+    }
+    final rules = rulesFor(message);
+    if (rules == null) {
+      _logCaptureOutcome(email, 'skipped', reason: 'no_sender_rule');
       return _CaptureOutcome.skipped;
     }
     for (final rule in rules) {

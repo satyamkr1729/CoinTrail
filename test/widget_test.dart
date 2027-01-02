@@ -1725,7 +1725,7 @@ void main() {
       await tester.tap(find.text(otherMailboxLabel).hitTestable().last);
       await tester.pumpAndSettle();
 
-      await tester.tap(find.text('Email sent date range'));
+      await tester.tap(find.text('Email date range'));
       await tester.pumpAndSettle();
       await tester.tap(find.byTooltip('Switch to input'));
       await tester.pumpAndSettle();
@@ -1741,13 +1741,9 @@ void main() {
       await tester.pump();
       await tester.pump(const Duration(milliseconds: 400));
       expect(searched.isCompleted, isTrue);
-      expect(find.text('Searching for emails…'), findsOneWidget);
-      expect(find.widgetWithText(AppBar, 'Scan mailbox'), findsOneWidget);
-      expect(
-        find.byTooltip('Filter by date', skipOffstage: false),
-        findsNothing,
-      );
-      expect(find.byType(NavigationBar), findsNothing);
+      final progress = find.text('Searching for emails…');
+      expect(progress, findsOneWidget);
+      expect(find.widgetWithText(AppBar, 'Email rules'), findsOneWidget);
       expect(
         commands[otherAccount.id]!.where(
           (command) => command.contains('SENTSINCE'),
@@ -1764,14 +1760,27 @@ void main() {
         isFalse,
       );
       await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(progress, findsNothing);
+      expect(_homeTitle('Analytics'), findsOneWidget);
+      await tester.tap(find.byTooltip('App menu'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Email rules'));
       await tester.pump();
-      expect(find.widgetWithText(AppBar, 'Scan mailbox'), findsOneWidget);
+      await tester.pump(const Duration(milliseconds: 400));
+      expect(progress, findsOneWidget);
 
       releaseSearch.complete();
       await tester.pumpAndSettle();
       const summary = '0 transactions added';
       expect(find.widgetWithText(SnackBar, summary), findsOneWidget);
-      expect(_homeTitle('Transactions'), findsOneWidget);
+      expect(find.widgetWithText(AppBar, 'Email rules'), findsOneWidget);
+      expect(find.byType(LinearProgressIndicator), findsNothing);
+      await tester.pageBack();
+      await tester.pumpAndSettle();
+      expect(_homeTitle('Analytics'), findsOneWidget);
+      await tester.tap(_homeDestination('Transactions'));
+      await tester.pumpAndSettle();
       expect(
         find.descendant(of: dateFilter, matching: find.text('Last month')),
         findsOneWidget,
@@ -1799,13 +1808,12 @@ void main() {
       const error = 'The server could not complete the IMAP request.';
       final errorToast = find.widgetWithText(SnackBar, '$error\n$summary');
       expect(errorToast, findsOneWidget);
-      expect(_homeTitle('Transactions'), findsOneWidget);
+      expect(find.widgetWithText(AppBar, 'Email rules'), findsOneWidget);
       expect(
         tester.widget<SnackBar>(errorToast).backgroundColor,
         Theme.of(tester.element(errorToast)).colorScheme.errorContainer,
       );
 
-      await _openEmailRules(tester);
       await tester.tap(find.text('Create & test rules'));
       await tester.pumpAndSettle();
       expect(
@@ -2108,6 +2116,38 @@ void main() {
     expect(tester.widget<TextField>(search).controller!.text, isEmpty);
     expect(noMatches, findsNothing);
     expect(first, findsOneWidget);
+  });
+
+  testWidgets('Scans at most 31 days of email', (tester) async {
+    await _pumpEmailRules(tester, ['Card payment'], connected: true);
+    await tester.tap(find.text('Scan mailbox'));
+    await tester.pumpAndSettle();
+    final scan = find.widgetWithText(FilledButton, 'Scan');
+    final error = find.text('Choose a range of 31 days or less.');
+    expect(tester.widget<FilledButton>(scan).onPressed, isNotNull);
+
+    for (final (end, allowed) in [
+      ('04/01/2025', false),
+      ('03/31/2025', true),
+    ]) {
+      await tester.tap(find.text('Email date range'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Switch to input'));
+      await tester.pumpAndSettle();
+      final fields = find.descendant(
+        of: find.byType(DateRangePickerDialog),
+        matching: find.byType(TextField),
+      );
+      await tester.enterText(fields.first, '03/01/2025');
+      await tester.enterText(fields.last, end);
+      await tester.tap(find.text('Apply'));
+      await tester.pumpAndSettle();
+      expect(error, allowed ? findsNothing : findsOneWidget);
+      expect(
+        tester.widget<FilledButton>(scan).onPressed,
+        allowed ? isNotNull : isNull,
+      );
+    }
   });
 
   testWidgets('Keeps the no rules message while searching email rules', (

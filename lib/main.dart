@@ -282,11 +282,12 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   bool _workspaceLoading = true;
   bool _loading = false;
   bool _opening = false;
-  bool _writingTransactions = false;
+  Completer<void>? _transactionWrite;
   bool _active = true;
   bool _inboxLoadFailed = false;
   String? _storageError;
   CaptureProgress? _captureProgress;
+  CaptureCancellation? _captureCancellation;
   bool _syncPending = false;
   bool _rulesSyncPending = false;
   bool _inboxUpdatePending = false;
@@ -306,6 +307,9 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
         if (rule.name.toLowerCase().contains(query)) rule,
     ];
   }
+
+  bool get _writingTransactions => _transactionWrite != null;
+  bool get _mailboxesBusy => _opening || _captureProgress != null;
 
   int get _total => _messageIds.length;
   int get _pages => _total == 0 ? 1 : (_total + _pageSize - 1) ~/ _pageSize;
@@ -582,7 +586,11 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
 
   Future<void> _editInboxSearch() async {
     final account = _account;
-    final search = await showInboxSearch(context, _search);
+    final search = await showInboxSearch(
+      context,
+      _search,
+      matchesSubjectWords: account?.provider == MailboxProvider.gmail,
+    );
     if (!mounted || search == null || _account != account) return;
     await _applyInboxSearch(search);
   }
@@ -785,6 +793,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   }
 
   Future<void> _reloadAllMailboxes() async {
+    if (_captureProgress != null) return;
     final elapsed = Stopwatch()..start();
     final waiting = _mailboxReload != null;
     AppLog.debug('sync.reload_requested', {
@@ -836,9 +845,8 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
 
   Future<void> _reloadMailbox(MailboxAccount account) async {
     if (_mailboxReload != null ||
-        _opening ||
+        _mailboxesBusy ||
         _editingMailbox ||
-        _captureProgress != null ||
         _writingTransactions ||
         !_accounts.contains(account)) {
       return;
@@ -940,7 +948,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     final account = _account;
     final expectedGeneration = _generation;
     final categorySettings = _categorySettings;
-    if (_opening ||
+    if (_mailboxesBusy ||
         _loading ||
         account == null ||
         expectedGeneration == null ||
@@ -1045,7 +1053,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   }
 
   Future<void> _showInbox({MailboxAccount? mailbox}) async {
-    if (_inboxRoute != null) return;
+    if (_inboxRoute != null || _mailboxesBusy) return;
     if (mailbox != null && !_accounts.contains(mailbox)) return;
     if (mailbox != null &&
         (mailbox.id != _account?.id ||
@@ -1115,7 +1123,9 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
                   action: FloatingActionButton(
                     heroTag: null,
                     tooltip: 'Add mailbox',
-                    onPressed: _opening || _editingMailbox ? null : _addMailbox,
+                    onPressed: _mailboxesBusy || _editingMailbox
+                        ? null
+                        : _addMailbox,
                     child: const Icon(Icons.add),
                   ),
                   child: Column(
@@ -1161,7 +1171,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
         leading: _mailboxIcon(account.provider, 24),
         title: Text(account.username),
         subtitle: reconnectRequired ? const Text('Reconnect required') : null,
-        onTap: _opening ? null : () => _showInbox(mailbox: account),
+        onTap: _mailboxesBusy ? null : () => _showInbox(mailbox: account),
         trailing: Row(
           mainAxisSize: MainAxisSize.min,
           children: [
@@ -1172,7 +1182,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
                 tooltip: 'Reload mailbox',
                 onPressed:
                     _mailboxReload == null &&
-                        !_opening &&
+                        !_mailboxesBusy &&
                         !_editingMailbox &&
                         !reconnectRequired
                     ? () => _reloadMailbox(account)
@@ -1204,6 +1214,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
 
   Future<void> _showEmailRules() async {
     if (!widget.androidSync &&
+        _captureProgress == null &&
         _account != null &&
         _generation == null &&
         !_loading &&
@@ -1217,7 +1228,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
       _emailRuleSearch,
       _inboxChanges,
     ]);
-    final scan = await Navigator.of(context).push<_MailboxScan>(
+    await Navigator.of(context).push<void>(
       MaterialPageRoute(
         builder: (pageContext) => Scaffold(
           appBar: AppBar(title: const Text('Email rules')),
@@ -1235,9 +1246,6 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
         ),
       ),
     );
-    if (mounted && scan != null) {
-      await _captureTransactions(scan);
-    }
   }
 
   Future<void> _requestMailboxScan(BuildContext pageContext) async {
@@ -1252,11 +1260,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
         initialAccount: initialAccount,
       ),
     );
-    if (scan != null &&
-        pageContext.mounted &&
-        ModalRoute.isCurrentOf(pageContext) == true) {
-      Navigator.of(pageContext).pop(scan);
-    }
+    if (scan != null && mounted) await _captureTransactions(scan);
   }
 
   Future<void> _showCategoryRules() async {
@@ -1381,6 +1385,21 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   Future<void> _reloadTransactions() async {
     final transactions = await widget.store.transactions();
     if (mounted) setState(() => _transactions = transactions);
+  }
+
+  /// Reads again when a transaction write overlaps the read.
+  Future<void> _reloadCapturedTransactions() async {
+    while (true) {
+      await _transactionWrite?.future;
+      final current = _transactions;
+      final transactions = await widget.store.transactions();
+      if (!mounted) return;
+      if (!_writingTransactions && identical(_transactions, current)) {
+        setState(() => _transactions = transactions);
+        return;
+      }
+      AppLog.debug('capture.transactions_reload_retried');
+    }
   }
 
   Future<void> _openAddTransaction() async {
@@ -1537,20 +1556,17 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     String? errorMessage,
     Map<String, Object> fields = const {},
   }) async {
-    if (_writingTransactions || _captureProgress != null) {
+    if (_writingTransactions) {
       AppLog.error(
         'transaction.${operation}_rejected',
         StateError('Another write is running.'),
         StackTrace.current,
-        {
-          ...fields,
-          'writing': _writingTransactions,
-          'capturing': _captureProgress != null,
-        },
+        fields,
       );
       return false;
     }
-    setState(() => _writingTransactions = true);
+    final running = Completer<void>();
+    setState(() => _transactionWrite = running);
     try {
       await (_mailboxReload?.completion ?? _sync);
       await write();
@@ -1562,8 +1578,9 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
       if (mounted && errorMessage != null) _notice(errorMessage, error: true);
       return false;
     } finally {
+      running.complete();
       if (mounted) {
-        setState(() => _writingTransactions = false);
+        setState(() => _transactionWrite = null);
         if (_active && _syncPending) unawaited(_syncAccounts());
         if (widget.androidSync) {
           unawaited(_updateTransactionsFromStorage());
@@ -1576,7 +1593,8 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   Future<void> _captureTransactions(_MailboxScan scan) async {
     final (account: account, range: range) = scan;
     final categorySettings = _categorySettings;
-    if (_captureProgress != null ||
+    if (_mailboxesBusy ||
+        _editingMailbox ||
         _rules.isEmpty ||
         categorySettings == null ||
         !_accounts.contains(account)) {
@@ -1588,7 +1606,11 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     AppLog.debug('capture.requested', {'mailboxes': _accounts.length});
     AppLog.info('capture.started', {'rules': rules.length});
     var progress = const CaptureProgress(stage: 'Waiting for mailbox sync…');
-    setState(() => _captureProgress = progress);
+    final cancellation = CaptureCancellation();
+    _setInboxState(() {
+      _captureProgress = progress;
+      _captureCancellation = cancellation;
+    });
     Map<String, Object> captureStats() => {
       'candidates': ?progress.total,
       'processed': progress.processed,
@@ -1598,12 +1620,15 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
       'elapsedMs': elapsed.elapsedMilliseconds,
     };
     String? failure;
-    try {
+    var cancelled = false;
+    var capturing = false;
+    Future<void> capture() async {
       await (_mailboxReload?.completion ?? _sync);
-      if (!mounted) return;
-      await _withMailbox(
-        account.id,
-        () => _workspace.captureAccount(
+      await _withMailbox(account.id, () async {
+        if (!mounted) return;
+        cancellation.check();
+        capturing = true;
+        await _workspace.captureAccount(
           account,
           rules,
           categorySettings: categorySettings,
@@ -1611,11 +1636,27 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
           end: range.end,
           onProgress: (update) {
             progress = update;
-            if (mounted) setState(() => _captureProgress = update);
+            if (mounted) _setInboxState(() => _captureProgress = update);
           },
+          cancellation: cancellation,
+        );
+      });
+    }
+
+    try {
+      final running = capture();
+      // A scan that is still waiting for the mailbox can stop immediately.
+      await Future.any([
+        running,
+        cancellation.whenCancelled.then(
+          (_) => capturing ? running : throw const CaptureCancelled(),
         ),
-      );
+      ]);
+      if (!mounted) return;
       AppLog.info('capture.completed', captureStats());
+    } on CaptureCancelled {
+      AppLog.info('capture.cancelled', captureStats());
+      cancelled = true;
     } catch (error, stack) {
       AppLog.error('capture.failed', error, stack, captureStats());
       if (error is MailboxReconnectRequired) await _reloadReconnectStatus();
@@ -1623,22 +1664,25 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     }
     if (!mounted) return;
     try {
-      await _reloadTransactions();
+      // Nothing was saved unless the emails were listed.
+      if (progress.total != null) await _reloadCapturedTransactions();
     } catch (error, stack) {
       AppLog.error('capture.transactions_reload_failed', error, stack);
       failure ??= 'Saved transactions could not be loaded.';
     }
     if (!mounted) return;
-    _transactionAddState.value = TransactionAddState.enabled;
-    setState(() {
+    _setInboxState(() {
       _captureProgress = null;
-      _homeDestination = _HomeDestination.transactions;
+      _captureCancellation = null;
     });
-    final summary = progress.saved == 1
-        ? '1 transaction added'
-        : '${progress.saved} transactions added';
     _notice(
-      failure == null ? summary : '$failure\n$summary',
+      [
+        if (cancelled) 'Scan cancelled.',
+        ?failure,
+        progress.saved == 1
+            ? '1 transaction added'
+            : '${progress.saved} transactions added',
+      ].join('\n'),
       error: failure != null,
     );
     if (_active && _syncPending) unawaited(_syncAccounts());
@@ -1648,8 +1692,17 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     }
   }
 
+  void _cancelCapture() {
+    final cancellation = _captureCancellation;
+    if (cancellation == null || cancellation.isCancelled) return;
+    AppLog.debug('capture.cancel_requested', {
+      'processed': _captureProgress?.processed ?? 0,
+    });
+    _setInboxState(cancellation.cancel);
+  }
+
   Future<void> _addMailbox() async {
-    if (_editingMailbox) return;
+    if (_mailboxesBusy || _editingMailbox) return;
     AppLog.debug('mailbox.add_opened', {'mailboxes': _accounts.length});
     _setInboxState(() => _editingMailbox = true);
     try {
@@ -1844,7 +1897,9 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   );
 
   bool _canEditMailbox(MailboxAccount account) =>
-      !_opening && !_editingMailbox && _mailboxReload?.mailboxId != account.id;
+      !_mailboxesBusy &&
+      !_editingMailbox &&
+      _mailboxReload?.mailboxId != account.id;
 
   Future<void> _disconnectMailbox(MailboxAccount account) async {
     if (!_canEditMailbox(account)) return;
@@ -1922,9 +1977,6 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
-    if (_captureProgress case final progress?) {
-      return _captureScreen(progress);
-    }
     final menuAvailable = _categorySettings != null && !_writingTransactions;
     // The header stays outside the drawer and its scrim.
     return ScrollNotificationObserver(
@@ -2116,7 +2168,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
                             onConnectMailbox:
                                 _accounts.isEmpty &&
                                     _storageError == null &&
-                                    !_opening
+                                    !_mailboxesBusy
                                 ? _addMailbox
                                 : null,
                             addState: _transactionAddState,
@@ -2196,7 +2248,10 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
           IconButton(
             tooltip: 'Reload all mailboxes',
             onPressed:
-                _workspaceLoading || _writingTransactions || _accounts.isEmpty
+                _workspaceLoading ||
+                    _writingTransactions ||
+                    _captureProgress != null ||
+                    _accounts.isEmpty
                 ? null
                 : _reloadAllMailboxes,
             icon: const Icon(Icons.refresh),
@@ -2236,51 +2291,50 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     );
   }
 
-  Widget _captureScreen(CaptureProgress progress) {
+  Widget _captureStatus(CaptureProgress progress) {
     final total = progress.total;
-    return PopScope(
-      canPop: false,
-      child: Scaffold(
-        appBar: AppBar(title: const Text('Scan mailbox')),
-        body: SafeArea(
-          child: Center(
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 420),
-              child: Padding(
-                padding: const EdgeInsets.all(24),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    LinearProgressIndicator(
-                      value: total == null
-                          ? null
-                          : total == 0
-                          ? 1
-                          : progress.processed / total,
+    final cancelling = _captureCancellation?.isCancelled ?? false;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        LinearProgressIndicator(
+          value: total == null
+              ? null
+              : total == 0
+              ? 1
+              : progress.processed / total,
+        ),
+        const SizedBox(height: 8),
+        Row(
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Semantics(
+                    // Announces each stage and the total, not every count.
+                    liveRegion: total == null || progress.processed == 0,
+                    child: Text(
+                      total == null
+                          ? progress.stage
+                          : 'Processed ${progress.processed} of $total emails',
                     ),
-                    const SizedBox(height: 16),
-                    Semantics(
-                      liveRegion: true,
-                      child: Text(
-                        total == null
-                            ? progress.stage
-                            : 'Processed ${progress.processed} of $total emails',
-                        textAlign: TextAlign.center,
-                      ),
-                    ),
-                    if (total != null)
-                      Text(
-                        'Saved ${progress.saved}',
-                        textAlign: TextAlign.center,
-                      ),
-                  ],
-                ),
+                  ),
+                  if (total != null) Text('Saved ${progress.saved}'),
+                ],
               ),
             ),
-          ),
+            TextButton(
+              onPressed: cancelling ? null : _cancelCapture,
+              child: Text(cancelling ? 'Cancelling…' : 'Cancel'),
+            ),
+          ],
         ),
-      ),
+        Text(
+          'Mailbox actions are unavailable until the scan finishes.',
+          style: Theme.of(context).textTheme.bodySmall,
+        ),
+      ],
     );
   }
 
@@ -2296,7 +2350,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   );
 
   Widget _addMailboxButton() => FilledButton.tonalIcon(
-    onPressed: _opening || _editingMailbox ? null : _addMailbox,
+    onPressed: _mailboxesBusy || _editingMailbox ? null : _addMailbox,
     icon: const Icon(Icons.add, size: 19),
     label: const Text('Add mailbox'),
   );
@@ -2478,7 +2532,14 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
                       maxLines: 1,
                       overflow: TextOverflow.ellipsis,
                     ),
-                    Text(formatInboxDate(context, header)),
+                    Text(
+                      formatInboxDate(
+                        context,
+                        _account?.provider == MailboxProvider.gmail
+                            ? header.receivedAt ?? header.date
+                            : header.date,
+                      ),
+                    ),
                   ],
                 ),
                 trailing: Icon(
@@ -2554,12 +2615,16 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
         runSpacing: 8,
         children: [
           FilledButton.icon(
-            onPressed: _opening ? null : _showInbox,
+            onPressed: _mailboxesBusy ? null : _showInbox,
             icon: const Icon(Icons.add),
             label: const Text('Create & test rules'),
           ),
           FilledButton.tonalIcon(
-            onPressed: _opening || _accounts.isEmpty || _rules.isEmpty
+            onPressed:
+                _mailboxesBusy ||
+                    _editingMailbox ||
+                    _accounts.isEmpty ||
+                    _rules.isEmpty
                 ? null
                 : onScan,
             icon: const Icon(Icons.manage_search),
@@ -2567,6 +2632,11 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
           ),
         ],
       ),
+      if (_captureProgress case final progress?)
+        Padding(
+          padding: const EdgeInsets.only(top: 12),
+          child: _captureStatus(progress),
+        ),
       if (_accounts.isEmpty && _rules.isNotEmpty)
         const Padding(
           padding: EdgeInsets.only(top: 12),
@@ -2672,16 +2742,22 @@ class _ScanMailboxDialogState extends State<_ScanMailboxDialog> {
       firstDate: DateTime(1),
       lastDate: _today,
       initialDateRange: _range,
-      helpText: 'Email sent date range',
+      helpText: 'Email date range',
       saveText: 'Apply',
       confirmText: 'Apply',
+      selectableDayPredicate: isEmailDateSelectable,
     );
-    if (mounted && range != null) setState(() => _range = range);
+    if (range == null || !mounted) return;
+    AppLog.debug('capture.date_range_selected', {
+      'valid': emailDateRangeError(range) == null,
+    });
+    setState(() => _range = range);
   }
 
   @override
   Widget build(BuildContext context) {
     final dates = MaterialLocalizations.of(context);
+    final rangeError = emailDateRangeError(_range);
     return AlertDialog(
       title: const Text('Scan mailbox'),
       scrollable: true,
@@ -2709,12 +2785,20 @@ class _ScanMailboxDialogState extends State<_ScanMailboxDialog> {
             OutlinedButton.icon(
               onPressed: _chooseDates,
               icon: const Icon(Icons.date_range_outlined),
-              label: const Text('Email sent date range'),
+              label: const Text('Email date range'),
             ),
             Text(
               '${dates.formatMediumDate(_range.start)} – '
               '${dates.formatMediumDate(_range.end)}',
             ),
+            if (rangeError != null)
+              Semantics(
+                liveRegion: true,
+                child: Text(
+                  rangeError,
+                  style: TextStyle(color: Theme.of(context).colorScheme.error),
+                ),
+              ),
           ],
         ),
       ),
@@ -2724,8 +2808,11 @@ class _ScanMailboxDialogState extends State<_ScanMailboxDialog> {
           child: const Text('Cancel'),
         ),
         FilledButton(
-          onPressed: () =>
-              Navigator.of(context).pop((account: _account, range: _range)),
+          onPressed: rangeError == null
+              ? () =>
+                    Navigator.of(context)
+                        .pop((account: _account, range: _range))
+              : null,
           child: const Text('Scan'),
         ),
       ],
