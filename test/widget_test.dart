@@ -1078,6 +1078,7 @@ void main() {
     expect(colors.surfaceContainerHigh, const Color(0xff383838));
     expect(colors.surfaceContainerHighest, const Color(0xff424242));
     expect(colors.outlineVariant, const Color(0xff505050));
+    _expectAddMatchesAppIcon(tester);
 
     for (final text in [colors.onSurface, colors.onSurfaceVariant]) {
       for (final surface in [
@@ -1135,6 +1136,7 @@ void main() {
     expect(colors.surface, const Color(0xfff7f9fd));
     expect(theme.scaffoldBackgroundColor, const Color(0xfff7f9fd));
     expect(colors.surfaceContainerLow, Colors.white);
+    _expectAddMatchesAppIcon(tester);
   });
 
   testWidgets('Shows Transactions and offers to connect the first mailbox', (
@@ -1179,7 +1181,7 @@ void main() {
     expect(find.text('Capture transactions'), findsNothing);
   });
 
-  testWidgets('Fits the home navigation and add action in one footer row', (
+  testWidgets('Floats Add above the full-width home navigation', (
     tester,
   ) async {
     tester.view
@@ -1232,7 +1234,8 @@ void main() {
 
     expectSelectedColors('Transactions');
     expect(tester.widget<FloatingActionButton>(add).tooltip, 'Add transaction');
-    final beforeInset = tester.getRect(add);
+    final addBeforeInset = tester.getRect(add);
+    final pillBeforeInset = tester.getRect(pill);
     tester.view
       ..padding = const FakeViewPadding(bottom: 24)
       ..viewPadding = const FakeViewPadding(bottom: 24);
@@ -1240,11 +1243,28 @@ void main() {
 
     final transactionsPill = tester.getRect(pill);
     final addRect = tester.getRect(add);
+    expect(transactionsPill.left, 16);
+    expect(transactionsPill.right, 360 - 16);
     expect(transactionsPill.height, 48);
     expect(addRect.size, const Size.square(56));
-    expect(addRect.bottom, beforeInset.bottom - 24);
-    expect(transactionsPill.right, lessThan(addRect.left));
-    expect(transactionsPill.center.dy, addRect.center.dy);
+    expect(transactionsPill.bottom, pillBeforeInset.bottom - 24);
+    expect(addRect.bottom, addBeforeInset.bottom - 24);
+    expect(addRect.bottom, lessThan(transactionsPill.top));
+    expect(addRect.right, transactionsPill.right);
+
+    tester.view.physicalSize = const Size(1200, 730);
+    await tester.pumpAndSettle();
+    final widePill = tester.getRect(pill);
+    final wideAdd = tester.getRect(add);
+    expect(widePill.width, 760 - 32);
+    expect(widePill.center.dx, 600);
+    expect(wideAdd.right, widePill.right);
+    expect(
+      widePill.top - wideAdd.bottom,
+      transactionsPill.top - addRect.bottom,
+    );
+    tester.view.physicalSize = const Size(360, 730);
+    await tester.pumpAndSettle();
 
     final search = find.byType(TextField);
     await tester.tap(search);
@@ -1270,7 +1290,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(
       tester.getRect(find.byType(SnackBar)).bottom,
-      lessThanOrEqualTo(addRect.top),
+      lessThanOrEqualTo(tester.getRect(add).top),
     );
     messengerState.hideCurrentSnackBar();
     await tester.pumpAndSettle();
@@ -1281,10 +1301,7 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.byTooltip('Cancel'), findsOneWidget);
     expect(add, findsNothing);
-    final selectionPill = tester.getRect(pill);
-    expect(selectionPill.center.dy, transactionsPill.center.dy);
-    expect(selectionPill.left, transactionsPill.left);
-    expect(selectionPill.right, addRect.right);
+    expect(tester.getRect(pill), transactionsPill);
     expect(tester.getRect(list).bottom, listBottom);
 
     await tester.tap(_homeDestination('Analytics'));
@@ -1292,10 +1309,7 @@ void main() {
     expect(_homeTitle('Analytics'), findsOneWidget);
     expectSelectedColors('Analytics');
     expect(add, findsNothing);
-    final analyticsPill = tester.getRect(pill);
-    expect(analyticsPill.height, 48);
-    expect(analyticsPill.left, transactionsPill.left);
-    expect(analyticsPill.right, addRect.right);
+    expect(tester.getRect(pill), transactionsPill);
   });
 
   testWidgets('Analytics loads on demand and updates when selected', (
@@ -2363,6 +2377,25 @@ Future<void> _saveFilters(
   await tester.pumpAndSettle();
   await tester.pageBack();
   await tester.pumpAndSettle();
+}
+
+void _expectAddMatchesAppIcon(WidgetTester tester) {
+  final appIcon = find.byIcon(Icons.route);
+  final appIconButton = tester.widget<IconButton>(
+    find.ancestor(of: appIcon, matching: find.byType(IconButton)),
+  );
+  final appIconBadge =
+      (appIconButton.icon as Container).decoration as BoxDecoration;
+  final add = find.byType(FloatingActionButton);
+  final fill = tester.widget<Material>(
+    find.descendant(of: add, matching: find.byType(Material)),
+  );
+  final plus = find.descendant(of: add, matching: find.byIcon(Icons.add));
+  expect(fill.color, appIconBadge.color);
+  expect(
+    IconTheme.of(tester.element(plus)).color,
+    tester.widget<Icon>(appIcon).color,
+  );
 }
 
 Future<ThemeData> _storedTheme(WidgetTester tester, ThemeMode mode) async {

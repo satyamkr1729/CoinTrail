@@ -75,14 +75,15 @@ class _MyAppState extends State<MyApp> {
     var mode = ThemeMode.system;
     try {
       mode = await widget.store.themeMode();
-      AppLog.debug('appearance.loaded', {
-        'mode': mode.name,
-        'systemBrightness':
-            WidgetsBinding.instance.platformDispatcher.platformBrightness.name,
-      });
+      AppLog.debug('appearance.loaded', _appearanceLogFields(mode));
     } catch (error, stack) {
       // Follow the device appearance when the preference cannot be read.
-      AppLog.error('appearance.load_failed', error, stack);
+      AppLog.error(
+        'appearance.load_failed',
+        error,
+        stack,
+        _appearanceLogFields(mode),
+      );
     }
     if (!mounted) return;
     setState(() {
@@ -96,11 +97,25 @@ class _MyAppState extends State<MyApp> {
     setState(() => _savingTheme = true);
     try {
       await widget.store.setThemeMode(mode);
-      AppLog.info('appearance.changed', {'mode': mode.name});
+      AppLog.info('appearance.changed', _appearanceLogFields(mode));
       if (mounted) setState(() => _themeMode = mode);
     } finally {
       if (mounted) setState(() => _savingTheme = false);
     }
+  }
+
+  static Map<String, Object> _appearanceLogFields(ThemeMode mode) {
+    final brightness =
+        WidgetsBinding.instance.platformDispatcher.platformBrightness;
+    final dark =
+        mode == ThemeMode.dark ||
+        (mode == ThemeMode.system && brightness == Brightness.dark);
+    final colors = (dark ? _darkTheme : _lightTheme).colorScheme;
+    return {
+      'mode': mode.name,
+      'systemBrightness': brightness.name,
+      'primaryColorArgb': colors.primary.toARGB32(),
+    };
   }
 
   static ThemeData _theme(Brightness brightness) {
@@ -124,6 +139,10 @@ class _MyAppState extends State<MyApp> {
       colorScheme: colors,
       scaffoldBackgroundColor: colors.surface,
       useMaterial3: true,
+      floatingActionButtonTheme: FloatingActionButtonThemeData(
+        backgroundColor: colors.primary,
+        foregroundColor: colors.onPrimary,
+      ),
       inputDecorationTheme: const InputDecorationTheme(
         border: OutlineInputBorder(),
       ),
@@ -188,6 +207,24 @@ enum _HomeDestination {
   final String label;
   final IconData icon;
   final IconData selectedIcon;
+}
+
+class _HomeFabLocation extends FloatingActionButtonLocation {
+  const _HomeFabLocation(this.maxContentWidth);
+
+  final double maxContentWidth;
+
+  @override
+  Offset getOffset(ScaffoldPrelayoutGeometry geometry) {
+    final offset = FloatingActionButtonLocation.endFloat.getOffset(geometry);
+    final safeWidth =
+        geometry.scaffoldSize.width - geometry.minInsets.horizontal;
+    final inset = (safeWidth - maxContentWidth).clamp(0.0, double.infinity) / 2;
+    return offset.translate(
+      geometry.textDirection == TextDirection.rtl ? inset : -inset,
+      0,
+    );
+  }
 }
 
 enum _AppMenu {
@@ -1365,7 +1402,7 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   }
 
   Future<bool> _createTransaction(SavedTransaction transaction) {
-    const fields = {'entryPoint': 'footer'};
+    const fields = {'entryPoint': 'floating_action_button'};
     return _writeTransactions(
       operation: 'create',
       successEvent: 'transaction.created',
@@ -1948,9 +1985,8 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     });
   }
 
-  Widget _homeFooter(bool showAnalytics) {
+  Widget _homeFooter() {
     const navigationHeight = 48.0;
-    const transactionsHeight = 56.0;
     final scheme = Theme.of(context).colorScheme;
     return SafeArea(
       top: false,
@@ -1960,51 +1996,27 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
           constraints: const BoxConstraints(maxWidth: _homeContentMaxWidth),
           child: Padding(
             padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
-            child: ValueListenableBuilder(
-              valueListenable: _transactionAddState,
-              child: ClipRRect(
-                borderRadius: BorderRadius.circular(navigationHeight / 2),
-                child: NavigationBar(
-                  height: navigationHeight,
-                  backgroundColor: scheme.surfaceContainerHigh,
-                  indicatorColor: scheme.primary,
-                  elevation: 0,
-                  selectedIndex: _homeDestination.index,
-                  onDestinationSelected: _selectHomeDestination,
-                  labelBehavior: NavigationDestinationLabelBehavior.alwaysHide,
-                  destinations: [
-                    for (final destination in _HomeDestination.values)
-                      NavigationDestination(
-                        label: destination.label,
-                        icon: Icon(destination.icon),
-                        selectedIcon: Icon(
-                          destination.selectedIcon,
-                          color: scheme.onPrimary,
-                        ),
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(navigationHeight / 2),
+              child: NavigationBar(
+                height: navigationHeight,
+                backgroundColor: scheme.surfaceContainerHigh,
+                indicatorColor: scheme.primary,
+                elevation: 0,
+                selectedIndex: _homeDestination.index,
+                onDestinationSelected: _selectHomeDestination,
+                labelBehavior: NavigationDestinationLabelBehavior.alwaysHide,
+                destinations: [
+                  for (final destination in _HomeDestination.values)
+                    NavigationDestination(
+                      label: destination.label,
+                      icon: Icon(destination.icon),
+                      selectedIcon: Icon(
+                        destination.selectedIcon,
+                        color: scheme.onPrimary,
                       ),
-                  ],
-                ),
-              ),
-              builder: (context, addState, navigation) => SizedBox(
-                height: showAnalytics ? navigationHeight : transactionsHeight,
-                child: Row(
-                  children: [
-                    Expanded(child: navigation!),
-                    if (!showAnalytics &&
-                        !_workspaceLoading &&
-                        addState != TransactionAddState.hidden) ...[
-                      const SizedBox(width: 12),
-                      AddTransactionButton(
-                        onPressed:
-                            _writingTransactions ||
-                                _storageError != null ||
-                                addState == TransactionAddState.disabled
-                            ? null
-                            : _openAddTransaction,
-                      ),
-                    ],
-                  ],
-                ),
+                    ),
+                ],
               ),
             ),
           ),
@@ -2018,34 +2030,54 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     final reconnect = _accounts
         .where((account) => _reconnectIds.contains(account.id))
         .firstOrNull;
-    return Scaffold(
-      key: _contentScaffoldKey,
-      drawer: menuAvailable
-          ? Drawer(
-              semanticLabel: 'App menu',
-              child: SafeArea(
-                child: ListView(
-                  // Keeps the header title from scrolling the menu.
-                  primary: false,
-                  padding: const EdgeInsets.symmetric(vertical: 12),
-                  children: [
-                    for (final item in _AppMenu.values)
-                      ListTile(
-                        leading: Icon(item.icon),
-                        title: Text(item.label),
-                        trailing: const Icon(Icons.chevron_right),
-                        onTap: () => _openAppMenuItem(item),
-                      ),
-                  ],
+    return ValueListenableBuilder(
+      valueListenable: _transactionAddState,
+      builder: (context, addState, body) => Scaffold(
+        key: _contentScaffoldKey,
+        drawer: menuAvailable
+            ? Drawer(
+                semanticLabel: 'App menu',
+                child: SafeArea(
+                  child: ListView(
+                    // Keeps the header title from scrolling the menu.
+                    primary: false,
+                    padding: const EdgeInsets.symmetric(vertical: 12),
+                    children: [
+                      for (final item in _AppMenu.values)
+                        ListTile(
+                          leading: Icon(item.icon),
+                          title: Text(item.label),
+                          trailing: const Icon(Icons.chevron_right),
+                          onTap: () => _openAppMenuItem(item),
+                        ),
+                    ],
+                  ),
                 ),
+              )
+            : null,
+        onDrawerChanged: (open) {
+          AppLog.debug('navigation.app_menu_visibility', {'open': open});
+        },
+        bottomNavigationBar: _homeFooter(),
+        floatingActionButtonLocation: const _HomeFabLocation(
+          _homeContentMaxWidth,
+        ),
+        floatingActionButton:
+            showAnalytics ||
+                _workspaceLoading ||
+                addState == TransactionAddState.hidden
+            ? null
+            : AddTransactionButton(
+                onPressed:
+                    _writingTransactions ||
+                        _storageError != null ||
+                        addState == TransactionAddState.disabled
+                    ? null
+                    : _openAddTransaction,
               ),
-            )
-          : null,
-      onDrawerChanged: (open) {
-        AppLog.debug('navigation.app_menu_visibility', {'open': open});
-      },
-      bottomNavigationBar: _homeFooter(showAnalytics),
-      body: Center(
+        body: body,
+      ),
+      child: Center(
         child: ConstrainedBox(
           constraints: const BoxConstraints(maxWidth: _homeContentMaxWidth),
           child: _workspaceLoading

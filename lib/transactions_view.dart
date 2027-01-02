@@ -669,6 +669,13 @@ class _TransactionsViewState extends State<TransactionsView> {
   }
 
   Widget _list(_TransactionResults results, {required bool selecting}) {
+    final hasAddButton =
+        widget.onAddTransaction != null || widget.addState != null;
+    final bottomClearance = selecting
+        ? 96.0
+        : hasAddButton
+        ? 80.0
+        : 16.0;
     return CustomScrollView(
       // Start at the top whenever the filter changes.
       key: ObjectKey(widget.filter),
@@ -748,9 +755,7 @@ class _TransactionsViewState extends State<TransactionsView> {
         ),
         SliverPadding(
           padding: EdgeInsets.only(
-            bottom:
-                MediaQuery.paddingOf(context).bottom +
-                (selecting ? 96 : (widget.onAddTransaction == null ? 16 : 80)),
+            bottom: MediaQuery.paddingOf(context).bottom + bottomClearance,
           ),
         ),
       ],
