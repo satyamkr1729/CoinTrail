@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
+import 'mail_content.dart';
 import 'rules.dart';
 
 extension CategoryMatchLogFields on CategoryMatch {
@@ -45,6 +46,22 @@ abstract final class AppLog {
       if (kDebugMode)
         'stack': stack.toString().trimRight().split('\n').take(4).join('\n'),
     });
+  }
+
+  static void mailParsed(String provider, Iterable<MailMessage> messages) {
+    final count = messages.length;
+    if (count == 0) return;
+    if (debugEnabled) {
+      final lines = [
+        for (final message in messages) ...LineSplitter.split(message.body),
+      ];
+      debug('$provider.message_text_parsed', {
+        'messages': count,
+        'lines': lines.length,
+        'blankLines': lines.where((line) => line.trim().isEmpty).length,
+      });
+    }
+    info('$provider.messages_parsed', {'messages': count});
   }
 
   static void _write(String level, String event, Map<String, Object> fields) =>

@@ -531,6 +531,7 @@ class ImapSession {
       'bytes': bytes,
       'elapsedMs': elapsed.elapsedMilliseconds,
     });
+    AppLog.mailParsed('imap', parsed.values);
     return parsed;
   }
 

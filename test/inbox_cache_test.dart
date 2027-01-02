@@ -108,6 +108,37 @@ void main() {
     expect(await newest.exists(), isTrue);
   });
 
+  test('ignores messages cached with text from an older converter', () async {
+    final directory = await Directory.systemTemp.createTemp('cointrail-cache');
+    addTearDown(() => directory.delete(recursive: true));
+    final cache = InboxCache(_CacheStore(directory: directory.path));
+    final message = MailMessage(
+      header: _header('3'),
+      body: 'Amount: 500',
+      hash: 'hash',
+    );
+    await cache.saveHeaders('mailbox', '1', [message.header]);
+    await cache.saveMessage('mailbox', '1', message);
+    expect((await cache.message('mailbox', '1', '3'))?.body, message.body);
+
+    final file = await directory
+        .list(recursive: true)
+        .where((entry) => entry.path.endsWith('.json'))
+        .cast<File>()
+        .single;
+    final json = jsonDecode(await file.readAsString()) as Map<String, dynamic>;
+    for (final format in [null, 2]) {
+      await file.writeAsString(
+        jsonEncode({...json, 'format': format, 'body': 'Amount:\n \n500'}),
+      );
+      expect(await cache.message('mailbox', '1', '3'), isNull);
+    }
+    expect(await cache.headers('mailbox', '1', ['3']), contains('3'));
+
+    await cache.saveMessage('mailbox', '1', message);
+    expect((await cache.message('mailbox', '1', '3'))?.body, message.body);
+  });
+
   test('cache reads continue while a cleanup write is delayed', () async {
     final started = Completer<void>();
     final resume = Completer<void>();

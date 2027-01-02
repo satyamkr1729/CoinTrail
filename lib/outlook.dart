@@ -1039,12 +1039,16 @@ final _headerLine = RegExp(r'[A-Za-z0-9_-]+[ \t]*:');
 Future<List<_ParsedMime>> _parseMime(
   List<String> ids,
   List<_Response> responses,
-) => Isolate.run(
-  () => [
-    for (final (index, id) in ids.indexed)
-      _parseBody(id, responses[index].body),
-  ],
-);
+) async {
+  final parsed = await Isolate.run(
+    () => [
+      for (final (index, id) in ids.indexed)
+        _parseBody(id, responses[index].body),
+    ],
+  );
+  AppLog.mailParsed('outlook', parsed.map((result) => result.message).nonNulls);
+  return parsed;
+}
 
 /// Returns neither a message nor `tooLarge` when [body] is not a MIME message.
 _ParsedMime _parseBody(String id, Object? body) {

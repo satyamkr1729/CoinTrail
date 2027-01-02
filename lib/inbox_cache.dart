@@ -206,6 +206,10 @@ class InboxCache {
       return null;
     }
     final message = await _readMessage(await file.readAsBytes());
+    if (message == null) {
+      AppLog.info('inbox.cached_message_outdated');
+      return null;
+    }
     if (message.header.id != id ||
         !_accepts(accountId, generation) ||
         _expired(stat.modified)) {
@@ -697,9 +701,14 @@ MailHeader _decodeHeader(Map<String, dynamic> row) => MailHeader(
   },
 );
 
+// Increase this when the text that MailMessage.parse produces changes, so that
+// cached messages are downloaded and converted again.
+const _messageFormat = 3;
+
 Future<Uint8List> _encodeMessage(MailMessage message) => Isolate.run(
   () => utf8.encode(
     jsonEncode({
+      'format': _messageFormat,
       'header': _encodeHeader(message.header),
       'body': message.body,
       'hash': message.hash,
@@ -707,8 +716,10 @@ Future<Uint8List> _encodeMessage(MailMessage message) => Isolate.run(
   ),
 );
 
-Future<MailMessage> _readMessage(Uint8List bytes) => Isolate.run(() {
+/// Returns null when [bytes] hold text from an older converter.
+Future<MailMessage?> _readMessage(Uint8List bytes) => Isolate.run(() {
   final json = jsonDecode(utf8.decode(bytes)) as Map<String, dynamic>;
+  if (json['format'] != _messageFormat) return null;
   return MailMessage(
     header: _decodeHeader(json['header'] as Map<String, dynamic>),
     body: json['body'] as String,

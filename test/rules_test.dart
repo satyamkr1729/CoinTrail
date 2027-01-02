@@ -244,6 +244,318 @@ void main() {
     );
   });
 
+  group('Spacing differences', () {
+    const padding = '\u200c \u200b \u034f';
+    const padded =
+        '$padding\n\n\n  Card  payment\n\n$padding\n\n'
+        ' Amount:  280\n\n\n\n Merchant:   Acme\n$padding\n Thank you\n$padding';
+    const clean = 'Card payment\n\nAmount: 280\n\nMerchant: Acme\nThank you';
+    const subjectOnly = 'Amount: 280 | Merchant: Acme';
+
+    MailRule ruleFor(String subject, String body, List<TextMark> marks) =>
+        MailRule.fromJson(
+          jsonDecode(
+            jsonEncode(
+              MailRule.fromSample(
+                name: 'Card payment',
+                sample: emailWithText(subject, body),
+                marks: marks,
+              ),
+            ),
+          ) as Map<String, dynamic>,
+        );
+
+    MailRule bodyRule(String body) => ruleFor('Receipt', body, [
+      mark(body, '280', RuleField.amount),
+      mark(body, 'Acme', RuleField.merchant),
+    ]);
+
+    MailRule subjectRule(String body, [List<TextMark> bodyMarks = const []]) =>
+        ruleFor(subjectOnly, body, [
+          mark(
+            subjectOnly,
+            '280',
+            RuleField.amount,
+            source: RuleTextSource.subject,
+          ),
+          mark(
+            subjectOnly,
+            'Acme',
+            RuleField.merchant,
+            source: RuleTextSource.subject,
+          ),
+          ...bodyMarks,
+        ]);
+
+    String withValues(String body) =>
+        body.replaceFirst('280', '1,250.50').replaceFirst('Acme', 'Cafe');
+
+    test('Body rules match padded and clean mail without being rewritten', () {
+      for (final saved in [padded, clean]) {
+        final rule = bodyRule(saved);
+        for (final body in [padded, clean]) {
+          final values = rule.match(emailWithText('Receipt', withValues(body)));
+          expect(values?.amountMinor, 125050);
+          expect(values?.merchant, 'Cafe');
+        }
+        for (final body in [
+          clean.replaceFirst('Card payment', 'Card refund'),
+          clean.replaceFirst('Thank you', 'Declined'),
+          clean.replaceFirst('Thank you', ''),
+          clean.replaceFirst('\n\nMerchant', ' Merchant'),
+        ]) {
+          expect(
+            rule.match(emailWithText('Receipt', body)),
+            isNull,
+            reason: body,
+          );
+        }
+      }
+
+      final json = bodyRule(padded).toJson();
+      expect((json['sample'] as Map)['body'], padded);
+      final literals = [
+        for (final part in (json['blocks'] as List).single as List)
+          (part as Map)['text'] as String?,
+      ];
+      expect(literals, [
+        '$padding\n\n\n  Card  payment\n\n$padding\n\n Amount:  ',
+        null,
+        '\n\n\n\n Merchant:   ',
+        null,
+        '\n$padding\n Thank you\n$padding',
+      ]);
+    });
+
+    test('Fields next to padding at the block edges keep their boundaries', () {
+      const body = '$padding\nAcme\npaid you 280\n$padding';
+      final rule = bodyRule(body);
+      for (final next in [
+        'Cafe Uno\npaid you 1,250.50',
+        '$padding\nCafe Uno\n$padding\npaid you 1,250.50\n$padding',
+      ]) {
+        final values = rule.match(emailWithText('Receipt', next));
+        expect(values?.amountMinor, 125050, reason: next);
+        expect(values?.merchant, 'Cafe Uno', reason: next);
+      }
+      expect(
+        rule.match(emailWithText('Receipt', 'Cafe\npaid you 20 points')),
+        isNull,
+      );
+    });
+
+    test('Unmarked bodies ignore spacing but not words or line breaks', () {
+      for (final saved in [padded, clean]) {
+        final rule = subjectRule(saved);
+        for (final body in [padded, clean]) {
+          expect(
+            rule.match(emailWithText(subjectOnly, body))?.merchant,
+            'Acme',
+          );
+        }
+        for (final body in [
+          clean.replaceFirst('payment', 'refund'),
+          clean.replaceFirst('Card payment', 'payment Card'),
+          clean.replaceFirst('\nThank', ' Thank'),
+          clean.replaceFirst('Card payment', 'Card\npayment'),
+          '$clean ',
+        ]) {
+          expect(
+            rule.match(emailWithText(subjectOnly, body)),
+            isNull,
+            reason: body,
+          );
+        }
+      }
+      final invisible = subjectRule(padding);
+      expect(invisible.match(emailWithText(subjectOnly, '')), isNotNull);
+      expect(invisible.match(emailWithText(subjectOnly, ' ')), isNull);
+      expect(invisible.match(emailWithText(subjectOnly, 'Hello')), isNull);
+    });
+
+    test('A padding-only block before ignored text matches any mail', () {
+      const body = '$padding\nPromotion\nAmount: 280\nMerchant: Acme';
+      final rule = ruleFor('Receipt', body, [
+        mark(body, 'Promotion', RuleField.ignore),
+        mark(body, '280', RuleField.amount),
+        mark(body, 'Acme', RuleField.merchant),
+      ]);
+      final values = rule.match(
+        emailWithText('Receipt', 'Offer\nAmount: 20\nMerchant: Cafe'),
+      );
+      expect(values?.amountMinor, 2000);
+      expect(values?.merchant, 'Cafe');
+      expect(
+        rule.match(emailWithText('Receipt', 'Offer\nTotal: 20\nFrom: Cafe')),
+        isNull,
+      );
+    });
+
+    test('Padding left by an absent timestamp row does not match any body', () {
+      const body = '$padding\nTransaction time: 6:40 PM';
+      final rule = subjectRule(body, [
+        mark(body, '6:40 PM', RuleField.transactionTime),
+      ]);
+      for (final absent in ['', padding]) {
+        expect(
+          rule.match(emailWithText(subjectOnly, absent))?.merchant,
+          'Acme',
+        );
+      }
+      expect(rule.match(emailWithText(subjectOnly, 'Other body')), isNull);
+    });
+
+    group('Space-only lines saved from older plain text mail', () {
+      const saved =
+          'Dear Customer, \n \n  \n \u00a0 \n   \n  Amount: 280 \n \n    \n  \n'
+          'Paid to: Acme \n  \n \nThanks';
+      const tidied =
+          'Dear Customer,\n\n  Amount: 280\n\nPaid to: Acme\n\nThanks';
+
+      test('match tidied mail', () {
+        final values = bodyRule(saved)
+            .match(emailWithText('Receipt', withValues(tidied)));
+        expect(values?.amountMinor, 125050);
+        expect(values?.merchant, 'Cafe');
+
+        final rule = subjectRule(saved);
+        expect(rule.match(emailWithText(subjectOnly, tidied)), isNotNull);
+        expect(
+          rule.match(
+            emailWithText(
+              subjectOnly,
+              tidied.replaceFirst('Customer', 'Member'),
+            ),
+          ),
+          isNull,
+        );
+      });
+
+      test('match tidied mail with or without a timestamp row', () {
+        final body = saved.replaceFirst(
+          'Paid to',
+          'Paid on: 25/12/2026 6:40 PM \n  \n \u00a0 \n \nPaid to',
+        );
+        final rule = ruleFor('Receipt', body, [
+          mark(body, '280', RuleField.amount),
+          mark(body, '25/12/2026', RuleField.transactionDate),
+          mark(body, '6:40 PM', RuleField.transactionTime),
+          mark(body, 'Acme', RuleField.merchant),
+        ]);
+        for (final (row, date, time) in [
+          ('Paid on: 26/12/2026 7:15 AM\n\n', '26/12/2026', '7:15 AM'),
+          ('', null, null),
+        ]) {
+          final next = withValues(tidied)
+              .replaceFirst('Paid to', '${row}Paid to');
+          final values = rule.match(emailWithText('Receipt', next));
+          expect(values?.amountMinor, 125050, reason: next);
+          expect(values?.merchant, 'Cafe', reason: next);
+          expect(values?.transactionDate, date, reason: next);
+          expect(values?.transactionTime, time, reason: next);
+        }
+      });
+    });
+
+    test('Deeply indented plain text mail matches collapsed indentation', () {
+      String indented(String date, String amount, String merchant) {
+        final indent = ' ' * 36;
+        return [
+          '$date Dear Customer,',
+          "${' ' * 29}Here's the summary of your Credit Card Transaction:",
+          '${indent}Transaction Amount:',
+          '${indent}INR\u00a0$amount',
+          '${indent}Merchant Name:',
+          '$indent$merchant',
+        ].join('\n\n');
+      }
+
+      String collapsed(String body) => body.replaceAll(RegExp(' +'), ' ');
+
+      final old = indented('01-01-2027', '50', 'Example Shop');
+      final next = indented('02-01-2027', '315', 'Corner Cafe');
+      for (final (saved, body) in [
+        (old, collapsed(next)),
+        (collapsed(old), next),
+      ]) {
+        for (final (field, date) in [
+          (RuleField.transactionDate, '02-01-2027'),
+          (RuleField.ignore, null),
+        ]) {
+          final values = ruleFor('Receipt', saved, [
+            mark(saved, '01-01-2027', field),
+            mark(saved, '50', RuleField.amount),
+            mark(saved, 'Example Shop', RuleField.merchant),
+          ]).match(emailWithText('Receipt', body));
+          expect(values?.amountMinor, 31500, reason: body);
+          expect(values?.merchant, 'Corner Cafe', reason: body);
+          expect(values?.transactionDate, date, reason: body);
+        }
+      }
+
+      final rule = subjectRule(old);
+      final tidied = collapsed(old);
+      expect(rule.match(emailWithText(subjectOnly, tidied)), isNotNull);
+      expect(
+        rule.match(
+          emailWithText(subjectOnly, tidied.replaceFirst('Credit', 'Debit')),
+        ),
+        isNull,
+      );
+    });
+
+    test('Lines of special spaces or blank symbols match tidied mail', () {
+      for (final character in [
+        '\u2003',
+        '\u202f',
+        '\u3000',
+        '\u2028',
+        '\f',
+        '\u2800',
+        '\u3164',
+      ]) {
+        final reason = 'U+${character.codeUnitAt(0).toRadixString(16)}';
+        final line = '$character$character\n';
+        final spaced = '$line${clean.replaceAll('\n', '\n$line')}\n$line';
+        for (final (saved, next) in [(spaced, clean), (clean, spaced)]) {
+          final values = bodyRule(saved)
+              .match(emailWithText('Receipt', withValues(next)));
+          expect(values?.amountMinor, 125050, reason: reason);
+          expect(values?.merchant, 'Cafe', reason: reason);
+
+          final rule = subjectRule(saved);
+          expect(
+            rule.match(emailWithText(subjectOnly, next)),
+            isNotNull,
+            reason: reason,
+          );
+          expect(
+            rule.match(
+              emailWithText(
+                subjectOnly,
+                next.replaceFirst('payment', 'refund'),
+              ),
+            ),
+            isNull,
+            reason: reason,
+          );
+        }
+      }
+    });
+
+    test('Long padding is matched quickly', () {
+      final long = '${'\u200c ' * 2000}\n' * 20;
+      final rule = bodyRule('$long$clean');
+      final stopwatch = Stopwatch()..start();
+      expect(rule.match(emailWithText('Receipt', '$long$clean')), isNotNull);
+      expect(
+        rule.match(emailWithText('Receipt', 'Card payment\n${long}Other')),
+        isNull,
+      );
+      expect(stopwatch.elapsed, lessThan(const Duration(seconds: 5)));
+    });
+  });
+
   test('Keeps date and time captures separated on the same line', () {
     MailMessage email(String timestamp) => MailMessage(
       header: MailHeader(

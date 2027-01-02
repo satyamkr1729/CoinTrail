@@ -431,6 +431,25 @@ class CategoryRuleSettings {
   }
 }
 
+const _padding = '[$blankCharacters]';
+final _horizontalSpace = RegExp(r'[^\S\r\n]+');
+final _newlines = RegExp(' ?\\n(?:$_padding*\\n)* ?');
+final _leadingPadding = RegExp('^$_padding*\\n');
+final _trailingPadding = RegExp('\\n$_padding*\$');
+final _invisibleText = RegExp('^ ?[$invisibleCharacters]$_padding*\$');
+
+/// Evens out spacing that varies between versions of the HTML converter, so
+/// saved rules keep matching. [first] and [last] tell whether [text] reaches
+/// the start and end of its section, where padding lines can be dropped too.
+String _evenSpacing(String text, {bool first = true, bool last = true}) {
+  var result = text
+      .replaceAll(_horizontalSpace, ' ')
+      .replaceAll(_newlines, '\n');
+  if (first) result = result.replaceFirst(_leadingPadding, '');
+  if (last) result = result.replaceFirst(_trailingPadding, '');
+  return first && last ? result.replaceFirst(_invisibleText, '') : result;
+}
+
 class _RulePart {
   const _RulePart.literal(this.text) : field = null;
   const _RulePart.field(this.field) : text = '';
@@ -455,7 +474,10 @@ class _RuleBlock {
 
   final List<_RulePart> parts;
   final RegExp pattern;
-  static final _horizontalSpace = RegExp(r'[^\S\r\n]+');
+
+  bool get isPadding => parts.every(
+    (part) => part.field == null && _evenSpacing(part.text).isEmpty,
+  );
 
   List<String> captures(RegExpMatch match, MailHeader header) {
     final values = [
@@ -529,19 +551,26 @@ class _RuleBlock {
         continue;
       }
       pattern.write('(');
+      final first = index == 0;
+      final last = index == parts.length - 1;
+      final literal = _evenSpacing(part.text, first: first, last: last);
+      if (literal.isEmpty && first != last) {
+        // Only padding lines separated the field from the edge of the block.
+        pattern.write(first ? r'^[ \t]*' : r'$');
+      }
       const whitespace = r'[\s\u00a0]+';
       for (final match in RegExp(
         '$whitespace|[^\\s\\u00a0]+',
-      ).allMatches(part.text)) {
+      ).allMatches(literal)) {
         final text = match[0]!;
         if (text.contains('\n')) {
-          pattern.write(r'[ \t]*\n(?:[ \t]*\n)*[ \t]*');
+          pattern.write('[ \\t]*\\n(?:$_padding*\\n)*[ \\t]*');
         } else if (text.trim().isEmpty) {
           final bordersTimestamp =
               (match.start == 0 &&
                   index > 0 &&
                   parts[index - 1].field?._isTimestamp == true) ||
-              (match.end == part.text.length &&
+              (match.end == literal.length &&
                   index + 1 < parts.length &&
                   parts[index + 1].field?._isTimestamp == true);
           pattern.write(bordersTimestamp ? r'[^\S\r\n]*' : r'[^\S\r\n]+');
@@ -1073,11 +1102,15 @@ class MailRule {
     final unmarked = !markedSources.contains(source);
     final bodyOmitted =
         source == RuleTextSource.body &&
-        blocks.isEmpty &&
-        _bodyBlocks.isNotEmpty;
+        blocks.every((block) => block.isPadding) &&
+        !_bodyBlocks.every((block) => block.isPadding);
     if (unmarked || bodyOmitted) {
       final expected = bodyOmitted ? '' : source.textOf(sample.message);
-      if (text == expected) return const {};
+      if (text == expected ||
+          (source == RuleTextSource.body &&
+              _evenSpacing(text) == _evenSpacing(expected))) {
+        return const {};
+      }
       trace?.call('block_failed', {
         'source': source.name,
         'reason': 'exact_text_mismatch',

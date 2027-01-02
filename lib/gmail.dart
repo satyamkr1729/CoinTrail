@@ -293,6 +293,10 @@ class GmailSession implements MailboxSession {
     }
 
     final parsed = await Isolate.run(() => _parseBodies(ids, responses));
+    AppLog.mailParsed(
+      'gmail',
+      parsed.values.map((download) => download.message).nonNulls,
+    );
     // Emit in request order. An error leaves sync behind the failed message.
     for (final (index, response) in responses.indexed) {
       final id = ids[index];

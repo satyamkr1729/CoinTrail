@@ -5,6 +5,17 @@ import 'package:crypto/crypto.dart';
 import 'package:html/dom.dart' as dom;
 import 'package:html/parser.dart' as html;
 
+/// Zero-width and blank characters that senders use as padding, for use inside
+/// a RegExp character class. Some also shape emoji and scripts such as Hindi,
+/// so remove them only from lines without visible text.
+const invisibleCharacters =
+    r'\u00ad\u034f\u061c\u180e\u200b-\u200f\u2060-\u2064\u2800\u3164\ufeff';
+
+/// Everything that can fill a line without visible text, except newlines.
+const blankCharacters =
+    r' \t\v\f\u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000'
+    '$invisibleCharacters';
+
 class MailHeader {
   const MailHeader({
     this.id,
@@ -53,12 +64,12 @@ class MailMessage {
 
   factory MailMessage.parse(String? id, Uint8List bytes) {
     final parts = _bodyParts(_rawText(bytes));
-    final plain = parts.plain?.trim();
+    // Text generated from HTML often keeps the indentation of its source.
+    final plain = _tidyLines(parts.plain ?? '')
+        .replaceAll(RegExp(r'\n[^\S\n]+'), '\n ');
     return MailMessage(
       header: MailHeader.parse(id, bytes),
-      body: plain != null && plain.isNotEmpty
-          ? plain
-          : htmlToPlainText(parts.html ?? ''),
+      body: plain.isNotEmpty ? plain : htmlToPlainText(parts.html ?? ''),
       hash: sha256.convert(bytes).toString(),
     );
   }
@@ -266,7 +277,8 @@ String? _parameter(String header, String key) {
 
 List<int> _quotedPrintable(String value) {
   final bytes = <int>[];
-  final text = value.replaceAll('=\n', '');
+  // Mail servers can add spaces after the "=" that continues a line.
+  final text = value.replaceAll(RegExp(r'=[ \t]*\n'), '');
   for (var index = 0; index < text.length; index++) {
     if (text[index] == '=' && index + 2 < text.length) {
       final byte = int.tryParse(
@@ -337,6 +349,33 @@ String _decodeCharset(List<int> bytes, String? charset) {
   }
 }
 
+class _PlainText {
+  final _buffer = StringBuffer();
+  var _atLineStart = true;
+  var _afterSpace = true;
+
+  void write(String value) {
+    if (value.isEmpty) return;
+    _buffer.write(value);
+    _atLineStart = value.endsWith('\n');
+    _afterSpace = _atLineStart || value.endsWith(' ');
+  }
+
+  void writeCollapsed(String value) {
+    final text = value.replaceAll(RegExp(r'\s+'), ' ');
+    write(_afterSpace && text.startsWith(' ') ? text.substring(1) : text);
+  }
+
+  void newline() => write('\n');
+
+  void startLine() {
+    if (!_atLineStart) newline();
+  }
+
+  @override
+  String toString() => _buffer.toString();
+}
+
 String htmlToPlainText(String source) {
   final body = html.parse(source).body;
   if (body == null) return '';
@@ -354,19 +393,19 @@ String htmlToPlainText(String source) {
     }
   }
 
-  void visit(dom.Node node, StringBuffer output, int listDepth) {
+  void visit(dom.Node node, _PlainText output, int listDepth) {
     if (node is dom.Text) {
-      output.write(node.data.replaceAll(RegExp(r'\s+'), ' '));
+      output.writeCollapsed(node.data);
       return;
     }
     if (node is! dom.Element) return;
     final tag = node.localName;
     if (tag == 'br' || tag == 'hr') {
-      output.writeln();
+      output.newline();
       return;
     }
     if (tag == 'table') {
-      output.writeln();
+      output.startLine();
       for (final row in node.querySelectorAll('tr').where((row) {
         dom.Element? parent = row.parent;
         while (parent != null && parent.localName != 'table') {
@@ -381,13 +420,13 @@ String htmlToPlainText(String source) {
           for (final cell in cells) {
             visit(cell, output, listDepth);
           }
-          output.writeln();
+          output.startLine();
           continue;
         }
         final columns = <List<String>>[];
         var height = 0;
         for (final cell in cells) {
-          final content = StringBuffer();
+          final content = _PlainText();
           visit(cell, content, listDepth);
           final lines = content
               .toString()
@@ -400,19 +439,21 @@ String htmlToPlainText(String source) {
           if (lines.length > height) height = lines.length;
         }
         for (var line = 0; line < height; line++) {
-          output.writeln(
-            columns
-                .map((column) {
-                  return line < column.length ? column[line] : '';
-                })
-                .join(' | '),
-          );
+          output
+            ..write(
+              columns
+                  .map((column) {
+                    return line < column.length ? column[line] : '';
+                  })
+                  .join(' | '),
+            )
+            ..newline();
         }
       }
       return;
     }
     if (tag == 'ol' || tag == 'ul') {
-      output.writeln();
+      output.startLine();
       var index = int.tryParse(node.attributes['start'] ?? '') ?? 1;
       for (final child in node.children.where(
         (child) => child.localName == 'li',
@@ -422,14 +463,15 @@ String htmlToPlainText(String source) {
         for (final item in child.nodes) {
           visit(item, output, listDepth + 1);
         }
-        output.writeln();
+        output.startLine();
       }
       return;
     }
     if (tag == 'pre') {
       output
-        ..writeln()
-        ..writeln(node.text);
+        ..startLine()
+        ..write(node.text)
+        ..startLine();
       return;
     }
     const blocks = {
@@ -438,28 +480,29 @@ String htmlToPlainText(String source) {
       'div',
       'footer',
       'header',
-      'h1',
-      'h2',
-      'h3',
-      'h4',
-      'h5',
-      'h6',
       'main',
-      'p',
       'section',
     };
-    if (blocks.contains(tag)) output.writeln();
+    const paragraphs = {'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p'};
+    final isParagraph = paragraphs.contains(tag);
+    final isBlock = isParagraph || blocks.contains(tag);
+    final addBlankLine = isParagraph && listDepth == 0;
+    if (isBlock) output.startLine();
+    if (addBlankLine) output.newline();
     for (final child in node.nodes) {
       visit(child, output, listDepth);
     }
-    if (blocks.contains(tag)) output.writeln();
+    if (isBlock) output.startLine();
+    if (addBlankLine) output.newline();
   }
 
-  final output = StringBuffer();
+  final output = _PlainText();
   visit(body, output, 0);
-  return output
-      .toString()
-      .replaceAll(RegExp(r'[ \t]+\n'), '\n')
-      .replaceAll(RegExp(r'\n[ \t]*\n(?:[ \t]*\n)+'), '\n\n')
-      .trim();
+  return _tidyLines(output.toString());
 }
+
+String _tidyLines(String text) => text
+    .replaceAll(RegExp(r'[^\S\n]+\n'), '\n')
+    .replaceAll(RegExp('(?<=^|\\n)[$blankCharacters]+(?:\\n|\$)'), '')
+    .replaceAll(RegExp(r'\n{3,}'), '\n\n')
+    .trim();
