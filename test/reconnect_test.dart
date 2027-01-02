@@ -17,7 +17,7 @@ import 'package:flutter/foundation.dart' show debugPrint;
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart'
-    show AlertDialog, FilledButton, TextFormField;
+    show AlertDialog, AppBar, FilledButton, TextFormField;
 
 import 'fixtures/sample_mail.dart';
 
@@ -218,7 +218,7 @@ void main() {
     await store.setReconnectRequired(_imap.id);
     await tester.pumpWidget(MyApp(openImapSession: _ImapServer().open));
     await tester.pumpAndSettle();
-    expect(find.text('Transactions'), findsOneWidget);
+    expect(find.widgetWithText(AppBar, 'Transactions'), findsOneWidget);
     expect(find.text(_banner), findsOneWidget);
 
     await tester.tap(find.byTooltip('App menu'));
@@ -251,7 +251,7 @@ void main() {
       await tester.pageBack();
       await tester.pumpAndSettle();
     }
-    expect(find.text('Transactions'), findsOneWidget);
+    expect(find.widgetWithText(AppBar, 'Transactions'), findsOneWidget);
     expect(find.text(_banner), findsNothing);
   });
 

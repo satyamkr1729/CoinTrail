@@ -17,6 +17,7 @@ import 'package:flutter/services.dart'
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart'
     show
+        AppBar,
         DropdownMenu,
         LinearProgressIndicator,
         ListView,
@@ -130,7 +131,7 @@ void main() {
       MyApp(androidSync: true, openImapSession: server.open),
     );
     await tester.pumpAndSettle();
-    expect(find.text('Transactions'), findsOneWidget);
+    expect(find.widgetWithText(AppBar, 'Transactions'), findsOneWidget);
     expect(requested.map((call) => call.method), ['schedule', 'request']);
     expect(requested.first.arguments, {'enabled': true});
     expect(requested.last.arguments['force'], isFalse);
@@ -189,7 +190,7 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    expect(find.text('Transactions'), findsOneWidget);
+    expect(find.widgetWithText(AppBar, 'Transactions'), findsOneWidget);
     expect(connectionAttempts, 0);
 
     await _openEmailRules(tester);
@@ -250,7 +251,7 @@ void main() {
     final delayedCleanup = pendingCacheDirectory = Completer<String?>();
     await tester.pumpWidget(MyApp(openImapSession: server.open));
     await tester.pumpAndSettle();
-    expect(find.text('Transactions'), findsOneWidget);
+    expect(find.widgetWithText(AppBar, 'Transactions'), findsOneWidget);
     expect(requestedCacheDirectory, isTrue);
     expect(delayedCleanup.isCompleted, isFalse);
     await _openInbox(tester);

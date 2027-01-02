@@ -78,26 +78,26 @@ class TransactionFilter {
 
   bool includesDate(DateTime date, DateTime now) {
     final day = DateUtils.dateOnly(date.toLocal());
-    final range = _dateBounds(now);
+    final range = dateBounds(now);
     return !day.isBefore(range.start) && !day.isAfter(range.end);
   }
 
-  ({DateTime start, DateTime end}) _dateBounds(DateTime now) =>
-      switch (period) {
-        TransactionPeriod.currentMonth => (
-          start: DateTime(now.year, now.month),
-          end: DateTime(now.year, now.month + 1, 0),
-        ),
-        TransactionPeriod.lastMonth => (
-          start: DateTime(now.year, now.month - 1),
-          end: DateTime(now.year, now.month, 0),
-        ),
-        TransactionPeriod.currentYear => (
-          start: DateTime(now.year),
-          end: DateTime(now.year, 12, 31),
-        ),
-        TransactionPeriod.dateRange => (start: dates!.start, end: dates!.end),
-      };
+  /// Inclusive local calendar dates for the selected period.
+  ({DateTime start, DateTime end}) dateBounds(DateTime now) => switch (period) {
+    TransactionPeriod.currentMonth => (
+      start: DateTime(now.year, now.month),
+      end: DateTime(now.year, now.month + 1, 0),
+    ),
+    TransactionPeriod.lastMonth => (
+      start: DateTime(now.year, now.month - 1),
+      end: DateTime(now.year, now.month, 0),
+    ),
+    TransactionPeriod.currentYear => (
+      start: DateTime(now.year),
+      end: DateTime(now.year, 12, 31),
+    ),
+    TransactionPeriod.dateRange => (start: dates!.start, end: dates!.end),
+  };
 
   bool matches(SavedTransaction transaction) =>
       _matcher(query.trim().toLowerCase())(transaction);
@@ -139,7 +139,7 @@ typedef _DatedTransaction = ({DateTime day, SavedTransaction transaction});
 
 class _TransactionResults {
   _TransactionResults(this.filter, this.today, this.ordered) {
-    final range = filter._dateBounds(today);
+    final range = filter.dateBounds(today);
     final text = filter.query.trim().toLowerCase();
     searchActive = text.isNotEmpty;
     final matches = filter._matcher(text);
@@ -217,19 +217,37 @@ class _TransactionResults {
   }
 }
 
+enum TransactionAddState { enabled, disabled, hidden }
+
+class AddTransactionButton extends StatelessWidget {
+  const AddTransactionButton({super.key, required this.onPressed});
+
+  final VoidCallback? onPressed;
+
+  @override
+  Widget build(BuildContext context) => FloatingActionButton(
+    heroTag: null,
+    tooltip: 'Add transaction',
+    onPressed: onPressed,
+    child: const Icon(Icons.add),
+  );
+}
+
 class TransactionsView extends StatefulWidget {
   const TransactionsView({
     super.key,
     required this.transactions,
     required this.filter,
     required this.onFilterChanged,
-    required this.onAddTransaction,
     required this.onOpenTransaction,
     required this.onChangeTransactionCategories,
     required this.onDeleteTransactions,
     this.savedFilters = const [],
+    this.onAddTransaction,
     this.onConnectMailbox,
+    this.addState,
     this.busy = false,
+    this.active = true,
     this.storageError,
     this.now,
   });
@@ -237,14 +255,16 @@ class TransactionsView extends StatefulWidget {
   final List<SavedTransaction> transactions;
   final TransactionFilter filter;
   final ValueChanged<TransactionFilter> onFilterChanged;
-  final VoidCallback onAddTransaction;
+  final VoidCallback? onAddTransaction;
   final ValueChanged<SavedTransaction> onOpenTransaction;
   final Future<bool> Function(List<SavedTransaction>, TransactionCategory)
   onChangeTransactionCategories;
   final Future<bool> Function(List<SavedTransaction>) onDeleteTransactions;
   final List<SavedFilter> savedFilters;
   final VoidCallback? onConnectMailbox;
+  final ValueNotifier<TransactionAddState>? addState;
   final bool busy;
+  final bool active;
   final String? storageError;
   final DateTime? now;
 
@@ -264,6 +284,11 @@ class _TransactionsViewState extends State<TransactionsView> {
 
   bool get _busy => widget.busy || _actingOnSelection;
   DateTime get _now => widget.now ?? DateTime.now();
+  TransactionAddState get _addState => _selected.isNotEmpty
+      ? TransactionAddState.hidden
+      : _actingOnSelection
+      ? TransactionAddState.disabled
+      : TransactionAddState.enabled;
 
   @override
   void didUpdateWidget(covariant TransactionsView oldWidget) {
@@ -277,8 +302,13 @@ class _TransactionsViewState extends State<TransactionsView> {
     super.dispose();
   }
 
+  void _updateSelection(VoidCallback update) {
+    setState(update);
+    widget.addState?.value = _addState;
+  }
+
   void _toggleSelection(SavedTransaction transaction) {
-    setState(() {
+    _updateSelection(() {
       if (_selected.remove(transaction.hash) == null) {
         _selected[transaction.hash] = transaction;
       }
@@ -290,11 +320,11 @@ class _TransactionsViewState extends State<TransactionsView> {
 
   Future<void> _runSelectionAction(Future<bool> Function() action) async {
     if (_busy) return;
-    setState(() => _actingOnSelection = true);
+    _updateSelection(() => _actingOnSelection = true);
     try {
       if (await action() && mounted) _selected.clear();
     } finally {
-      if (mounted) setState(() => _actingOnSelection = false);
+      if (mounted) _updateSelection(() => _actingOnSelection = false);
     }
   }
 
@@ -356,7 +386,7 @@ class _TransactionsViewState extends State<TransactionsView> {
     AppLog.debug('transactions.selection_cleared_by_back', {
       'selected': _selected.length,
     });
-    setState(_selected.clear);
+    _updateSelection(_selected.clear);
   }
 
   _TransactionResults _resultsFor(TransactionFilter filter) {
@@ -503,51 +533,22 @@ class _TransactionsViewState extends State<TransactionsView> {
       ..addAll(updated);
   }
 
-  void _changePeriod(TransactionPeriod period, [DateTimeRange? dates]) {
-    final previous = widget.filter;
-    _changeFilter(previous.withPeriod(period, dates));
-    AppLog.info('transactions.date_filter_applied', {
-      'period': period.name,
-      'previousPeriod': previous.period.name,
-    });
-  }
-
-  Future<void> _pickDateRange() async {
-    final fields = {'replacingRange': widget.filter.dates != null};
-    AppLog.debug('transactions.date_range_opened', fields);
-    try {
-      final dates = await showDateRangePicker(
-        context: context,
-        firstDate: DateTime(1),
-        lastDate: DateTime(9999, 12, 31),
-        currentDate: _now,
-        initialDateRange: widget.filter.dates,
-        helpText: 'Transaction date range',
-        saveText: 'Apply',
-        confirmText: 'Apply',
-      );
-      if (dates == null || !mounted) return;
-      _changePeriod(TransactionPeriod.dateRange, dates);
-    } catch (error, stack) {
-      AppLog.error('transactions.date_range_failed', error, stack, fields);
-      if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Couldn’t apply the date range. Try again.'),
-        ),
-      );
-    }
-  }
-
   @override
   Widget build(BuildContext context) {
     final results = _resultsFor(widget.filter);
     _refreshSelection(results);
     final selecting = _selected.isNotEmpty;
+    final addState = widget.addState;
+    if (addState != null && addState.value != _addState) {
+      // Filters and refreshed transactions can clear selection during build.
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && widget.addState == addState) addState.value = _addState;
+      });
+    }
 
     return PopScope(
-      canPop: !selecting && !_actingOnSelection,
-      onPopInvokedWithResult: _handleBack,
+      canPop: !widget.active || (!selecting && !_actingOnSelection),
+      onPopInvokedWithResult: widget.active ? _handleBack : null,
       child: LayoutBuilder(
         builder: (context, constraints) => Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -580,13 +581,12 @@ class _TransactionsViewState extends State<TransactionsView> {
                 centered: selecting,
                 action: selecting
                     ? _selectionActions()
-                    : FloatingActionButton(
-                        heroTag: null,
-                        tooltip: 'Add transaction',
+                    : widget.onAddTransaction == null
+                    ? null
+                    : AddTransactionButton(
                         onPressed: _busy || widget.storageError != null
                             ? null
                             : widget.onAddTransaction,
-                        child: const Icon(Icons.add),
                       ),
                 child: _list(results, selecting: selecting),
               ),
@@ -594,28 +594,6 @@ class _TransactionsViewState extends State<TransactionsView> {
           ],
         ),
       ),
-    );
-  }
-
-  Widget _dateFilter() {
-    final filter = widget.filter;
-    return _FilterPill(
-      icon: Icons.calendar_month_outlined,
-      label: filter.dates == null
-          ? filter.period.label
-          : formatInboxDateRange(context, filter.dates!),
-      tooltip: 'Filter by date',
-      enabled: !_busy,
-      options: [
-        for (final period in TransactionPeriod.values)
-          (
-            label: period.label,
-            selected: period == filter.period,
-            onSelected: period == TransactionPeriod.dateRange
-                ? _pickDateRange
-                : () => _changePeriod(period),
-          ),
-      ],
     );
   }
 
@@ -628,7 +606,7 @@ class _TransactionsViewState extends State<TransactionsView> {
           onSelected: () => _selectSavedFilter(saved),
         ),
     ];
-    return _FilterPill(
+    return FilterPill(
       icon: Icons.bookmark_outline,
       label:
           options.where((option) => option.selected).firstOrNull?.label ??
@@ -712,7 +690,16 @@ class _TransactionsViewState extends State<TransactionsView> {
               ],
               Row(
                 children: [
-                  Expanded(child: _dateFilter()),
+                  Expanded(
+                    child: TransactionDateFilter(
+                      filter: widget.filter,
+                      now: _now,
+                      enabled: !_busy,
+                      onChanged: (period, dates) => _changeFilter(
+                        widget.filter.withPeriod(period, dates),
+                      ),
+                    ),
+                  ),
                   const SizedBox(width: 10),
                   Expanded(child: _savedFilter()),
                 ],
@@ -762,7 +749,8 @@ class _TransactionsViewState extends State<TransactionsView> {
         SliverPadding(
           padding: EdgeInsets.only(
             bottom:
-                MediaQuery.paddingOf(context).bottom + (selecting ? 96 : 80),
+                MediaQuery.paddingOf(context).bottom +
+                (selecting ? 96 : (widget.onAddTransaction == null ? 16 : 80)),
           ),
         ),
       ],
@@ -775,7 +763,7 @@ class _TransactionsViewState extends State<TransactionsView> {
       children: [
         IconButton(
           tooltip: 'Cancel',
-          onPressed: _busy ? null : () => setState(_selected.clear),
+          onPressed: _busy ? null : () => _updateSelection(_selected.clear),
           icon: const Icon(Icons.close),
         ),
         IconButton(
@@ -805,14 +793,92 @@ class _TransactionsViewState extends State<TransactionsView> {
   }
 }
 
-class _FilterPill extends StatelessWidget {
-  const _FilterPill({
+class TransactionDateFilter extends StatelessWidget {
+  const TransactionDateFilter({
+    super.key,
+    required this.filter,
+    required this.now,
+    required this.onChanged,
+    this.enabled = true,
+    this.logPrefix = 'transactions',
+    this.helpText = 'Transaction date range',
+  });
+
+  final TransactionFilter filter;
+  final DateTime now;
+  final void Function(TransactionPeriod, DateTimeRange?) onChanged;
+  final bool enabled;
+  final String logPrefix;
+  final String helpText;
+
+  void _changePeriod(TransactionPeriod period, [DateTimeRange? dates]) {
+    onChanged(period, dates);
+    AppLog.info('$logPrefix.date_filter_applied', {
+      'period': period.name,
+      'previousPeriod': filter.period.name,
+    });
+  }
+
+  Future<void> _pickDateRange(BuildContext context) async {
+    final fields = {'replacingRange': filter.dates != null};
+    AppLog.debug('$logPrefix.date_range_opened', fields);
+    try {
+      final dates = await showDateRangePicker(
+        context: context,
+        firstDate: DateTime(1),
+        lastDate: DateTime(9999, 12, 31),
+        currentDate: now,
+        initialDateRange: filter.dates,
+        helpText: helpText,
+        saveText: 'Apply',
+        confirmText: 'Apply',
+      );
+      if (dates == null || !context.mounted) return;
+      _changePeriod(TransactionPeriod.dateRange, dates);
+    } catch (error, stack) {
+      AppLog.error('$logPrefix.date_range_failed', error, stack, fields);
+      if (!context.mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('Couldn’t apply the date range. Try again.'),
+        ),
+      );
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return FilterPill(
+      icon: Icons.calendar_month_outlined,
+      label: filter.dates == null
+          ? filter.period.label
+          : formatInboxDateRange(context, filter.dates!),
+      tooltip: 'Filter by date',
+      enabled: enabled,
+      options: [
+        for (final period in TransactionPeriod.values)
+          (
+            label: period.label,
+            selected: period == filter.period,
+            onSelected: period == TransactionPeriod.dateRange
+                ? () => _pickDateRange(context)
+                : () => _changePeriod(period),
+          ),
+      ],
+    );
+  }
+}
+
+class FilterPill extends StatelessWidget {
+  const FilterPill({
+    super.key,
     required this.icon,
     required this.label,
     required this.tooltip,
     required this.enabled,
     required this.options,
     this.singleLine = false,
+    this.outlined = true,
   });
 
   final IconData icon;
@@ -821,6 +887,7 @@ class _FilterPill extends StatelessWidget {
   final bool enabled;
   final List<({String label, bool selected, VoidCallback onSelected})> options;
   final bool singleLine;
+  final bool outlined;
 
   @override
   Widget build(BuildContext context) {
@@ -843,9 +910,11 @@ class _FilterPill extends StatelessWidget {
       child: Container(
         constraints: const BoxConstraints(minHeight: 48),
         padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 3),
-        decoration: ShapeDecoration(
-          shape: StadiumBorder(side: BorderSide(color: colors.outline)),
-        ),
+        decoration: outlined
+            ? ShapeDecoration(
+                shape: StadiumBorder(side: BorderSide(color: colors.outline)),
+              )
+            : null,
         child: Row(
           children: [
             Icon(icon, size: 20, color: foreground),

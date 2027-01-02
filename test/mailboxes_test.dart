@@ -610,7 +610,7 @@ void main() {
     reload.complete({'failures': <String>[]});
     await tester.pumpAndSettle();
     expect(find.text('Waiting for mailbox sync…'), findsNothing);
-    expect(find.text('Transactions'), findsOneWidget);
+    expect(find.widgetWithText(AppBar, 'Transactions'), findsOneWidget);
     expect(workspace.commands.keys, [_primary.id]);
     expect(
       workspace.commands[_primary.id],

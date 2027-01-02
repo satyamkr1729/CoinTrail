@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:crypto/crypto.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'analytics_view.dart';
 import 'app_log.dart';
 import 'category_rule_pages.dart';
 import 'floating_actions.dart';
@@ -178,6 +179,17 @@ typedef _MailboxScan = ({MailboxAccount account, DateTimeRange range});
 
 enum _SyncOutcome { completed, failed, skipped }
 
+enum _HomeDestination {
+  transactions('Transactions', Icons.list_alt_outlined, Icons.list_alt),
+  analytics('Analytics', Icons.insert_chart_outlined, Icons.insert_chart);
+
+  const _HomeDestination(this.label, this.icon, this.selectedIcon);
+
+  final String label;
+  final IconData icon;
+  final IconData selectedIcon;
+}
+
 enum _AppMenu {
   emailRules('Email rules', Icons.rule_outlined),
   categoryRules('Category rules', Icons.category_outlined),
@@ -191,7 +203,11 @@ enum _AppMenu {
 }
 
 class _HomeState extends State<_Home> with WidgetsBindingObserver {
+  static const _homeContentMaxWidth = 760.0;
+
   final _contentScaffoldKey = GlobalKey<ScaffoldState>();
+  final _analyticsScrollController = ScrollController();
+  final _transactionAddState = ValueNotifier(TransactionAddState.enabled);
   final _inboxChanges = ValueNotifier(0);
   late final MailWorkspace _workspace = MailWorkspace(
     widget.store,
@@ -216,6 +232,8 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   SavedFilterSettings _savedFilters = SavedFilterSettings();
   List<SavedTransaction> _transactions = [];
   TransactionFilter _transactionFilter = const TransactionFilter();
+  _HomeDestination _homeDestination = _HomeDestination.transactions;
+  bool _hasOpenedAnalytics = false;
   List<MailHeader> _headers = [];
   List<String> _messageIds = [];
   MailboxAccount? _account;
@@ -274,7 +292,12 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    _active = state == AppLifecycleState.resumed;
+    final active = state == AppLifecycleState.resumed;
+    if (_homeDestination == _HomeDestination.analytics && _active != active) {
+      setState(() => _active = active);
+    } else {
+      _active = active;
+    }
     if (_active) {
       unawaited(_reloadReconnectStatus());
       _scheduleCacheCleanup();
@@ -298,6 +321,8 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     _timer?.cancel();
     if (widget.androidSync) _androidSync.listen(null);
     WidgetsBinding.instance.removeObserver(this);
+    _analyticsScrollController.dispose();
+    _transactionAddState.dispose();
     _inboxChanges.dispose();
     _emailRules.dispose();
     _emailRuleSearch.dispose();
@@ -1339,18 +1364,21 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     }
   }
 
-  Future<bool> _createTransaction(SavedTransaction transaction) =>
-      _writeTransactions(
-        operation: 'create',
-        successEvent: 'transaction.created',
-        write: () async {
-          AppLog.debug('transaction.create_started');
-          if (!await widget.store.saveTransaction(transaction)) {
-            throw StateError('The transaction was not inserted.');
-          }
-        },
-        apply: () => _transactions = [transaction, ..._transactions],
-      );
+  Future<bool> _createTransaction(SavedTransaction transaction) {
+    const fields = {'entryPoint': 'footer'};
+    return _writeTransactions(
+      operation: 'create',
+      successEvent: 'transaction.created',
+      write: () async {
+        AppLog.debug('transaction.create_started', fields);
+        if (!await widget.store.saveTransaction(transaction)) {
+          throw StateError('The transaction was not inserted.');
+        }
+      },
+      apply: () => _transactions = [transaction, ..._transactions],
+      fields: fields,
+    );
+  }
 
   void _openTransaction(SavedTransaction transaction) {
     AppLog.debug('transaction.view_opened', {'manual': transaction.isManual});
@@ -1564,7 +1592,11 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
       failure ??= 'Saved transactions could not be loaded.';
     }
     if (!mounted) return;
-    setState(() => _captureProgress = null);
+    _transactionAddState.value = TransactionAddState.enabled;
+    setState(() {
+      _captureProgress = null;
+      _homeDestination = _HomeDestination.transactions;
+    });
     final summary = progress.saved == 1
         ? '1 transaction added'
         : '${progress.saved} transactions added';
@@ -1885,8 +1917,10 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
   }
 
   void _scrollToTop() {
-    AppLog.debug('transactions.scroll_to_top');
-    final controller = PrimaryScrollController.maybeOf(context);
+    AppLog.debug('${_homeDestination.name}.scroll_to_top');
+    final controller = _homeDestination == _HomeDestination.analytics
+        ? _analyticsScrollController
+        : PrimaryScrollController.maybeOf(context);
     if (controller == null || !controller.hasClients) return;
     unawaited(
       controller.animateTo(
@@ -1897,7 +1931,90 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
     );
   }
 
+  void _selectHomeDestination(int index) {
+    final destination = _HomeDestination.values[index];
+    if (destination == _homeDestination) return;
+    AppLog.debug('navigation.home_destination_requested', {
+      'previous': _homeDestination.name,
+      'destination': destination.name,
+    });
+    FocusManager.instance.primaryFocus?.unfocus();
+    setState(() {
+      _homeDestination = destination;
+      if (destination == _HomeDestination.analytics) _hasOpenedAnalytics = true;
+    });
+    AppLog.info('navigation.home_destination_changed', {
+      'destination': destination.name,
+    });
+  }
+
+  Widget _homeFooter(bool showAnalytics) {
+    const navigationHeight = 48.0;
+    const transactionsHeight = 56.0;
+    final scheme = Theme.of(context).colorScheme;
+    return SafeArea(
+      top: false,
+      child: Center(
+        heightFactor: 1,
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: _homeContentMaxWidth),
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(16, 0, 16, 8),
+            child: ValueListenableBuilder(
+              valueListenable: _transactionAddState,
+              child: ClipRRect(
+                borderRadius: BorderRadius.circular(navigationHeight / 2),
+                child: NavigationBar(
+                  height: navigationHeight,
+                  backgroundColor: scheme.surfaceContainerHigh,
+                  indicatorColor: scheme.primary,
+                  elevation: 0,
+                  selectedIndex: _homeDestination.index,
+                  onDestinationSelected: _selectHomeDestination,
+                  labelBehavior: NavigationDestinationLabelBehavior.alwaysHide,
+                  destinations: [
+                    for (final destination in _HomeDestination.values)
+                      NavigationDestination(
+                        label: destination.label,
+                        icon: Icon(destination.icon),
+                        selectedIcon: Icon(
+                          destination.selectedIcon,
+                          color: scheme.onPrimary,
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              builder: (context, addState, navigation) => SizedBox(
+                height: showAnalytics ? navigationHeight : transactionsHeight,
+                child: Row(
+                  children: [
+                    Expanded(child: navigation!),
+                    if (!showAnalytics &&
+                        !_workspaceLoading &&
+                        addState != TransactionAddState.hidden) ...[
+                      const SizedBox(width: 12),
+                      AddTransactionButton(
+                        onPressed:
+                            _writingTransactions ||
+                                _storageError != null ||
+                                addState == TransactionAddState.disabled
+                            ? null
+                            : _openAddTransaction,
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _homeContent(bool menuAvailable) {
+    final showAnalytics = _homeDestination == _HomeDestination.analytics;
     final reconnect = _accounts
         .where((account) => _reconnectIds.contains(account.id))
         .firstOrNull;
@@ -1927,12 +2044,15 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
       onDrawerChanged: (open) {
         AppLog.debug('navigation.app_menu_visibility', {'open': open});
       },
+      bottomNavigationBar: _homeFooter(showAnalytics),
       body: Center(
         child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 760),
+          constraints: const BoxConstraints(maxWidth: _homeContentMaxWidth),
           child: _workspaceLoading
-              ? const CircularProgressIndicator(
-                  semanticsLabel: 'Loading transactions',
+              ? CircularProgressIndicator(
+                  semanticsLabel: showAnalytics
+                      ? 'Loading analytics'
+                      : 'Loading transactions',
                 )
               : Column(
                   children: [
@@ -1947,25 +2067,39 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
                         child: _ConnectionProgress(status),
                       ),
                     Expanded(
-                      child: TransactionsView(
-                        transactions: _transactions,
-                        filter: _transactionFilter,
-                        savedFilters: _savedFilters.filters,
-                        onFilterChanged: (filter) =>
-                            setState(() => _transactionFilter = filter),
-                        onAddTransaction: _openAddTransaction,
-                        onOpenTransaction: _openTransaction,
-                        onChangeTransactionCategories:
-                            _changeTransactionCategories,
-                        onDeleteTransactions: _deleteTransactions,
-                        onConnectMailbox:
-                            _accounts.isEmpty &&
-                                _storageError == null &&
-                                !_opening
-                            ? _addMailbox
-                            : null,
-                        busy: _writingTransactions,
-                        storageError: _storageError,
+                      child: IndexedStack(
+                        index: _homeDestination.index,
+                        sizing: StackFit.expand,
+                        children: [
+                          TransactionsView(
+                            transactions: _transactions,
+                            filter: _transactionFilter,
+                            savedFilters: _savedFilters.filters,
+                            onFilterChanged: (filter) =>
+                                setState(() => _transactionFilter = filter),
+                            onOpenTransaction: _openTransaction,
+                            onChangeTransactionCategories:
+                                _changeTransactionCategories,
+                            onDeleteTransactions: _deleteTransactions,
+                            onConnectMailbox:
+                                _accounts.isEmpty &&
+                                    _storageError == null &&
+                                    !_opening
+                                ? _addMailbox
+                                : null,
+                            addState: _transactionAddState,
+                            active: !showAnalytics,
+                            busy: _writingTransactions,
+                            storageError: _storageError,
+                          ),
+                          if (_hasOpenedAnalytics)
+                            AnalyticsView(
+                              transactions: _transactions,
+                              scrollController: _analyticsScrollController,
+                              active: showAnalytics && _active,
+                              storageError: _storageError,
+                            ),
+                        ],
                       ),
                     ),
                   ],
@@ -2012,11 +2146,11 @@ class _HomeState extends State<_Home> with WidgetsBindingObserver {
                 ),
               ),
               onPressed: _scrollToTop,
-              child: const Tooltip(
+              child: Tooltip(
                 message: 'Scroll to top',
                 child: FittedBox(
                   fit: BoxFit.scaleDown,
-                  child: Text('Transactions'),
+                  child: Text(_homeDestination.label),
                 ),
               ),
             ),

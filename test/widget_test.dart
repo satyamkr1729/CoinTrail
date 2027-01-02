@@ -4,6 +4,7 @@ import 'dart:typed_data';
 import 'dart:ui' show PointerDeviceKind;
 
 import 'package:cointrail/imap.dart';
+import 'package:cointrail/mail_sync.dart';
 import 'package:cointrail/mailbox.dart';
 import 'package:cointrail/main.dart';
 import 'package:cointrail/payment_mode.dart';
@@ -14,7 +15,8 @@ import 'package:cointrail/transaction_category.dart';
 import 'package:cointrail/transaction_filter_options.dart';
 import 'package:cointrail/transactions_view.dart';
 import 'package:cointrail/workspace.dart';
-import 'package:flutter/services.dart' show PlatformException, SystemChannels;
+import 'package:flutter/services.dart'
+    show MethodCall, PlatformException, StandardMethodCodec, SystemChannels;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 
@@ -215,7 +217,7 @@ void main() {
     );
     await tap(find.widgetWithText(FilledButton, 'Delete'));
     expect(stored.keys, ['receipt']);
-    expect(find.text('Transactions'), findsOneWidget);
+    expect(_homeTitle('Transactions'), findsOneWidget);
     expect(find.text('Weekly groceries'), findsNothing);
   });
 
@@ -305,8 +307,11 @@ void main() {
 
     await tester.pumpWidget(const MyApp());
     await tester.pumpAndSettle();
-    expect(find.text('Transactions'), findsOneWidget);
-    expect(find.byType(NavigationBar), findsNothing);
+    expect(_homeTitle('Transactions'), findsOneWidget);
+    expect(
+      tester.widget<NavigationBar>(find.byType(NavigationBar)).selectedIndex,
+      0,
+    );
     Finder cardAmount(String label, String amount) => find.descendant(
       of: find.widgetWithText(Card, label),
       matching: find.text(amount),
@@ -317,6 +322,11 @@ void main() {
       findsOneWidget,
     );
     await tester.longPress(find.text('Not Available'));
+    await tester.pumpAndSettle();
+    await Scrollable.ensureVisible(
+      tester.element(find.text('Grocer')),
+      alignment: 0.55,
+    );
     await tester.pumpAndSettle();
     await tester.tap(find.text('Grocer'));
     await tester.pumpAndSettle();
@@ -340,6 +350,8 @@ void main() {
     await tester.tap(find.byTooltip('Cancel'));
     await tester.pumpAndSettle();
     expect(find.byType(Checkbox), findsNothing);
+    await tester.tap(_homeTitle('Transactions'));
+    await tester.pumpAndSettle();
 
     await tester.tap(find.text('Not Available'));
     await tester.pumpAndSettle();
@@ -468,7 +480,7 @@ void main() {
     expect(find.text('Books for class'), findsOneWidget);
     await tester.tap(find.byType(BackButton));
     await tester.pumpAndSettle();
-    expect(find.text('Transactions'), findsOneWidget);
+    expect(_homeTitle('Transactions'), findsOneWidget);
     expect(find.text('Books for class'), findsOneWidget);
     await tester.tap(find.text('Books for class'));
     await tester.pumpAndSettle();
@@ -507,7 +519,7 @@ void main() {
     await tester.tap(find.text('Delete'));
     await tester.pumpAndSettle();
     expect(transactions.keys, ['other-receipt']);
-    expect(find.text('Transactions'), findsOneWidget);
+    expect(_homeTitle('Transactions'), findsOneWidget);
     expect(logs, contains(startsWith('Cointrail INFO transaction.deleted')));
     expect(find.text('Books for class'), findsNothing);
     expect(find.text('Grocer'), findsOneWidget);
@@ -731,7 +743,7 @@ void main() {
 
     await tester.tap(find.byType(BackButton));
     await tester.pumpAndSettle();
-    expect(find.text('Transactions'), findsOneWidget);
+    expect(_homeTitle('Transactions'), findsOneWidget);
     expect(inRow(unselected, find.text('Shopping')), findsOneWidget);
     for (final hash in selected) {
       expect(inRow(hash, find.text('Groceries')), findsOneWidget);
@@ -926,7 +938,7 @@ void main() {
       await tester.tap(find.text('Connect'));
       await tester.pumpAndSettle();
       expect(find.text('Add IMAP mailbox'), findsNothing);
-      expect(find.text('Transactions'), findsOneWidget);
+      expect(_homeTitle('Transactions'), findsOneWidget);
       expect(find.text('Connect mailbox'), findsNothing);
       await _openEmailRules(tester);
       await tester.tap(find.text('Create & test rules'));
@@ -1143,22 +1155,37 @@ void main() {
 
     await tester.pumpWidget(const MyApp());
     await tester.pumpAndSettle();
-    expect(find.text('Transactions'), findsOneWidget);
+    expect(_homeTitle('Transactions'), findsOneWidget);
     expect(find.text('Connect mailbox'), findsOneWidget);
     expect(find.text('Inbox'), findsNothing);
-    expect(find.byType(NavigationBar), findsNothing);
+    final navigation = tester.widget<NavigationBar>(find.byType(NavigationBar));
+    expect(navigation.selectedIndex, 0);
+    expect(
+      navigation.labelBehavior,
+      NavigationDestinationLabelBehavior.alwaysHide,
+    );
+    for (final label in ['Transactions', 'Analytics']) {
+      expect(
+        find.descendant(
+          of: _homeDestination(label),
+          matching: find.byWidgetPredicate(
+            (widget) => widget is Tooltip && widget.message == label,
+          ),
+        ),
+        findsOneWidget,
+      );
+    }
+    expect(find.bySemanticsLabel(RegExp('Analytics')), findsOneWidget);
     expect(find.text('Capture transactions'), findsNothing);
   });
 
-  testWidgets('Scrolls to the top from the Transactions title', (tester) async {
+  testWidgets('Fits the home navigation and add action in one footer row', (
+    tester,
+  ) async {
     tester.view
       ..devicePixelRatio = 1
-      ..physicalSize = const Size(320, 640);
+      ..physicalSize = const Size(360, 730);
     addTearDown(tester.view.reset);
-    final logs = <String>[];
-    final previousDebugPrint = debugPrint;
-    debugPrint = (message, {wrapWidth}) => logs.add(message ?? '');
-    addTearDown(() => debugPrint = previousDebugPrint);
     final messenger =
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
     messenger.setMockMethodCallHandler(
@@ -1166,22 +1193,21 @@ void main() {
       (call) async => switch (call.method) {
         'listValues' => <String>[],
         'listTransactions' => [
-          for (var index = 0; index < 20; index++)
-            {
-              'hash': 'manual:$index',
-              'merchant': 'Shop $index',
-              'amountMinor': 100,
-              'occurredAtUtcUs': DateTime.now().microsecondsSinceEpoch,
-              'direction': 'debit',
-              'paymentMode': 'others',
-              'category': 'others',
-              'description': '',
-              'captureMetadata': jsonEncode({
-                'subject': 'Receipt',
-                'sender': 'bank@example.test',
-                'ruleName': 'Card payment',
-              }),
-            },
+          {
+            'hash': 'manual:bookshop',
+            'merchant': 'Bookshop',
+            'amountMinor': 100,
+            'occurredAtUtcUs': DateTime.now().microsecondsSinceEpoch,
+            'direction': 'debit',
+            'paymentMode': 'cash',
+            'category': 'shopping',
+            'description': '',
+            'captureMetadata': jsonEncode({
+              'subject': '',
+              'sender': '',
+              'ruleName': '',
+            }),
+          },
         ],
         _ => throw StateError('Unexpected storage request: ${call.method}'),
       },
@@ -1189,52 +1215,342 @@ void main() {
     addTearDown(
       () => messenger.setMockMethodCallHandler(CointrailStore.channel, null),
     );
+
     await tester.pumpWidget(const MyApp());
     await tester.pumpAndSettle();
-    expect(find.text('Cointrail'), findsNothing);
-    final title = find.widgetWithText(TextButton, 'Transactions');
-    expect(title, findsOneWidget);
-    expect(tester.getSize(title).height, greaterThanOrEqualTo(48));
-    final semantics = tester.ensureSemantics();
-    expect(
-      tester.getSemantics(title),
-      isSemantics(
-        label: 'Transactions',
-        tooltip: 'Scroll to top',
-        isButton: true,
-        isEnabled: true,
-        hasTapAction: true,
+    final pill = find.byType(NavigationBar);
+    final add = find.byType(FloatingActionButton);
+    void expectSelectedColors(String label) {
+      final colors = Theme.of(tester.element(pill)).colorScheme;
+      final bar = tester.widget<NavigationBar>(pill);
+      final selected =
+          bar.destinations[bar.selectedIndex] as NavigationDestination;
+      expect(selected.label, label);
+      expect(bar.indicatorColor, colors.primary);
+      expect((selected.selectedIcon as Icon).color, colors.onPrimary);
+    }
+
+    expectSelectedColors('Transactions');
+    expect(tester.widget<FloatingActionButton>(add).tooltip, 'Add transaction');
+    final beforeInset = tester.getRect(add);
+    tester.view
+      ..padding = const FakeViewPadding(bottom: 24)
+      ..viewPadding = const FakeViewPadding(bottom: 24);
+    await tester.pumpAndSettle();
+
+    final transactionsPill = tester.getRect(pill);
+    final addRect = tester.getRect(add);
+    expect(transactionsPill.height, 48);
+    expect(addRect.size, const Size.square(56));
+    expect(addRect.bottom, beforeInset.bottom - 24);
+    expect(transactionsPill.right, lessThan(addRect.left));
+    expect(transactionsPill.center.dy, addRect.center.dy);
+
+    final search = find.byType(TextField);
+    await tester.tap(search);
+    tester.view
+      ..padding = const FakeViewPadding()
+      ..viewInsets = const FakeViewPadding(bottom: 330);
+    await tester.pumpAndSettle();
+    expect(tester.getRect(search).bottom, lessThan(400));
+    expect(tester.takeException(), isNull);
+    FocusManager.instance.primaryFocus?.unfocus();
+    tester.view
+      ..resetViewInsets()
+      ..padding = const FakeViewPadding(bottom: 24);
+    await tester.pumpAndSettle();
+
+    final messengerState = ScaffoldMessenger.of(tester.element(pill));
+    messengerState.showSnackBar(
+      const SnackBar(
+        content: Text('Footer notice'),
+        behavior: SnackBarBehavior.floating,
       ),
     );
-    semantics.dispose();
-
-    ScrollPosition position() =>
-        PrimaryScrollController.of(tester.element(find.byType(AppBar)))
-            .position;
-    await tester.drag(find.byType(CustomScrollView), const Offset(0, -400));
     await tester.pumpAndSettle();
-    final scrolled = position().pixels;
-    expect(scrolled, greaterThan(0));
-
-    await tester.tap(title);
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 100));
-    expect(position().pixels, inExclusiveRange(0, scrolled));
-    await tester.pumpAndSettle();
-    expect(position().pixels, 0);
     expect(
-      logs.where(
-        (line) => line.startsWith('Cointrail DEBUG transactions.scroll_to_top'),
-      ),
-      hasLength(1),
+      tester.getRect(find.byType(SnackBar)).bottom,
+      lessThanOrEqualTo(addRect.top),
     );
-
-    // The menu must not share the list's scroll controller.
-    await tester.tap(find.byTooltip('App menu'));
+    messengerState.hideCurrentSnackBar();
     await tester.pumpAndSettle();
-    expect(find.byType(Drawer), findsOneWidget);
-    expect(position().pixels, 0);
+
+    final list = find.byType(CustomScrollView);
+    final listBottom = tester.getRect(list).bottom;
+    await tester.longPress(find.text('Bookshop'));
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('Cancel'), findsOneWidget);
+    expect(add, findsNothing);
+    final selectionPill = tester.getRect(pill);
+    expect(selectionPill.center.dy, transactionsPill.center.dy);
+    expect(selectionPill.left, transactionsPill.left);
+    expect(selectionPill.right, addRect.right);
+    expect(tester.getRect(list).bottom, listBottom);
+
+    await tester.tap(_homeDestination('Analytics'));
+    await tester.pumpAndSettle();
+    expect(_homeTitle('Analytics'), findsOneWidget);
+    expectSelectedColors('Analytics');
+    expect(add, findsNothing);
+    final analyticsPill = tester.getRect(pill);
+    expect(analyticsPill.height, 48);
+    expect(analyticsPill.left, transactionsPill.left);
+    expect(analyticsPill.right, addRect.right);
   });
+
+  testWidgets('Analytics loads on demand and updates when selected', (
+    tester,
+  ) async {
+    final logs = <String>[];
+    final previousDebugPrint = debugPrint;
+    debugPrint = (message, {wrapWidth}) => logs.add(message ?? '');
+    addTearDown(() => debugPrint = previousDebugPrint);
+    final summaries = logs.where(
+      (line) =>
+          line.startsWith('Cointrail DEBUG analytics.summary_recomputed '),
+    );
+    final now = DateTime.now();
+    final previousMonth = DateTime(now.year, now.month - 1, 15);
+    Map<String, Object?> transaction(String hash, DateTime date, int amount) =>
+        {
+          'hash': hash,
+          'merchant': 'Private merchant',
+          'amountMinor': amount,
+          'occurredAtUtcUs': date.microsecondsSinceEpoch,
+          'direction': 'debit',
+          'paymentMode': 'cash',
+          'category': 'groceries',
+          'description': '',
+          'captureMetadata': jsonEncode({
+            'subject': '',
+            'sender': '',
+            'ruleName': '',
+          }),
+        };
+    final previous = transaction('manual:previous', previousMonth, 4560);
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(
+      CointrailStore.channel,
+      (call) async => switch (call.method) {
+        'listValues' => <String>[],
+        'listTransactions' => [
+          transaction('manual:current', now, 1234),
+          previous,
+        ],
+        'inboxCacheDirectory' => null,
+        _ => throw StateError('Unexpected storage request: ${call.method}'),
+      },
+    );
+    messenger.setMockMethodCallHandler(
+      AndroidMailSync.channel,
+      (call) async => switch (call.method) {
+        'schedule' => null,
+        'request' => {'failures': <String>[]},
+        _ => throw StateError('Unexpected sync request: ${call.method}'),
+      },
+    );
+    addTearDown(() {
+      messenger.setMockMethodCallHandler(CointrailStore.channel, null);
+      messenger.setMockMethodCallHandler(AndroidMailSync.channel, null);
+    });
+
+    Future<void> tap(Finder finder) async {
+      await tester.tap(finder);
+      await tester.pumpAndSettle();
+    }
+
+    Future<void> syncAmount(int minor) async {
+      previous['amountMinor'] = minor;
+      await messenger.handlePlatformMessage(
+        AndroidMailSync.channel.name,
+        const StandardMethodCodec().encodeMethodCall(
+          const MethodCall('completed'),
+        ),
+        (_) {},
+      );
+      await tester.pumpAndSettle();
+    }
+
+    Finder total(String amount) => find.descendant(
+      of: find.widgetWithText(Card, 'Total expenses'),
+      matching: find.text(amount),
+    );
+
+    await tester.pumpWidget(const MyApp(androidSync: true));
+    await tester.pumpAndSettle();
+    expect(_homeTitle('Transactions'), findsOneWidget);
+    expect(summaries, isEmpty);
+
+    final analytics = _homeDestination('Analytics');
+    final transactions = _homeDestination('Transactions');
+    await tap(analytics);
+    expect(_homeTitle('Analytics'), findsOneWidget);
+    expect(
+      tester.widget<NavigationBar>(find.byType(NavigationBar)).selectedIndex,
+      1,
+    );
+    expect(find.byTooltip('Add transaction').hitTestable(), findsNothing);
+    expect(total('12.34'), findsOneWidget);
+    expect(summaries, hasLength(1));
+
+    final dateFilter = find.byTooltip('Filter by date').hitTestable();
+    await tap(dateFilter);
+    await tap(find.widgetWithText(CheckedPopupMenuItem<void>, 'Last month'));
+    expect(total('45.60'), findsOneWidget);
+    expect(summaries, hasLength(2));
+
+    await tap(transactions);
+    expect(_homeTitle('Transactions'), findsOneWidget);
+    expect(
+      _transactionsView(tester).filter.period,
+      TransactionPeriod.currentMonth,
+    );
+    await syncAmount(7890);
+    expect(summaries, hasLength(2));
+
+    await tap(analytics);
+    expect(
+      find.descendant(of: dateFilter, matching: find.text('Last month')),
+      findsOneWidget,
+    );
+    expect(total('78.90'), findsOneWidget);
+    expect(summaries, hasLength(3));
+
+    await tap(transactions);
+    await tap(analytics);
+    expect(summaries, hasLength(3));
+
+    await syncAmount(9021);
+    expect(total('90.21'), findsOneWidget);
+    expect(summaries, hasLength(4));
+    expect(
+      logs.where((line) => line.contains('analytics.')),
+      everyElement(isNot(contains('Private merchant'))),
+    );
+  });
+
+  testWidgets(
+    'Restores tab scroll positions and scrolls the active list to top',
+    (tester) async {
+      tester.view
+        ..devicePixelRatio = 1
+        ..physicalSize = const Size(320, 640);
+      addTearDown(tester.view.reset);
+      final logs = <String>[];
+      final previousDebugPrint = debugPrint;
+      debugPrint = (message, {wrapWidth}) => logs.add(message ?? '');
+      addTearDown(() => debugPrint = previousDebugPrint);
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(
+        CointrailStore.channel,
+        (call) async => switch (call.method) {
+          'listValues' => <String>[],
+          'listTransactions' => [
+            for (var index = 0; index < 20; index++)
+              {
+                'hash': 'manual:$index',
+                'merchant': 'Shop $index',
+                'amountMinor': 100,
+                'occurredAtUtcUs': DateTime.now().microsecondsSinceEpoch,
+                'direction': 'debit',
+                'paymentMode': 'others',
+                'category': 'others',
+                'description': '',
+                'captureMetadata': jsonEncode({
+                  'subject': 'Receipt',
+                  'sender': 'bank@example.test',
+                  'ruleName': 'Card payment',
+                }),
+              },
+          ],
+          _ => throw StateError('Unexpected storage request: ${call.method}'),
+        },
+      );
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(CointrailStore.channel, null),
+      );
+      await tester.pumpWidget(const MyApp());
+      await tester.pumpAndSettle();
+      expect(find.text('Cointrail'), findsNothing);
+      final title = find.widgetWithText(TextButton, 'Transactions');
+      expect(title, findsOneWidget);
+      expect(tester.getSize(title).height, greaterThanOrEqualTo(48));
+      final semantics = tester.ensureSemantics();
+      expect(
+        tester.getSemantics(title),
+        isSemantics(
+          label: 'Transactions',
+          tooltip: 'Scroll to top',
+          isButton: true,
+          isEnabled: true,
+          hasTapAction: true,
+        ),
+      );
+      semantics.dispose();
+
+      ScrollPosition position() =>
+          PrimaryScrollController.of(tester.element(find.byType(AppBar)))
+              .position;
+      await tester.drag(find.byType(CustomScrollView), const Offset(0, -400));
+      await tester.pumpAndSettle();
+      final scrolled = position().pixels;
+      expect(scrolled, greaterThan(0));
+
+      await tester.tap(_homeDestination('Analytics'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Group by'));
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.widgetWithText(CheckedPopupMenuItem<void>, 'Merchant'),
+      );
+      await tester.pumpAndSettle();
+      final analyticsList = find.byWidgetPredicate(
+        (widget) => widget is CustomScrollView && widget.controller != null,
+      );
+      final analyticsScroll = tester
+          .widget<CustomScrollView>(analyticsList)
+          .controller!;
+      await tester.drag(analyticsList, const Offset(0, -200));
+      await tester.pumpAndSettle();
+      final analyticsScrolled = analyticsScroll.offset;
+      expect(analyticsScrolled, greaterThan(0));
+
+      await tester.tap(_homeDestination('Transactions'));
+      await tester.pumpAndSettle();
+      expect(position().pixels, scrolled);
+      await tester.tap(_homeDestination('Analytics'));
+      await tester.pumpAndSettle();
+      expect(analyticsScroll.offset, analyticsScrolled);
+      await tester.tap(_homeTitle('Analytics'));
+      await tester.pumpAndSettle();
+      expect(analyticsScroll.offset, 0);
+      await tester.tap(_homeDestination('Transactions'));
+      await tester.pumpAndSettle();
+      expect(position().pixels, scrolled);
+
+      await tester.tap(title);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(position().pixels, inExclusiveRange(0, scrolled));
+      await tester.pumpAndSettle();
+      expect(position().pixels, 0);
+      expect(
+        logs.where(
+          (line) =>
+              line.startsWith('Cointrail DEBUG transactions.scroll_to_top'),
+        ),
+        hasLength(1),
+      );
+
+      // The menu must not share the list's scroll controller.
+      await tester.tap(find.byTooltip('App menu'));
+      await tester.pumpAndSettle();
+      expect(find.byType(Drawer), findsOneWidget);
+      expect(position().pixels, 0);
+    },
+  );
 
   testWidgets('Fits the home header on a narrow screen with large text', (
     tester,
@@ -1248,7 +1564,7 @@ void main() {
     await _storedTheme(tester, ThemeMode.light);
 
     expect(tester.takeException(), isNull);
-    final title = tester.getRect(find.text('Transactions'));
+    final title = tester.getRect(_homeTitle('Transactions'));
     expect(
       title.left,
       greaterThanOrEqualTo(tester.getRect(find.byTooltip('App menu')).right),
@@ -1368,6 +1684,9 @@ void main() {
       await tester.pumpAndSettle();
       await tester.enterText(find.byType(TextField), 'coffee');
       await tester.pumpAndSettle();
+      await tester.tap(_homeDestination('Analytics'));
+      await tester.pumpAndSettle();
+      expect(_homeTitle('Analytics'), findsOneWidget);
       await _openEmailRules(tester);
       await tester.tap(find.text('Scan mailbox'));
       await tester.pumpAndSettle();
@@ -1438,7 +1757,7 @@ void main() {
       await tester.pumpAndSettle();
       const summary = '0 transactions added';
       expect(find.widgetWithText(SnackBar, summary), findsOneWidget);
-      expect(find.text('Transactions'), findsOneWidget);
+      expect(_homeTitle('Transactions'), findsOneWidget);
       expect(
         find.descendant(of: dateFilter, matching: find.text('Last month')),
         findsOneWidget,
@@ -1466,7 +1785,7 @@ void main() {
       const error = 'The server could not complete the IMAP request.';
       final errorToast = find.widgetWithText(SnackBar, '$error\n$summary');
       expect(errorToast, findsOneWidget);
-      expect(find.text('Transactions'), findsOneWidget);
+      expect(_homeTitle('Transactions'), findsOneWidget);
       expect(
         tester.widget<SnackBar>(errorToast).backgroundColor,
         Theme.of(tester.element(errorToast)).colorScheme.errorContainer,
@@ -1544,7 +1863,7 @@ void main() {
     await tester.pumpWidget(const MyApp());
     await tester.pumpAndSettle();
     expect(find.text('Rules'), findsNothing);
-    expect(find.text('Transactions'), findsOneWidget);
+    expect(_homeTitle('Transactions'), findsOneWidget);
     final appMenu = find.byTooltip('App menu');
     await tester.tap(appMenu);
     await tester.pumpAndSettle();
@@ -1558,7 +1877,7 @@ void main() {
       drawerBounds.bottom,
       tester.view.physicalSize.height / tester.view.devicePixelRatio,
     );
-    expect(find.text('Transactions').hitTestable(), findsOneWidget);
+    expect(_homeTitle('Transactions').hitTestable(), findsOneWidget);
     expect(appMenu.hitTestable(), findsOneWidget);
     await tester.tap(appMenu);
     await tester.pumpAndSettle();
@@ -1693,7 +2012,7 @@ void main() {
     await tester.pageBack();
     await tester.pumpAndSettle();
     expect(drawer, findsNothing);
-    expect(find.text('Transactions'), findsOneWidget);
+    expect(_homeTitle('Transactions'), findsOneWidget);
 
     await tester.tap(find.byTooltip('App menu'));
     await tester.pumpAndSettle();
@@ -1714,7 +2033,7 @@ void main() {
     await tester.pageBack();
     await tester.pumpAndSettle();
     expect(drawer, findsNothing);
-    expect(find.text('Transactions'), findsOneWidget);
+    expect(_homeTitle('Transactions'), findsOneWidget);
   });
 
   testWidgets('Filters email rules by name below a fixed header', (
@@ -1964,6 +2283,13 @@ void main() {
     expect(_transactionsView(tester).filter, same(custom));
   });
 }
+
+Finder _homeTitle(String title) =>
+    find.descendant(of: find.byType(AppBar), matching: find.text(title));
+
+Finder _homeDestination(String label) => find.byWidgetPredicate(
+  (widget) => widget is NavigationDestination && widget.label == label,
+);
 
 SavedFilterSettings _sampleSavedFilters({String? defaultId}) =>
     SavedFilterSettings(
